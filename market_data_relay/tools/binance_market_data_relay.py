@@ -29,7 +29,9 @@ SYMBOLS = [
 INTERVALS = ("5m", "15m", "1h", "4h")
 # Binance REST includes the active 5m candle; fetch one extra to retain
 # 300 closed candles after _closed_klines filters out the forming candle.
-DEFAULT_LIMITS = {"5m": 301, "15m": 300, "1h": 200, "4h": 200}
+# Match the exact client bootstrap depth. Larger 15m/1h/4h downloads were
+# previously fetched and discarded by compact_snapshot on every cold start.
+DEFAULT_LIMITS = {"5m": 301, "15m": 150, "1h": 60, "4h": 60}
 
 
 class RelayError(RuntimeError):
@@ -60,9 +62,10 @@ def _request_json(path: str, params: dict[str, Any], *, attempts: int = 3) -> An
             hosts.append(base)
 
     last_error: Exception | None = None
+    retry_count = max(1, int(attempts))
     for host_index, base_url in enumerate(hosts):
         host_error: Exception | None = None
-        for attempt in range(1, max(1, int(attempts)) + 1):
+        for attempt in range(1, retry_count + 1):
             url = f"{base_url}{path}?{query}"
             request = urllib.request.Request(
                 url,
@@ -97,14 +100,14 @@ def _request_json(path: str, params: dict[str, Any], *, attempts: int = 3) -> An
                         f"Binance HTTP {exc.code} for {path}: {body}"
                     ) from exc
 
-                if attempt >= max(1, int(attempts)):
+                if attempt >= retry_count:
                     break
                 retry_after = exc.headers.get("Retry-After")
                 delay = min(float(retry_after or (5 * attempt)), 30.0)
                 time.sleep(delay + random.uniform(0.0, 1.0))
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
                 last_error = host_error = exc
-                if attempt >= max(1, int(attempts)):
+                if attempt >= retry_count:
                     break
                 time.sleep(min(5.0 * attempt, 15.0))
 
