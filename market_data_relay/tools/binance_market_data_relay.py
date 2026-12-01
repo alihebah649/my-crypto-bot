@@ -27,11 +27,11 @@ SYMBOLS = [
     "HBARUSDT", "SUIUSDT", "BCHUSDT", "TRXUSDT",
 ]
 INTERVALS = ("5m", "15m", "1h", "4h")
-# Binance REST includes the active 5m candle; fetch one extra to retain
-# 300 closed candles after _closed_klines filters out the forming candle.
-# Match the exact client bootstrap depth. Larger 15m/1h/4h downloads were
-# previously fetched and discarded by compact_snapshot on every cold start.
-DEFAULT_LIMITS = {"5m": 301, "15m": 150, "1h": 60, "4h": 60}
+# Binance REST includes the active (not-yet-closed) candle. Request one
+# extra raw row for every interval so the Relay retains the exact closed-bar
+# history consumed by MAIN after _closed_klines filters the forming candle.
+# compact_snapshot trims these raw fetch limits back to the client depths.
+DEFAULT_LIMITS = {"5m": 301, "15m": 151, "1h": 61, "4h": 61}
 
 
 class RelayError(RuntimeError):
@@ -162,7 +162,10 @@ def build_snapshot(
         intervals: dict[str, Any] = {}
         for interval in INTERVALS:
             closed = _closed_klines(candles[symbol][interval], now_ms)
-            minimum = min(100, limits[interval])
+            # One raw REST row may be the currently forming candle and is
+            # intentionally filtered out. For shorter context intervals,
+            # require the minimum against the expected closed-bar count.
+            minimum = min(100, max(1, limits[interval] - 1))
             if len(closed) < minimum:
                 raise RelayError(
                     f"Insufficient closed klines {symbol} {interval}: {len(closed)} < {minimum}"

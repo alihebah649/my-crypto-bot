@@ -41,8 +41,44 @@ def test_build_snapshot_covers_22_symbols_and_four_intervals() -> None:
 
 
 
-def test_default_snapshot_limits_match_consumer_history_depth() -> None:
-    assert DEFAULT_LIMITS == {"5m": 301, "15m": 150, "1h": 60, "4h": 60}
+def test_default_snapshot_limits_request_one_extra_forming_candle() -> None:
+    # The last row returned by Binance may still be forming and is excluded
+    # from history, so the Relay must request one more than each client depth.
+    assert DEFAULT_LIMITS == {"5m": 301, "15m": 151, "1h": 61, "4h": 61}
+
+
+def test_default_snapshot_retains_exact_closed_history_for_all_intervals() -> None:
+    ticker_rows = [{"symbol": symbol, "lastPrice": "100.0"} for symbol in SYMBOLS]
+    now_ms = 2_000_000_000
+    closed_depth = {"5m": 300, "15m": 150, "1h": 60, "4h": 60}
+    candles = {}
+    for symbol in SYMBOLS:
+        candles[symbol] = {}
+        for interval, count in closed_depth.items():
+            rows = [
+                _raw_candle(
+                    1_000_000_000 + index * 10_000,
+                    1_000_000_999 + index * 10_000,
+                )
+                for index in range(count)
+            ]
+            # The final REST row is the active candle and must not count
+            # toward the closed history sent to clients.
+            active_open = now_ms - 1_000
+            rows.append(_raw_candle(active_open, now_ms + 1_000))
+            candles[symbol][interval] = rows
+
+    snapshot = build_snapshot(
+        now_ms=now_ms,
+        ticker_rows=ticker_rows,
+        candles=candles,
+    )
+
+    for symbol in SYMBOLS:
+        for interval, expected in closed_depth.items():
+            rows = snapshot["symbols"][symbol]["klines"][interval]
+            assert len(rows) == expected
+            assert all(int(row["close_time"]) < now_ms for row in rows)
 
 
 def test_default_snapshot_keeps_300_closed_5m_candles_when_rest_includes_open_bar() -> None:
