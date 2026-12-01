@@ -283,3 +283,49 @@ def test_downstream_open_kline_cadence_and_immediate_close_delivery(monkeypatch)
     assert len(sent) == 5
     assert state._downstream_market_events_sent == 5
     assert state._downstream_market_events_coalesced == 3
+
+
+
+def test_downstream_send_metrics_separate_bootstrap_from_live_payloads():
+    state = RelayState(token="m" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    bootstrap = '{"type":"snapshot"}'
+    live = '{"data":{"e":"24hrTicker"}}'
+
+    state.record_downstream_send(bootstrap, bootstrap=True)
+    state.record_downstream_send(live)
+
+    health = state.health_payload()
+    assert health["downstream_payload_bytes_sent_total"] == len(bootstrap.encode("utf-8")) + len(live.encode("utf-8"))
+    assert health["downstream_bootstrap_payload_bytes_sent_total"] == len(bootstrap.encode("utf-8"))
+    assert health["downstream_live_payload_bytes_sent_total"] == len(live.encode("utf-8"))
+    assert health["downstream_messages_sent_total"] == 2
+    assert health["downstream_bootstrap_messages_sent_total"] == 1
+    assert health["downstream_live_messages_sent_total"] == 1
+
+
+def test_periodic_rest_refresh_does_not_rebroadcast_full_snapshot(monkeypatch):
+    state = RelayState(token="n" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    state.snapshot = _snapshot(rows_per_interval=320)
+    state.last_rest_refresh_at = time.time() - 3600
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=512)
+    state.subscribers[object()] = queue
+    broadcast_calls = []
+    state._broadcast = broadcast_calls.append
+
+    async def no_persist():
+        return None
+
+    async def stop_after_refresh(_delay):
+        state._stop.set()
+
+    monkeypatch.setattr(state, "persist_snapshot", no_persist)
+    monkeypatch.setattr("market_data_relay.app.fetch_snapshot", lambda: _snapshot(rows_per_interval=320))
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", stop_after_refresh)
+
+    asyncio.run(state.refresh_loop())
+
+    assert state._rest_refresh_count == 1
+    assert state.last_rest_refresh_at > 0
+    assert queue.empty()
+    assert broadcast_calls == []
+    assert len(state.subscribers) == 1
