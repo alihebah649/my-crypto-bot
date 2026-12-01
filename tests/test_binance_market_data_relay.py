@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import io
+import urllib.error
+from email.message import Message
+
 import pytest
 
+import market_data_relay.tools.binance_market_data_relay as relay
 from market_data_relay.tools.binance_market_data_relay import DEFAULT_LIMITS, RelayError, SYMBOLS, build_snapshot
 
 
@@ -83,3 +88,70 @@ def test_build_snapshot_rejects_missing_ticker() -> None:
             candles=candles,
             limits={"5m": 100, "15m": 100, "1h": 100, "4h": 100},
         )
+
+
+
+def test_rest_request_fails_over_to_public_market_data_host_after_access_error(monkeypatch):
+    calls = []
+    primary_host = relay.BASE_URL
+    fallback_host = relay.FALLBACK_BASE_URL
+    monkeypatch.setattr(relay, "_ACTIVE_BASE_URL", primary_host)
+
+    def fake_urlopen(request, timeout):
+        calls.append(request.full_url)
+        if request.full_url.startswith(primary_host):
+            raise urllib.error.HTTPError(
+                request.full_url,
+                451,
+                "Unavailable For Legal Reasons",
+                Message(),
+                io.BytesIO(b"regional restriction"),
+            )
+        assert request.full_url.startswith(fallback_host)
+        return io.BytesIO(b'{"status":"ok"}')
+
+    monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
+
+    assert relay._request_json("/api/v3/ping", {}, attempts=1) == {"status": "ok"}
+    assert len(calls) == 2
+    assert calls[0].startswith(primary_host)
+    assert calls[1].startswith(fallback_host)
+    assert relay._ACTIVE_BASE_URL == fallback_host
+
+
+def test_rest_request_prefers_last_successful_fallback_host(monkeypatch):
+    calls = []
+    monkeypatch.setattr(relay, "_ACTIVE_BASE_URL", relay.FALLBACK_BASE_URL)
+
+    def fake_urlopen(request, timeout):
+        calls.append(request.full_url)
+        return io.BytesIO(b'{"status":"ok"}')
+
+    monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
+
+    assert relay._request_json("/api/v3/ping", {}, attempts=1) == {"status": "ok"}
+    assert len(calls) == 1
+    assert calls[0].startswith(relay.FALLBACK_BASE_URL)
+
+
+@pytest.mark.parametrize("status_code", [418, 429])
+def test_rest_request_does_not_fail_over_after_ban_or_rate_limit(status_code, monkeypatch):
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request.full_url)
+        raise urllib.error.HTTPError(
+            request.full_url,
+            status_code,
+            "Rate limited",
+            Message(),
+            io.BytesIO(b"rate limited"),
+        )
+
+    monkeypatch.setattr(relay, "_ACTIVE_BASE_URL", relay.BASE_URL)
+    monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
+
+    with pytest.raises(RelayError, match=f"HTTP {status_code}"):
+        relay._request_json("/api/v3/ping", {}, attempts=2)
+
+    assert len(calls) == 1
