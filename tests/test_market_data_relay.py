@@ -400,6 +400,7 @@ def test_pending_upstream_resync_broadcasts_one_snapshot_on_successful_rest_refr
     state.snapshot = _snapshot(rows_per_interval=320)
     state.last_rest_refresh_at = time.time()  # Not due for routine maintenance.
     state._pending_resync = True
+    state.upstream_connected = True
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=512)
     state.subscribers[object()] = queue
     broadcast_calls = []
@@ -422,3 +423,31 @@ def test_pending_upstream_resync_broadcasts_one_snapshot_on_successful_rest_refr
     assert len(broadcast_calls) == 1
     assert json.loads(broadcast_calls[0])["type"] == "snapshot"
     assert queue.empty()
+
+
+
+def test_pending_resync_is_not_cleared_while_upstream_is_still_down(monkeypatch):
+    state = RelayState(token="d" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    state.snapshot = _snapshot(rows_per_interval=320)
+    state.last_rest_refresh_at = time.time()  # Not due for routine maintenance.
+    state._pending_resync = True
+    state.upstream_connected = False
+    broadcasts = []
+    state._broadcast = broadcasts.append
+
+    async def no_persist():
+        return None
+
+    async def stop_after_refresh(_delay):
+        state._stop.set()
+
+    # The refresh is not due while the upstream remains disconnected, so the
+    # loop should wait rather than repeatedly hitting Binance REST.
+    monkeypatch.setattr(state, "persist_snapshot", no_persist)
+    monkeypatch.setattr("market_data_relay.app.fetch_snapshot", lambda: _snapshot(rows_per_interval=320))
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", stop_after_refresh)
+
+    asyncio.run(state.refresh_loop())
+
+    assert state._pending_resync is True
+    assert broadcasts == []
