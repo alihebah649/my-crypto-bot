@@ -543,7 +543,7 @@ class RelayState:
             if (
                 self.snapshot is None
                 or seconds_since_rest_refresh >= REST_REFRESH_AFTER_SECONDS
-                or self._pending_resync
+                or (self._pending_resync and self.upstream_connected)
             ):
                 if now >= self._rest_retry_after:
                     try:
@@ -560,10 +560,11 @@ class RelayState:
                         self._rest_backoff = 30.0
                         await self.persist_snapshot()
                         self._rest_refresh_count += 1
-                        if self._pending_resync:
+                        if self._pending_resync and self.upstream_connected:
                             # A full recovery snapshot is justified only after an
-                            # upstream interruption, not on every healthy 15-minute
-                            # REST maintenance refresh.
+                            # upstream interruption and once the live source is back.
+                            # If REST refresh happens during a long outage, keep the
+                            # resync pending until the live WebSocket reconnects.
                             self._broadcast(self.compact_bootstrap_message())
                             self._pending_resync = False
                             LOG.info("downstream history resync snapshot broadcast after upstream recovery")
