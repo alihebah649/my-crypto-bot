@@ -40,6 +40,13 @@ def _bounded_key(value: str, *, max_length: int = 120) -> str:
     return text[:max_length]
 
 
+def _bump(counter: Counter[str], key: str, amount: int) -> None:
+    normalized = _bounded_key(key)
+    if normalized not in counter and len(counter) >= 40:
+        normalized = "OTHER"
+    counter[normalized] += int(amount)
+
+
 def _external_host(host: str) -> bool:
     normalized = str(host or "").strip(".").lower()
     if not normalized or normalized in {"localhost", "localhost.localdomain"}:
@@ -93,7 +100,7 @@ def record_http_request(
     data: Any = None,
     json_payload: Any = None,
 ) -> None:
-    """Estimate bytes sent in one real external HTTP request (payload-level)."""
+    """Estimate payload bytes attempted in one real external HTTP request."""
     global _HTTP_REQUEST_CALLS, _HTTP_REQUEST_BYTES, _HTTP_REQUEST_UNKNOWN_BODY
     parsed = urlparse(str(url or ""))
     host = str(parsed.hostname or "UNKNOWN").lower()
@@ -119,8 +126,8 @@ def record_http_request(
     with _LOCK:
         _HTTP_REQUEST_CALLS += 1
         _HTTP_REQUEST_BYTES += estimated_bytes
-        _HTTP_REQUEST_BY_HOST[host] += estimated_bytes
-        _HTTP_REQUEST_BY_HOST_PATH[host_path] += estimated_bytes
+        _bump(_HTTP_REQUEST_BY_HOST, host, estimated_bytes)
+        _bump(_HTTP_REQUEST_BY_HOST_PATH, host_path, estimated_bytes)
         if unknown_body:
             _HTTP_REQUEST_UNKNOWN_BODY += 1
 
@@ -133,8 +140,8 @@ def record_postgres_write(evidence_type: str, payload_bytes: int) -> None:
     with _LOCK:
         _POSTGRES_WRITE_RECORDS += 1
         _POSTGRES_WRITE_BYTES += size
-        _POSTGRES_WRITE_BY_TYPE[key] += size
-        _POSTGRES_WRITE_RECORDS_BY_TYPE[key] += 1
+        _bump(_POSTGRES_WRITE_BY_TYPE, key, size)
+        _bump(_POSTGRES_WRITE_RECORDS_BY_TYPE, key, 1)
 
 
 def _client_scope(address: str | None) -> str:
@@ -170,14 +177,14 @@ def record_http_response(
     size = None if body_bytes is None else max(0, int(body_bytes))
     with _LOCK:
         _HTTP_RESPONSE_COUNT += 1
-        _HTTP_RESPONSE_COUNT_BY_ROUTE[route_key] += 1
-        _HTTP_RESPONSE_COUNT_BY_CLIENT_SCOPE[scope_key] += 1
+        _bump(_HTTP_RESPONSE_COUNT_BY_ROUTE, route_key, 1)
+        _bump(_HTTP_RESPONSE_COUNT_BY_CLIENT_SCOPE, scope_key, 1)
         if size is None:
             _HTTP_RESPONSE_UNKNOWN_SIZE += 1
         else:
             _HTTP_RESPONSE_BYTES += size
-            _HTTP_RESPONSE_BY_ROUTE[route_key] += size
-            _HTTP_RESPONSE_BY_CLIENT_SCOPE[scope_key] += size
+            _bump(_HTTP_RESPONSE_BY_ROUTE, route_key, size)
+            _bump(_HTTP_RESPONSE_BY_CLIENT_SCOPE, scope_key, size)
 
 
 def snapshot() -> dict[str, Any]:
@@ -191,8 +198,8 @@ def snapshot() -> dict[str, Any]:
             ),
             "service_initiated_http_requests": {
                 "count": _HTTP_REQUEST_CALLS,
-                "estimated_payload_bytes_sent": _HTTP_REQUEST_BYTES,
-                "estimated_payload_mb_sent": round(_HTTP_REQUEST_BYTES / 1_000_000, 4),
+                "estimated_payload_bytes_attempted": _HTTP_REQUEST_BYTES,
+                "estimated_payload_mb_attempted": round(_HTTP_REQUEST_BYTES / 1_000_000, 4),
                 "body_size_unknown_count": _HTTP_REQUEST_UNKNOWN_BODY,
                 "estimated_payload_bytes_by_host": dict(_HTTP_REQUEST_BY_HOST),
                 "estimated_payload_bytes_by_host_path": dict(_HTTP_REQUEST_BY_HOST_PATH),
