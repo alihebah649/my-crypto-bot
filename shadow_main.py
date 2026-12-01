@@ -9,6 +9,7 @@ import threading
 import time
 from copy import deepcopy
 from pathlib import Path
+from flask import request as _flask_request
 
 # Explicitly load the existing process-wide Binance instrumentation before the
 # legacy entrypoint is executed. Render starts this file directly with
@@ -58,6 +59,10 @@ from core.paper_precalibration_shadow import (
     entry_risk_snapshot as _precalibration_entry_risk_snapshot,
 )
 from core.postgres_evidence_store import PostgresEvidenceStore, database_url_from_env
+from core.render_egress_metrics import (
+    record_http_response as _record_render_http_response,
+    snapshot as _render_egress_snapshot,
+)
 from core.paper_engine_health import snapshot as _paper_engine_health_snapshot
 from core.paper_runtime_memory import build_paper_runtime_memory_snapshot
 from core.paper_runtime_retention import (
@@ -3140,7 +3145,30 @@ def _paper_engine_health_payload() -> dict:
             }
     with _binance_rest_ws_compare_lock:
         payload["binance_rest_ws_comparison"] = dict(_binance_rest_ws_last_comparison)
+    payload["render_egress_diagnostics"] = _render_egress_snapshot()
     return payload
+
+
+@app.after_request
+def _capture_render_http_response(response):
+    """Record response body bytes by route without retaining client data."""
+    try:
+        if getattr(response, "is_streamed", False):
+            body_bytes = response.content_length
+        else:
+            body_bytes = response.calculate_content_length()
+        _record_render_http_response(
+            method=_flask_request.method,
+            route=_flask_request.path,
+            status_code=response.status_code,
+            body_bytes=body_bytes,
+            remote_addr=_flask_request.remote_addr,
+            forwarded_for=_flask_request.headers.get("X-Forwarded-For"),
+        )
+    except Exception:
+        # Telemetry must never change the API response or the Paper engine.
+        pass
+    return response
 
 
 @app.get("/health/paper")
