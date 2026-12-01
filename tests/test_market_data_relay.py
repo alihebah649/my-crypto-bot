@@ -364,3 +364,61 @@ def test_downstream_egress_buckets_are_bounded_to_24_hours(monkeypatch):
     assert health["downstream_payload_bytes_last_24h"] == 3
     assert health["downstream_messages_last_24h"] == 1
     assert len(state._downstream_egress_minute_buckets) == 1
+
+
+
+def test_upstream_disconnect_requests_one_downstream_history_resync(monkeypatch):
+    state = RelayState(token="u" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+
+    class DroppedUpstream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise RuntimeError("simulated upstream drop")
+
+    monkeypatch.setattr("market_data_relay.app.websockets.connect", lambda *args, **kwargs: DroppedUpstream())
+
+    async def stop_after_disconnect(_delay):
+        state._stop.set()
+
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", stop_after_disconnect)
+    asyncio.run(state.run_upstream())
+
+    assert state.upstream_connected is False
+    assert state._pending_resync is True
+
+
+def test_pending_upstream_resync_broadcasts_one_snapshot_on_successful_rest_refresh(monkeypatch):
+    state = RelayState(token="r" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    state.snapshot = _snapshot(rows_per_interval=320)
+    state.last_rest_refresh_at = time.time()  # Not due for routine maintenance.
+    state._pending_resync = True
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=512)
+    state.subscribers[object()] = queue
+    broadcast_calls = []
+    state._broadcast = broadcast_calls.append
+
+    async def no_persist():
+        return None
+
+    async def stop_after_refresh(_delay):
+        state._stop.set()
+
+    monkeypatch.setattr(state, "persist_snapshot", no_persist)
+    monkeypatch.setattr("market_data_relay.app.fetch_snapshot", lambda: _snapshot(rows_per_interval=320))
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", stop_after_refresh)
+
+    asyncio.run(state.refresh_loop())
+
+    assert state._rest_refresh_count == 1
+    assert state._pending_resync is False
+    assert len(broadcast_calls) == 1
+    assert json.loads(broadcast_calls[0])["type"] == "snapshot"
+    assert queue.empty()
