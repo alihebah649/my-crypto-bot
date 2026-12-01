@@ -182,6 +182,19 @@ class RelayState:
         self._last_downstream_broadcast_at: dict[str, float] = {}
         self._downstream_market_events_sent = 0
         self._downstream_market_events_coalesced = 0
+        self._downstream_payload_bytes_sent = 0
+        self._downstream_messages_sent = 0
+        self._downstream_bootstrap_payload_bytes_sent = 0
+        self._downstream_bootstrap_messages_sent = 0
+        self._downstream_live_payload_bytes_sent = 0
+        self._downstream_live_messages_sent = 0
+        self._downstream_queue_peak_depth = 0
+        self._downstream_queue_overflow_disconnects = 0
+        self._rest_refresh_count = 0
+        self._pending_resync = False
+        # Bounded one-minute buckets make rolling egress visible without storing
+        # every market event or allowing telemetry memory to grow with uptime.
+        self._downstream_egress_minute_buckets: dict[int, dict[str, int]] = {}
         self.last_rest_refresh_at = 0.0
 
     @property
@@ -265,7 +278,14 @@ class RelayState:
                 await asyncio.sleep(backoff)
                 backoff = min(60.0, backoff * 2.0)
             finally:
+                was_connected = self.upstream_connected
                 self.upstream_connected = False
+                if was_connected and not self._stop.is_set():
+                    # The upstream may have missed closed candles during the gap.
+                    # Ask the REST refresh loop to repair history and send one
+                    # bootstrap to already-connected downstream consumers.
+                    self._pending_resync = True
+                    LOG.warning("Binance upstream interruption; downstream history resync pending")
 
     async def handle_upstream_message(self, message: str | bytes) -> None:
         text = message.decode("utf-8", errors="replace") if isinstance(message, bytes) else str(message)
@@ -441,9 +461,68 @@ class RelayState:
         for websocket, queue in list(self.subscribers.items()):
             try:
                 queue.put_nowait(message)
+                self._downstream_queue_peak_depth = max(
+                    self._downstream_queue_peak_depth, queue.qsize()
+                )
             except asyncio.QueueFull:
+                self._downstream_queue_overflow_disconnects += 1
                 self.subscribers.pop(websocket, None)
                 asyncio.create_task(websocket.close(code=1013, message=b"consumer too slow"))
+
+    def record_downstream_send(self, message: str, *, bootstrap: bool = False) -> None:
+        """Record UTF-8 payload bytes after a successful downstream WebSocket send.
+
+        These counters measure application payload bytes, not WebSocket/TLS framing.
+        """
+        payload_bytes = len(message.encode("utf-8"))
+        self._downstream_payload_bytes_sent += payload_bytes
+        self._downstream_messages_sent += 1
+        bucket_minute = int(time.time() // 60)
+        bucket = self._downstream_egress_minute_buckets.setdefault(
+            bucket_minute,
+            {
+                "payload_bytes": 0,
+                "messages": 0,
+                "bootstrap_bytes": 0,
+                "bootstrap_messages": 0,
+                "live_bytes": 0,
+                "live_messages": 0,
+            },
+        )
+        bucket["payload_bytes"] += payload_bytes
+        bucket["messages"] += 1
+        if bootstrap:
+            self._downstream_bootstrap_payload_bytes_sent += payload_bytes
+            self._downstream_bootstrap_messages_sent += 1
+            bucket["bootstrap_bytes"] += payload_bytes
+            bucket["bootstrap_messages"] += 1
+        else:
+            self._downstream_live_payload_bytes_sent += payload_bytes
+            self._downstream_live_messages_sent += 1
+            bucket["live_bytes"] += payload_bytes
+            bucket["live_messages"] += 1
+
+        # Keep at most the most recent 24 hours of minute buckets.
+        oldest_minute = bucket_minute - (24 * 60 - 1)
+        for minute in tuple(self._downstream_egress_minute_buckets):
+            if minute < oldest_minute:
+                del self._downstream_egress_minute_buckets[minute]
+
+    def _downstream_egress_window(self, start_minute: int) -> dict[str, int]:
+        totals = {
+            "payload_bytes": 0,
+            "messages": 0,
+            "bootstrap_bytes": 0,
+            "bootstrap_messages": 0,
+            "live_bytes": 0,
+            "live_messages": 0,
+        }
+        for minute, bucket in self._downstream_egress_minute_buckets.items():
+            if minute < start_minute:
+                continue
+            for key in totals:
+                totals[key] += int(bucket.get(key, 0))
+        return totals
 
     def compact_bootstrap_message(self) -> str:
         if self.snapshot is None:
@@ -461,7 +540,11 @@ class RelayState:
                 if self.last_rest_refresh_at > 0
                 else float("inf")
             )
-            if self.snapshot is None or seconds_since_rest_refresh >= REST_REFRESH_AFTER_SECONDS:
+            if (
+                self.snapshot is None
+                or seconds_since_rest_refresh >= REST_REFRESH_AFTER_SECONDS
+                or (self._pending_resync and self.upstream_connected)
+            ):
                 if now >= self._rest_retry_after:
                     try:
                         fresh = await asyncio.to_thread(fetch_snapshot)
@@ -476,7 +559,15 @@ class RelayState:
                         self.last_refresh_error = None
                         self._rest_backoff = 30.0
                         await self.persist_snapshot()
-                        self._broadcast(self.compact_bootstrap_message())
+                        self._rest_refresh_count += 1
+                        if self._pending_resync and self.upstream_connected:
+                            # A full recovery snapshot is justified only after an
+                            # upstream interruption and once the live source is back.
+                            # If REST refresh happens during a long outage, keep the
+                            # resync pending until the live WebSocket reconnects.
+                            self._broadcast(self.compact_bootstrap_message())
+                            self._pending_resync = False
+                            LOG.info("downstream history resync snapshot broadcast after upstream recovery")
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -514,6 +605,13 @@ class RelayState:
         last_event_age = None if self.last_event_at is None else round(max(0.0, now - self.last_event_at), 3)
         snapshot_ms = _int((self.snapshot or {}).get("generated_at_ms"))
         snapshot_age = None if snapshot_ms <= 0 else round(max(0.0, now - snapshot_ms / 1000.0), 3)
+        current_minute = int(now // 60)
+        egress_60m = self._downstream_egress_window(current_minute - 59)
+        egress_24h = self._downstream_egress_window(current_minute - (24 * 60 - 1))
+        utc_day_start = datetime.fromtimestamp(now, timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        egress_utc_day = self._downstream_egress_window(int(utc_day_start.timestamp() // 60))
         return {
             "service": "binance-market-data-relay",
             "snapshot_ready": self.snapshot is not None,
@@ -536,6 +634,28 @@ class RelayState:
                 / max(1, self._downstream_market_events_sent + self._downstream_market_events_coalesced),
                 4,
             ),
+            "downstream_payload_bytes_sent_total": self._downstream_payload_bytes_sent,
+            "downstream_payload_mb_sent_total": round(self._downstream_payload_bytes_sent / 1_000_000, 3),
+            "downstream_messages_sent_total": self._downstream_messages_sent,
+            "downstream_bootstrap_payload_bytes_sent_total": self._downstream_bootstrap_payload_bytes_sent,
+            "downstream_bootstrap_messages_sent_total": self._downstream_bootstrap_messages_sent,
+            "downstream_live_payload_bytes_sent_total": self._downstream_live_payload_bytes_sent,
+            "downstream_live_messages_sent_total": self._downstream_live_messages_sent,
+            "downstream_payload_bytes_last_60m": egress_60m["payload_bytes"],
+            "downstream_payload_mb_last_60m": round(egress_60m["payload_bytes"] / 1_000_000, 3),
+            "downstream_messages_last_60m": egress_60m["messages"],
+            "downstream_payload_bytes_last_24h": egress_24h["payload_bytes"],
+            "downstream_payload_mb_last_24h": round(egress_24h["payload_bytes"] / 1_000_000, 3),
+            "downstream_messages_last_24h": egress_24h["messages"],
+            "downstream_bootstrap_payload_bytes_last_24h": egress_24h["bootstrap_bytes"],
+            "downstream_live_payload_bytes_last_24h": egress_24h["live_bytes"],
+            "downstream_payload_bytes_utc_day": egress_utc_day["payload_bytes"],
+            "downstream_payload_mb_utc_day": round(egress_utc_day["payload_bytes"] / 1_000_000, 3),
+            "downstream_queue_peak_depth": self._downstream_queue_peak_depth,
+            "downstream_queue_capacity": 512,
+            "downstream_queue_overflow_disconnects_total": self._downstream_queue_overflow_disconnects,
+            "rest_refreshes_total": self._rest_refresh_count,
+            "pending_downstream_resync": self._pending_resync,
             "downstream_broadcast_intervals_seconds": {
                 "ticker": DOWNSTREAM_TICKER_INTERVAL_SECONDS,
                 "kline_5m_15m": DOWNSTREAM_FAST_KLINE_INTERVAL_SECONDS,
@@ -576,12 +696,15 @@ async def stream_handler(request: web.Request) -> web.StreamResponse:
     state.subscribers[websocket] = queue
     sender: asyncio.Task | None = None
     try:
-        await websocket.send_str(state.compact_bootstrap_message())
+        bootstrap_message = state.compact_bootstrap_message()
+        await websocket.send_str(bootstrap_message)
+        state.record_downstream_send(bootstrap_message, bootstrap=True)
 
         async def send_pending() -> None:
             while not websocket.closed:
                 message = await queue.get()
                 await websocket.send_str(message)
+                state.record_downstream_send(message)
 
         sender = asyncio.create_task(send_pending(), name="relay-subscriber-sender")
         async for message in websocket:

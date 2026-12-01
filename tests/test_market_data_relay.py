@@ -283,3 +283,174 @@ def test_downstream_open_kline_cadence_and_immediate_close_delivery(monkeypatch)
     assert len(sent) == 5
     assert state._downstream_market_events_sent == 5
     assert state._downstream_market_events_coalesced == 3
+
+
+
+def test_downstream_send_metrics_separate_bootstrap_from_live_payloads():
+    state = RelayState(token="m" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    bootstrap = '{"type":"snapshot"}'
+    live = '{"data":{"e":"24hrTicker"}}'
+
+    state.record_downstream_send(bootstrap, bootstrap=True)
+    state.record_downstream_send(live)
+
+    health = state.health_payload()
+    assert health["downstream_payload_bytes_sent_total"] == len(bootstrap.encode("utf-8")) + len(live.encode("utf-8"))
+    assert health["downstream_bootstrap_payload_bytes_sent_total"] == len(bootstrap.encode("utf-8"))
+    assert health["downstream_live_payload_bytes_sent_total"] == len(live.encode("utf-8"))
+    assert health["downstream_messages_sent_total"] == 2
+    assert health["downstream_bootstrap_messages_sent_total"] == 1
+    assert health["downstream_live_messages_sent_total"] == 1
+
+
+def test_periodic_rest_refresh_does_not_rebroadcast_full_snapshot(monkeypatch):
+    state = RelayState(token="n" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    state.snapshot = _snapshot(rows_per_interval=320)
+    state.last_rest_refresh_at = time.time() - 3600
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=512)
+    state.subscribers[object()] = queue
+    broadcast_calls = []
+    state._broadcast = broadcast_calls.append
+
+    async def no_persist():
+        return None
+
+    async def stop_after_refresh(_delay):
+        state._stop.set()
+
+    monkeypatch.setattr(state, "persist_snapshot", no_persist)
+    monkeypatch.setattr("market_data_relay.app.fetch_snapshot", lambda: _snapshot(rows_per_interval=320))
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", stop_after_refresh)
+
+    asyncio.run(state.refresh_loop())
+
+    assert state._rest_refresh_count == 1
+    assert state.last_rest_refresh_at > 0
+    assert queue.empty()
+    assert broadcast_calls == []
+    assert len(state.subscribers) == 1
+
+
+
+def test_downstream_egress_metrics_expose_rolling_windows_and_utc_day(monkeypatch):
+    from datetime import datetime, timezone
+
+    state = RelayState(token="w" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    clock = [datetime(2026, 12, 1, 23, 59, tzinfo=timezone.utc).timestamp()]
+    monkeypatch.setattr("market_data_relay.app.time.time", lambda: clock[0])
+
+    state.record_downstream_send("abc", bootstrap=True)  # 3 bytes on Dec 1
+    clock[0] += 120
+    state.record_downstream_send("12345")  # 5 bytes on Dec 2
+
+    health = state.health_payload()
+    assert health["downstream_payload_bytes_last_60m"] == 8
+    assert health["downstream_payload_bytes_last_24h"] == 8
+    assert health["downstream_payload_bytes_utc_day"] == 5
+    assert health["downstream_bootstrap_payload_bytes_last_24h"] == 3
+    assert health["downstream_live_payload_bytes_last_24h"] == 5
+
+
+def test_downstream_egress_buckets_are_bounded_to_24_hours(monkeypatch):
+    state = RelayState(token="v" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr("market_data_relay.app.time.time", lambda: clock[0])
+
+    state.record_downstream_send("old")
+    clock[0] += 25 * 60 * 60
+    state.record_downstream_send("new")
+
+    health = state.health_payload()
+    assert health["downstream_payload_bytes_last_24h"] == 3
+    assert health["downstream_messages_last_24h"] == 1
+    assert len(state._downstream_egress_minute_buckets) == 1
+
+
+
+def test_upstream_disconnect_requests_one_downstream_history_resync(monkeypatch):
+    state = RelayState(token="u" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+
+    class DroppedUpstream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise RuntimeError("simulated upstream drop")
+
+    monkeypatch.setattr("market_data_relay.app.websockets.connect", lambda *args, **kwargs: DroppedUpstream())
+
+    async def cancel_backoff(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", cancel_backoff)
+    try:
+        asyncio.run(state.run_upstream())
+    except asyncio.CancelledError:
+        pass
+
+    assert state.upstream_connected is False
+    assert state._pending_resync is True
+
+
+def test_pending_upstream_resync_broadcasts_one_snapshot_on_successful_rest_refresh(monkeypatch):
+    state = RelayState(token="r" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    state.snapshot = _snapshot(rows_per_interval=320)
+    state.last_rest_refresh_at = time.time()  # Not due for routine maintenance.
+    state._pending_resync = True
+    state.upstream_connected = True
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=512)
+    state.subscribers[object()] = queue
+    broadcast_calls = []
+    state._broadcast = broadcast_calls.append
+
+    async def no_persist():
+        return None
+
+    async def stop_after_refresh(_delay):
+        state._stop.set()
+
+    monkeypatch.setattr(state, "persist_snapshot", no_persist)
+    monkeypatch.setattr("market_data_relay.app.fetch_snapshot", lambda: _snapshot(rows_per_interval=320))
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", stop_after_refresh)
+
+    asyncio.run(state.refresh_loop())
+
+    assert state._rest_refresh_count == 1
+    assert state._pending_resync is False
+    assert len(broadcast_calls) == 1
+    assert json.loads(broadcast_calls[0])["type"] == "snapshot"
+    assert queue.empty()
+
+
+
+def test_pending_resync_is_not_cleared_while_upstream_is_still_down(monkeypatch):
+    state = RelayState(token="d" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    state.snapshot = _snapshot(rows_per_interval=320)
+    state.last_rest_refresh_at = time.time()  # Not due for routine maintenance.
+    state._pending_resync = True
+    state.upstream_connected = False
+    broadcasts = []
+    state._broadcast = broadcasts.append
+
+    async def no_persist():
+        return None
+
+    async def stop_after_refresh(_delay):
+        state._stop.set()
+
+    # The refresh is not due while the upstream remains disconnected, so the
+    # loop should wait rather than repeatedly hitting Binance REST.
+    monkeypatch.setattr(state, "persist_snapshot", no_persist)
+    monkeypatch.setattr("market_data_relay.app.fetch_snapshot", lambda: _snapshot(rows_per_interval=320))
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", stop_after_refresh)
+
+    asyncio.run(state.refresh_loop())
+
+    assert state._pending_resync is True
+    assert broadcasts == []
