@@ -191,6 +191,9 @@ class RelayState:
         self._downstream_queue_peak_depth = 0
         self._downstream_queue_overflow_disconnects = 0
         self._rest_refresh_count = 0
+        # Bounded one-minute buckets make rolling egress visible without storing
+        # every market event or allowing telemetry memory to grow with uptime.
+        self._downstream_egress_minute_buckets: dict[int, dict[str, int]] = {}
         self.last_rest_refresh_at = 0.0
 
     @property
@@ -466,12 +469,52 @@ class RelayState:
         payload_bytes = len(message.encode("utf-8"))
         self._downstream_payload_bytes_sent += payload_bytes
         self._downstream_messages_sent += 1
+        bucket_minute = int(time.time() // 60)
+        bucket = self._downstream_egress_minute_buckets.setdefault(
+            bucket_minute,
+            {
+                "payload_bytes": 0,
+                "messages": 0,
+                "bootstrap_bytes": 0,
+                "bootstrap_messages": 0,
+                "live_bytes": 0,
+                "live_messages": 0,
+            },
+        )
+        bucket["payload_bytes"] += payload_bytes
+        bucket["messages"] += 1
         if bootstrap:
             self._downstream_bootstrap_payload_bytes_sent += payload_bytes
             self._downstream_bootstrap_messages_sent += 1
+            bucket["bootstrap_bytes"] += payload_bytes
+            bucket["bootstrap_messages"] += 1
         else:
             self._downstream_live_payload_bytes_sent += payload_bytes
             self._downstream_live_messages_sent += 1
+            bucket["live_bytes"] += payload_bytes
+            bucket["live_messages"] += 1
+
+        # Keep at most the most recent 24 hours of minute buckets.
+        oldest_minute = bucket_minute - (24 * 60 - 1)
+        for minute in tuple(self._downstream_egress_minute_buckets):
+            if minute < oldest_minute:
+                del self._downstream_egress_minute_buckets[minute]
+
+    def _downstream_egress_window(self, start_minute: int) -> dict[str, int]:
+        totals = {
+            "payload_bytes": 0,
+            "messages": 0,
+            "bootstrap_bytes": 0,
+            "bootstrap_messages": 0,
+            "live_bytes": 0,
+            "live_messages": 0,
+        }
+        for minute, bucket in self._downstream_egress_minute_buckets.items():
+            if minute < start_minute:
+                continue
+            for key in totals:
+                totals[key] += int(bucket.get(key, 0))
+        return totals
 
     def compact_bootstrap_message(self) -> str:
         if self.snapshot is None:
@@ -547,6 +590,13 @@ class RelayState:
         last_event_age = None if self.last_event_at is None else round(max(0.0, now - self.last_event_at), 3)
         snapshot_ms = _int((self.snapshot or {}).get("generated_at_ms"))
         snapshot_age = None if snapshot_ms <= 0 else round(max(0.0, now - snapshot_ms / 1000.0), 3)
+        current_minute = int(now // 60)
+        egress_60m = self._downstream_egress_window(current_minute - 59)
+        egress_24h = self._downstream_egress_window(current_minute - (24 * 60 - 1))
+        utc_day_start = datetime.fromtimestamp(now, timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        egress_utc_day = self._downstream_egress_window(int(utc_day_start.timestamp() // 60))
         return {
             "service": "binance-market-data-relay",
             "snapshot_ready": self.snapshot is not None,
@@ -576,6 +626,16 @@ class RelayState:
             "downstream_bootstrap_messages_sent_total": self._downstream_bootstrap_messages_sent,
             "downstream_live_payload_bytes_sent_total": self._downstream_live_payload_bytes_sent,
             "downstream_live_messages_sent_total": self._downstream_live_messages_sent,
+            "downstream_payload_bytes_last_60m": egress_60m["payload_bytes"],
+            "downstream_payload_mb_last_60m": round(egress_60m["payload_bytes"] / 1_000_000, 3),
+            "downstream_messages_last_60m": egress_60m["messages"],
+            "downstream_payload_bytes_last_24h": egress_24h["payload_bytes"],
+            "downstream_payload_mb_last_24h": round(egress_24h["payload_bytes"] / 1_000_000, 3),
+            "downstream_messages_last_24h": egress_24h["messages"],
+            "downstream_bootstrap_payload_bytes_last_24h": egress_24h["bootstrap_bytes"],
+            "downstream_live_payload_bytes_last_24h": egress_24h["live_bytes"],
+            "downstream_payload_bytes_utc_day": egress_utc_day["payload_bytes"],
+            "downstream_payload_mb_utc_day": round(egress_utc_day["payload_bytes"] / 1_000_000, 3),
             "downstream_queue_peak_depth": self._downstream_queue_peak_depth,
             "downstream_queue_capacity": 512,
             "downstream_queue_overflow_disconnects_total": self._downstream_queue_overflow_disconnects,
