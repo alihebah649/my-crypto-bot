@@ -33,6 +33,8 @@ class BinanceMarketStream:
         base_url: str = DEFAULT_BASE_URL,
         relay_url: str | None = None,
         relay_token: str | None = None,
+        relay_fallback_url: str | None = None,
+        relay_fallback_token: str | None = None,
         reconnect_min_seconds: float = 2.0,
         reconnect_max_seconds: float = 60.0,
         stale_after_seconds: float = 30.0,
@@ -42,16 +44,47 @@ class BinanceMarketStream:
         self.base_url = str(base_url).rstrip("/")
         self.relay_url = str(relay_url or "").strip()
         self.relay_token = str(relay_token or "").strip()
+        self.relay_fallback_url = str(relay_fallback_url or "").strip()
+        self.relay_fallback_token = str(relay_fallback_token or "").strip()
         if self.relay_url and not self.relay_token:
             raise ValueError("BINANCE_MARKET_DATA_RELAY_TOKEN is required when relay URL is configured")
         if self.relay_url and not self.relay_url.startswith(("wss://", "ws://")):
             raise ValueError("Binance market-data relay URL must use ws:// or wss://")
+        if self.relay_fallback_url and not self.relay_url:
+            raise ValueError("A primary BINANCE_MARKET_DATA_RELAY_WS_URL is required before configuring a fallback relay")
+        if self.relay_fallback_url and not self.relay_fallback_token:
+            raise ValueError("BINANCE_MARKET_DATA_RELAY_FALLBACK_TOKEN is required when fallback URL is configured")
+        if self.relay_fallback_token and not self.relay_fallback_url:
+            raise ValueError("Fallback relay token cannot be configured without a fallback URL")
+        if self.relay_fallback_url and not self.relay_fallback_url.startswith(("wss://", "ws://")):
+            raise ValueError("Binance fallback relay URL must use ws:// or wss://")
+        if self.relay_fallback_url and self.relay_fallback_url == self.relay_url:
+            raise ValueError("Primary and fallback Binance relay URLs must be different")
+        self._relay_endpoints: list[dict[str, str]] = []
+        if self.relay_url:
+            self._relay_endpoints.append({
+                "name": "primary",
+                "url": self.relay_url,
+                "token": self.relay_token,
+            })
+        if self.relay_fallback_url:
+            self._relay_endpoints.append({
+                "name": "fallback",
+                "url": self.relay_fallback_url,
+                "token": self.relay_fallback_token,
+            })
+        self._relay_endpoint_index = 0
+        self._active_relay_endpoint: str | None = None
+        self._relay_endpoint_switches = 0
         self.reconnect_min_seconds = max(0.5, float(reconnect_min_seconds))
         self.reconnect_max_seconds = max(self.reconnect_min_seconds, float(reconnect_max_seconds))
         self.stale_after_seconds = max(1.0, float(stale_after_seconds))
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # Optional per-instance connector seam keeps failover tests isolated;
+        # production defaults to the websockets package connector.
+        self._websocket_connect = None
         self._connected = False
         self._last_event_at: float | None = None
         self._events_total = 0
@@ -118,35 +151,70 @@ class BinanceMarketStream:
     def _run_thread(self) -> None:
         asyncio.run(self._run_loop())
 
+    def _advance_relay_endpoint(self) -> str | None:
+        """Rotate to the next configured relay after a connection or freshness failure."""
+        if len(self._relay_endpoints) < 2:
+            return None
+        with self._lock:
+            self._relay_endpoint_index = (self._relay_endpoint_index + 1) % len(self._relay_endpoints)
+            self._relay_endpoint_switches += 1
+            self._active_relay_endpoint = None
+            return self._relay_endpoints[self._relay_endpoint_index]["name"]
+
     async def _run_loop(self) -> None:
         backoff = self.reconnect_min_seconds
         first_connect = True
+        # Freeze the configured endpoints for this worker's lifetime. A local
+        # immutable tuple prevents accidental mutation from changing relay mode
+        # into direct-Binance mode during a reconnect.
+        relay_endpoints = tuple(dict(endpoint) for endpoint in self._relay_endpoints)
+        relay_mode = bool(relay_endpoints)
+        endpoint_index = 0
+        connector = self._websocket_connect or websockets.connect
+
         while not self._stop.is_set():
+            endpoint = (
+                relay_endpoints[endpoint_index]
+                if relay_mode
+                else {"name": "direct", "url": self.build_url(), "token": ""}
+            )
             try:
-                target_url = self.relay_url or self.build_url()
+                target_url = endpoint["url"]
                 connect_kwargs = {
                     "ping_interval": 20,
                     "ping_timeout": 20,
                     "close_timeout": 5,
                     "max_size": 4 * 1024 * 1024,
                 }
-                if self.relay_url:
+                if relay_mode:
                     # websockets 12-13 use extra_headers; newer releases use
                     # additional_headers. Support both public API variants.
-                    parameters = inspect.signature(websockets.connect).parameters
+                    parameters = inspect.signature(connector).parameters
                     header_option = "additional_headers" if "additional_headers" in parameters else "extra_headers"
-                    connect_kwargs[header_option] = {"Authorization": f"Bearer {self.relay_token}"}
-                async with websockets.connect(target_url, **connect_kwargs) as websocket:
+                    connect_kwargs[header_option] = {"Authorization": f"Bearer {endpoint['token']}"}
+                async with connector(target_url, **connect_kwargs) as websocket:
                     with self._lock:
                         self._connected = True
+                        self._active_relay_endpoint = endpoint["name"]
                         self._last_error = None
                         if not first_connect:
                             self._reconnects += 1
                     first_connect = False
                     backoff = self.reconnect_min_seconds
-                    async for message in websocket:
-                        if self._stop.is_set():
-                            break
+                    while not self._stop.is_set():
+                        if relay_mode:
+                            # A live relay should continuously deliver ticker/kline
+                            # events. A silent but technically open socket is stale.
+                            message = await asyncio.wait_for(
+                                websocket.recv(),
+                                timeout=self.stale_after_seconds,
+                            )
+                            if message is None:
+                                raise ConnectionError("relay WebSocket closed without a close frame")
+                        else:
+                            message = await websocket.recv()
+                            if message is None:
+                                raise ConnectionError("Binance WebSocket closed")
                         self._consume_message(message)
             except Exception as exc:
                 with self._lock:
@@ -154,6 +222,18 @@ class BinanceMarketStream:
                     self._last_error = f"{type(exc).__name__}: {exc}"
                 if self._stop.is_set():
                     break
+                next_endpoint = None
+                if relay_mode and len(relay_endpoints) > 1:
+                    endpoint_index = (endpoint_index + 1) % len(relay_endpoints)
+                    with self._lock:
+                        self._relay_endpoint_index = endpoint_index
+                        self._relay_endpoint_switches += 1
+                        self._active_relay_endpoint = None
+                    next_endpoint = relay_endpoints[endpoint_index]["name"]
+                if next_endpoint:
+                    # Try the alternate source promptly; keep the bounded
+                    # exponential backoff for repeated failures across both.
+                    self._last_error = f"{self._last_error}; switched_to={next_endpoint}"
                 await asyncio.sleep(backoff)
                 backoff = min(self.reconnect_max_seconds, backoff * 2.0)
             finally:
@@ -734,6 +814,10 @@ class BinanceMarketStream:
                 "mode": "PAPER_AUTHORITATIVE_BINANCE_WS",
                 "transport": "EXTERNAL_RELAY" if self.relay_url else "BINANCE_DIRECT",
                 "connected": self._connected,
+                "relay_failover_enabled": len(self._relay_endpoints) > 1,
+                "relay_endpoint_count": len(self._relay_endpoints),
+                "active_relay_endpoint": self._active_relay_endpoint,
+                "relay_endpoint_switches": self._relay_endpoint_switches,
                 "stream_count": self.stream_count,
                 "symbol_count": len(self.symbols),
                 "intervals": list(self.intervals),

@@ -65,6 +65,14 @@ After the relay's public TLS endpoint has passed the checks below, set these on
 
 - `BINANCE_MARKET_DATA_RELAY_WS_URL=wss://YOUR-RELAY-HOST/stream`
 - `BINANCE_MARKET_DATA_RELAY_TOKEN=<same secret as RELAY_SHARED_TOKEN>`
+- Optional backup endpoint: `BINANCE_MARKET_DATA_RELAY_FALLBACK_WS_URL=wss://BACKUP-RELAY-HOST/stream`
+- Optional backup credential: `BINANCE_MARKET_DATA_RELAY_FALLBACK_TOKEN=<backup relay bearer secret>`
+
+The optional backup must be a separately provisioned, policy-compliant relay endpoint.
+MAIN rotates to it after a connection failure or when an established relay stops
+delivering live application events for the configured stale-data window. Health
+reports expose the active endpoint label and switch count, never the relay URLs
+or bearer tokens. Historical bootstrap frames do not count as live events.
 
 Do not set these on Bybit Lab or OKX Lab. Those services must continue using
 their own venue feeds. Once MAIN is confirmed using the relay, remove
