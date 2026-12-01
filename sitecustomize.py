@@ -14,6 +14,11 @@ try:
 except ImportError:  # pragma: no cover - only relevant during dependency install
     requests = None
 
+try:
+    from core.render_egress_metrics import record_http_request as _record_render_http_request
+except Exception:  # pragma: no cover - defensive during early Python startup
+    _record_render_http_request = None
+
 os.environ.setdefault("BINANCE_REST_URL", "https://data-api.binance.vision")
 
 _BINANCE_BLOCK_LOCK = threading.RLock()
@@ -261,6 +266,20 @@ if requests is not None:
                     elapsed_ms=(time.monotonic() - started) * 1000.0,
                 )
                 return response
+
+        if _record_render_http_request is not None:
+            try:
+                _record_render_http_request(
+                    method=method,
+                    url=url_string,
+                    params=kwargs.get("params"),
+                    headers=kwargs.get("headers"),
+                    data=kwargs.get("data"),
+                    json_payload=kwargs.get("json"),
+                )
+            except Exception:
+                # Diagnostic counters must never block an exchange or service request.
+                pass
 
         response = _original_session_request(self, method, url, **kwargs)
 
