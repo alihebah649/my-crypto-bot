@@ -329,3 +329,38 @@ def test_periodic_rest_refresh_does_not_rebroadcast_full_snapshot(monkeypatch):
     assert queue.empty()
     assert broadcast_calls == []
     assert len(state.subscribers) == 1
+
+
+
+def test_downstream_egress_metrics_expose_rolling_windows_and_utc_day(monkeypatch):
+    from datetime import datetime, timezone
+
+    state = RelayState(token="w" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    clock = [datetime(2026, 12, 1, 23, 59, tzinfo=timezone.utc).timestamp()]
+    monkeypatch.setattr("market_data_relay.app.time.time", lambda: clock[0])
+
+    state.record_downstream_send("abc", bootstrap=True)  # 3 bytes on Dec 1
+    clock[0] += 120
+    state.record_downstream_send("12345")  # 5 bytes on Dec 2
+
+    health = state.health_payload()
+    assert health["downstream_payload_bytes_last_60m"] == 8
+    assert health["downstream_payload_bytes_last_24h"] == 8
+    assert health["downstream_payload_bytes_utc_day"] == 5
+    assert health["downstream_bootstrap_payload_bytes_last_24h"] == 3
+    assert health["downstream_live_payload_bytes_last_24h"] == 5
+
+
+def test_downstream_egress_buckets_are_bounded_to_24_hours(monkeypatch):
+    state = RelayState(token="v" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr("market_data_relay.app.time.time", lambda: clock[0])
+
+    state.record_downstream_send("old")
+    clock[0] += 25 * 60 * 60
+    state.record_downstream_send("new")
+
+    health = state.health_payload()
+    assert health["downstream_payload_bytes_last_24h"] == 3
+    assert health["downstream_messages_last_24h"] == 1
+    assert len(state._downstream_egress_minute_buckets) == 1
