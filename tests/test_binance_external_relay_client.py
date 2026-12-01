@@ -186,3 +186,95 @@ def test_relay_mode_fails_closed_when_bootstrap_history_is_short():
             sys.modules.pop("shadow_main_legacy", None)
         else:
             sys.modules["shadow_main_legacy"] = previous
+
+
+
+def test_relay_failover_configuration_and_rotation_are_explicit():
+    import pytest
+
+    with pytest.raises(ValueError, match="primary"):
+        BinanceMarketStream(
+            ["BTCUSDT"],
+            relay_fallback_url="wss://backup.example.test/stream",
+            relay_fallback_token="b" * 64,
+        )
+
+    with pytest.raises(ValueError, match="FALLBACK_TOKEN"):
+        BinanceMarketStream(
+            ["BTCUSDT"],
+            relay_url="wss://primary.example.test/stream",
+            relay_token="p" * 64,
+            relay_fallback_url="wss://backup.example.test/stream",
+        )
+
+    with pytest.raises(ValueError, match="without a fallback URL"):
+        BinanceMarketStream(
+            ["BTCUSDT"],
+            relay_url="wss://primary.example.test/stream",
+            relay_token="p" * 64,
+            relay_fallback_token="b" * 64,
+        )
+
+    feed = BinanceMarketStream(
+        ["BTCUSDT"],
+        relay_url="wss://primary.example.test/stream",
+        relay_token="p" * 64,
+        relay_fallback_url="wss://backup.example.test/stream",
+        relay_fallback_token="b" * 64,
+    )
+    assert feed.snapshot()["relay_failover_enabled"] is True
+    assert feed.snapshot()["relay_endpoint_count"] == 2
+    assert feed.snapshot()["active_relay_endpoint"] is None
+    assert feed._advance_relay_endpoint() == "fallback"
+    assert feed.snapshot()["relay_endpoint_switches"] == 1
+    assert feed._advance_relay_endpoint() == "primary"
+    assert feed.snapshot()["relay_endpoint_switches"] == 2
+
+
+def test_relay_failover_uses_backup_after_primary_connection_failure(monkeypatch):
+    import asyncio
+    import core.binance_market_stream as stream_module
+
+    feed = BinanceMarketStream(
+        ["BTCUSDT"],
+        relay_url="wss://primary.example.test/stream",
+        relay_token="p" * 64,
+        relay_fallback_url="wss://backup.example.test/stream",
+        relay_fallback_token="b" * 64,
+    )
+    attempted_urls = []
+
+    class FakeConnection:
+        def __init__(self, url):
+            self.url = url
+
+        async def __aenter__(self):
+            attempted_urls.append(self.url)
+            if self.url.startswith("wss://primary."):
+                raise OSError("primary unavailable")
+            feed._stop.set()
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def recv(self):
+            return None
+
+    monkeypatch.setattr(
+        stream_module.websockets,
+        "connect",
+        lambda url, **kwargs: FakeConnection(url),
+    )
+    awaitable = feed._run_loop()
+    asyncio.run(awaitable)
+
+    assert attempted_urls == [
+        "wss://primary.example.test/stream",
+        "wss://backup.example.test/stream",
+    ]
+    health = feed.snapshot()
+    assert health["active_relay_endpoint"] == "fallback"
+    assert health["relay_endpoint_switches"] == 1
+    assert health["connected"] is False
+    assert health["last_error"] is None
