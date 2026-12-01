@@ -164,6 +164,12 @@ _legacy._market_data_manager_installed = True
 # populate Bybit-owned cache entries with Binance candles.
 _BINANCE_MARKET_DATA_RELAY_WS_URL = os.getenv("BINANCE_MARKET_DATA_RELAY_WS_URL", "").strip()
 _BINANCE_MARKET_DATA_RELAY_TOKEN = os.getenv("BINANCE_MARKET_DATA_RELAY_TOKEN", "").strip()
+_BINANCE_MARKET_DATA_RELAY_FALLBACK_WS_URL = os.getenv(
+    "BINANCE_MARKET_DATA_RELAY_FALLBACK_WS_URL", ""
+).strip()
+_BINANCE_MARKET_DATA_RELAY_FALLBACK_TOKEN = os.getenv(
+    "BINANCE_MARKET_DATA_RELAY_FALLBACK_TOKEN", ""
+).strip()
 _BINANCE_MARKET_DATA_SNAPSHOT_URL = os.getenv(
     "BINANCE_MARKET_DATA_SNAPSHOT_URL", ""
 ).strip()
@@ -184,6 +190,7 @@ if (
     PAPER_VENUE_MODE in {"MIXED", "BINANCE_ONLY_LAB"}
     and _BINANCE_MARKET_DATA_SNAPSHOT_URL
     and not _BINANCE_MARKET_DATA_RELAY_WS_URL
+    and not _BINANCE_MARKET_DATA_RELAY_FALLBACK_WS_URL
 ):
     _snapshot_cache_symbols = (
         _BINANCE_MARKET_DATA_SYMBOLS if PAPER_VENUE_MODE == "MIXED" else TRADING_SYMBOLS
@@ -221,7 +228,9 @@ if (
             "[BINANCE-SNAPSHOT] load failed: %s; falling back to guarded market-data fetches",
             exc,
         )
-elif PAPER_VENUE_MODE in {"MIXED", "BINANCE_ONLY_LAB"} and _BINANCE_MARKET_DATA_RELAY_WS_URL:
+elif PAPER_VENUE_MODE in {"MIXED", "BINANCE_ONLY_LAB"} and (
+    _BINANCE_MARKET_DATA_RELAY_WS_URL or _BINANCE_MARKET_DATA_RELAY_FALLBACK_WS_URL
+):
     _legacy.logger.info(
         "[BINANCE-SNAPSHOT] GitHub snapshot skipped; external live relay supplies the bootstrap"
     )
@@ -1115,6 +1124,8 @@ if PAPER_VENUE_MODE in {"MIXED", "BINANCE_ONLY_LAB"}:
         intervals=_binance_ws_intervals,
         relay_url=_BINANCE_MARKET_DATA_RELAY_WS_URL,
         relay_token=_BINANCE_MARKET_DATA_RELAY_TOKEN,
+        relay_fallback_url=_BINANCE_MARKET_DATA_RELAY_FALLBACK_WS_URL,
+        relay_fallback_token=_BINANCE_MARKET_DATA_RELAY_FALLBACK_TOKEN,
     )
     if PAPER_VENUE_MODE == "BINANCE_ONLY_LAB":
         _seed_binance_lab_stream_from_manager_cache(_binance_market_stream)
