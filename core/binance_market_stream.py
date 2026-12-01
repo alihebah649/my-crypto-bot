@@ -161,10 +161,17 @@ class BinanceMarketStream:
     async def _run_loop(self) -> None:
         backoff = self.reconnect_min_seconds
         first_connect = True
+        # Freeze the configured endpoints for this worker's lifetime. A local
+        # immutable tuple prevents accidental mutation from changing relay mode
+        # into direct-Binance mode during a reconnect.
+        relay_endpoints = tuple(dict(endpoint) for endpoint in self._relay_endpoints)
+        relay_mode = bool(relay_endpoints)
+        endpoint_index = 0
+
         while not self._stop.is_set():
             endpoint = (
-                self._relay_endpoints[self._relay_endpoint_index]
-                if self._relay_endpoints
+                relay_endpoints[endpoint_index]
+                if relay_mode
                 else {"name": "direct", "url": self.build_url(), "token": ""}
             )
             try:
@@ -175,7 +182,7 @@ class BinanceMarketStream:
                     "close_timeout": 5,
                     "max_size": 4 * 1024 * 1024,
                 }
-                if self._relay_endpoints:
+                if relay_mode:
                     # websockets 12-13 use extra_headers; newer releases use
                     # additional_headers. Support both public API variants.
                     parameters = inspect.signature(websockets.connect).parameters
@@ -191,7 +198,7 @@ class BinanceMarketStream:
                     first_connect = False
                     backoff = self.reconnect_min_seconds
                     while not self._stop.is_set():
-                        if self._relay_endpoints:
+                        if relay_mode:
                             # A live relay should continuously deliver ticker/kline
                             # events. A silent but technically open socket is stale.
                             message = await asyncio.wait_for(
@@ -211,7 +218,14 @@ class BinanceMarketStream:
                     self._last_error = f"{type(exc).__name__}: {exc}"
                 if self._stop.is_set():
                     break
-                next_endpoint = self._advance_relay_endpoint()
+                next_endpoint = None
+                if relay_mode and len(relay_endpoints) > 1:
+                    endpoint_index = (endpoint_index + 1) % len(relay_endpoints)
+                    with self._lock:
+                        self._relay_endpoint_index = endpoint_index
+                        self._relay_endpoint_switches += 1
+                        self._active_relay_endpoint = None
+                    next_endpoint = relay_endpoints[endpoint_index]["name"]
                 if next_endpoint:
                     # Try the alternate source promptly; keep the bounded
                     # exponential backoff for repeated failures across both.
