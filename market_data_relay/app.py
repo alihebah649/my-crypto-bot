@@ -191,6 +191,7 @@ class RelayState:
         self._downstream_queue_peak_depth = 0
         self._downstream_queue_overflow_disconnects = 0
         self._rest_refresh_count = 0
+        self._pending_resync = False
         # Bounded one-minute buckets make rolling egress visible without storing
         # every market event or allowing telemetry memory to grow with uptime.
         self._downstream_egress_minute_buckets: dict[int, dict[str, int]] = {}
@@ -277,7 +278,14 @@ class RelayState:
                 await asyncio.sleep(backoff)
                 backoff = min(60.0, backoff * 2.0)
             finally:
+                was_connected = self.upstream_connected
                 self.upstream_connected = False
+                if was_connected and not self._stop.is_set():
+                    # The upstream may have missed closed candles during the gap.
+                    # Ask the REST refresh loop to repair history and send one
+                    # bootstrap to already-connected downstream consumers.
+                    self._pending_resync = True
+                    LOG.warning("Binance upstream interruption; downstream history resync pending")
 
     async def handle_upstream_message(self, message: str | bytes) -> None:
         text = message.decode("utf-8", errors="replace") if isinstance(message, bytes) else str(message)
@@ -532,7 +540,11 @@ class RelayState:
                 if self.last_rest_refresh_at > 0
                 else float("inf")
             )
-            if self.snapshot is None or seconds_since_rest_refresh >= REST_REFRESH_AFTER_SECONDS:
+            if (
+                self.snapshot is None
+                or seconds_since_rest_refresh >= REST_REFRESH_AFTER_SECONDS
+                or self._pending_resync
+            ):
                 if now >= self._rest_retry_after:
                     try:
                         fresh = await asyncio.to_thread(fetch_snapshot)
@@ -548,11 +560,13 @@ class RelayState:
                         self._rest_backoff = 30.0
                         await self.persist_snapshot()
                         self._rest_refresh_count += 1
-                        # Keep connected consumers on compact live deltas. A full
-                        # history snapshot is sent only when a consumer connects or
-                        # reconnects, where it also repairs any missed history.
-                        # Re-broadcasting this multi-symbol payload every 15 minutes
-                        # wastes downstream bandwidth and client memory/CPU.
+                        if self._pending_resync:
+                            # A full recovery snapshot is justified only after an
+                            # upstream interruption, not on every healthy 15-minute
+                            # REST maintenance refresh.
+                            self._broadcast(self.compact_bootstrap_message())
+                            self._pending_resync = False
+                            LOG.info("downstream history resync snapshot broadcast after upstream recovery")
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -640,6 +654,7 @@ class RelayState:
             "downstream_queue_capacity": 512,
             "downstream_queue_overflow_disconnects_total": self._downstream_queue_overflow_disconnects,
             "rest_refreshes_total": self._rest_refresh_count,
+            "pending_downstream_resync": self._pending_resync,
             "downstream_broadcast_intervals_seconds": {
                 "ticker": DOWNSTREAM_TICKER_INTERVAL_SECONDS,
                 "kline_5m_15m": DOWNSTREAM_FAST_KLINE_INTERVAL_SECONDS,
