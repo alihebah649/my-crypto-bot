@@ -385,11 +385,14 @@ def test_upstream_disconnect_requests_one_downstream_history_resync(monkeypatch)
 
     monkeypatch.setattr("market_data_relay.app.websockets.connect", lambda *args, **kwargs: DroppedUpstream())
 
-    async def stop_after_disconnect(_delay):
-        state._stop.set()
+    async def cancel_backoff(_delay):
+        raise asyncio.CancelledError
 
-    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", stop_after_disconnect)
-    asyncio.run(state.run_upstream())
+    monkeypatch.setattr("market_data_relay.app.asyncio.sleep", cancel_backoff)
+    try:
+        asyncio.run(state.run_upstream())
+    except asyncio.CancelledError:
+        pass
 
     assert state.upstream_connected is False
     assert state._pending_resync is True
