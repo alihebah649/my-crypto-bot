@@ -233,8 +233,6 @@ def test_relay_failover_configuration_and_rotation_are_explicit():
 
 def test_relay_failover_uses_backup_after_primary_connection_failure(monkeypatch):
     import asyncio
-    import core.binance_market_stream as stream_module
-
     feed = BinanceMarketStream(
         ["BTCUSDT"],
         relay_url="wss://primary.example.test/stream",
@@ -266,11 +264,9 @@ def test_relay_failover_uses_backup_after_primary_connection_failure(monkeypatch
         async def recv(self):
             return None
 
-    monkeypatch.setattr(
-        stream_module.websockets,
-        "connect",
-        lambda url, **kwargs: FakeConnection(url),
-    )
+    # Inject at the feed instance rather than patching the shared websockets
+    # module; other tests may own background Binance streams concurrently.
+    feed._websocket_connect = lambda url, **kwargs: FakeConnection(url)
     awaitable = feed._run_loop()
     asyncio.run(awaitable)
 
