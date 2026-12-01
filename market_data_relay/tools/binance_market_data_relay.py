@@ -25,7 +25,9 @@ SYMBOLS = [
 INTERVALS = ("5m", "15m", "1h", "4h")
 # Binance REST includes the active 5m candle; fetch one extra to retain
 # 300 closed candles after _closed_klines filters out the forming candle.
-DEFAULT_LIMITS = {"5m": 301, "15m": 300, "1h": 200, "4h": 200}
+# Match the exact client bootstrap depth. Larger 15m/1h/4h downloads were
+# previously fetched and discarded by compact_snapshot on every cold start.
+DEFAULT_LIMITS = {"5m": 301, "15m": 150, "1h": 60, "4h": 60}
 
 
 class RelayError(RuntimeError):
