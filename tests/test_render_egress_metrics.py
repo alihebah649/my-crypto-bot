@@ -16,7 +16,7 @@ def test_external_http_request_metrics_count_estimated_bytes_without_retaining_s
     after = render_egress_metrics.snapshot()["service_initiated_http_requests"]
 
     assert after["count"] == before["count"] + 1
-    assert after["estimated_payload_bytes_sent"] > before["estimated_payload_bytes_sent"]
+    assert after["estimated_payload_bytes_attempted"] > before["estimated_payload_bytes_attempted"]
     assert after["estimated_payload_bytes_by_host"]["api.telegram.org"] > 0
     safe_snapshot = json.dumps(render_egress_metrics.snapshot(), sort_keys=True)
     assert "private-token" not in safe_snapshot
