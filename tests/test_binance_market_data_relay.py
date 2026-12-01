@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import io
+import urllib.error
+from email.message import Message
+
 import pytest
 
+import market_data_relay.tools.binance_market_data_relay as relay
 from market_data_relay.tools.binance_market_data_relay import DEFAULT_LIMITS, RelayError, SYMBOLS, build_snapshot
 
 
