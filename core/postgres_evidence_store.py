@@ -15,6 +15,8 @@ import os
 import threading
 from typing import Any, Callable, Iterable, Mapping
 
+from .render_egress_metrics import record_postgres_write
+
 
 class PostgresEvidenceStore:
     """Append-only, idempotent evidence store backed by Render Postgres."""
@@ -132,6 +134,7 @@ class PostgresEvidenceStore:
                     conn = self._connect()
                     self._ensure_schema()
                     key = self._identity_key(prepared)
+                    payload_json = json.dumps(prepared, ensure_ascii=False, separators=(",", ":"))
                     result = conn.execute(
                         """
                         INSERT INTO paper_evidence
@@ -143,9 +146,10 @@ class PostgresEvidenceStore:
                         (
                             self.evidence_type,
                             key,
-                            json.dumps(prepared, ensure_ascii=False, separators=(",", ":")),
+                            payload_json,
                         ),
                     )
+                    record_postgres_write(self.evidence_type, len(payload_json.encode("utf-8")))
                     conn.commit()
                     self.last_error = None
                     return bool(getattr(result, "rowcount", 0) or 0)
@@ -169,6 +173,7 @@ class PostgresEvidenceStore:
                     inserted = 0
                     for record in prepared:
                         key = self._identity_key(record)
+                        payload_json = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
                         result = conn.execute(
                             """
                             INSERT INTO paper_evidence
@@ -179,9 +184,10 @@ class PostgresEvidenceStore:
                             (
                                 self.evidence_type,
                                 key,
-                                json.dumps(record, ensure_ascii=False, separators=(",", ":")),
+                                payload_json,
                             ),
                         )
+                        record_postgres_write(self.evidence_type, len(payload_json.encode("utf-8")))
                         inserted += int(getattr(result, "rowcount", 0) or 0)
                     conn.commit()
                     self.last_error = None
