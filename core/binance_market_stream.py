@@ -82,6 +82,9 @@ class BinanceMarketStream:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # Optional per-instance connector seam keeps failover tests isolated;
+        # production defaults to the websockets package connector.
+        self._websocket_connect = None
         self._connected = False
         self._last_event_at: float | None = None
         self._events_total = 0
@@ -167,6 +170,7 @@ class BinanceMarketStream:
         relay_endpoints = tuple(dict(endpoint) for endpoint in self._relay_endpoints)
         relay_mode = bool(relay_endpoints)
         endpoint_index = 0
+        connector = self._websocket_connect or websockets.connect
 
         while not self._stop.is_set():
             endpoint = (
@@ -185,10 +189,10 @@ class BinanceMarketStream:
                 if relay_mode:
                     # websockets 12-13 use extra_headers; newer releases use
                     # additional_headers. Support both public API variants.
-                    parameters = inspect.signature(websockets.connect).parameters
+                    parameters = inspect.signature(connector).parameters
                     header_option = "additional_headers" if "additional_headers" in parameters else "extra_headers"
                     connect_kwargs[header_option] = {"Authorization": f"Bearer {endpoint['token']}"}
-                async with websockets.connect(target_url, **connect_kwargs) as websocket:
+                async with connector(target_url, **connect_kwargs) as websocket:
                     with self._lock:
                         self._connected = True
                         self._active_relay_endpoint = endpoint["name"]
