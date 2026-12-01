@@ -249,7 +249,12 @@ def test_relay_failover_uses_backup_after_primary_connection_failure(monkeypatch
             self.url = url
 
         async def __aenter__(self):
-            attempted_urls.append(self.url)
+            attempted_urls.append({
+                "url": self.url,
+                "stop": feed._stop.is_set(),
+                "index": feed._relay_endpoint_index,
+                "configured": [(item["name"], item["url"]) for item in feed._relay_endpoints],
+            })
             if self.url.startswith("wss://primary."):
                 raise OSError("primary unavailable")
             feed._stop.set()
@@ -269,10 +274,10 @@ def test_relay_failover_uses_backup_after_primary_connection_failure(monkeypatch
     awaitable = feed._run_loop()
     asyncio.run(awaitable)
 
-    assert attempted_urls == [
+    assert [item["url"] for item in attempted_urls] == [
         "wss://primary.example.test/stream",
         "wss://backup.example.test/stream",
-    ]
+    ], attempted_urls
     health = feed.snapshot()
     assert health["active_relay_endpoint"] == "fallback"
     assert health["relay_endpoint_switches"] == 1
