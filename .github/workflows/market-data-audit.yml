@@ -31,5 +31,37 @@ jobs:
           python -m pip install pytest
           if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
 
+
+      - name: Inspect live Relay bootstrap health (public, no credentials)
+        shell: bash
+        run: |
+          response_file="$(mktemp)"
+          status="$(curl --connect-timeout 8 --max-time 25 -sS \
+            -o "$response_file" -w '%{http_code}' \
+            "https://binance-relay-backup-production.up.railway.app/healthz" || true)"
+          echo "RELAY_HEALTH_HTTP_STATUS=$status"
+          python - "$response_file" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          try:
+              data = json.loads(raw)
+          except Exception:
+              print("RELAY_HEALTH_BODY_NOT_JSON=" + raw[:500].replace("\n", " "))
+              raise SystemExit(0)
+          for key in (
+              "snapshot_ready", "upstream_connected", "upstream_healthy",
+              "symbols", "upstream_stream_count", "last_event_age_seconds",
+              "snapshot_age_seconds", "subscriber_count", "rest_refreshes_total",
+              "last_error", "last_refresh_error",
+              "downstream_payload_mb_last_60m", "downstream_payload_mb_last_24h",
+          ):
+              if key in data:
+                  value = data[key]
+                  print(f"RELAY_{key.upper()}={str(value)[:400]}")
+          PY
+
       - name: Run market-data cache flow tests
         run: python -m pytest -q tests/test_market_data_cache_flow.py tests/test_market_data_three_wave_scheduler.py
