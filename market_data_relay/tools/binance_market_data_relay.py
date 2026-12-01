@@ -15,7 +15,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-BASE_URL = os.getenv("BINANCE_API_BASE", "https://api.binance.com")
+BASE_URL = os.getenv("BINANCE_API_BASE", "https://api.binance.com").rstrip("/")
+FALLBACK_BASE_URL = os.getenv(
+    "BINANCE_API_BASE_FALLBACK", "https://data-api.binance.vision"
+).rstrip("/")
+_ACTIVE_BASE_URL = BASE_URL
 SYMBOLS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "LINKUSDT", "ADAUSDT", "DOTUSDT",
     "NEARUSDT", "ARBUSDT", "OPUSDT", "RENDERUSDT", "BNBUSDT", "AVAXUSDT",
@@ -35,6 +39,14 @@ class RelayError(RuntimeError):
 
 
 def _request_json(path: str, params: dict[str, Any], *, attempts: int = 3) -> Any:
+    """Fetch public market data, failing over between official Binance REST hosts.
+
+    HTTP 418 and 429 are never retried against another host: doing so could
+    amplify an IP ban or rate limit. Host/access failures and exhausted
+    transient failures may use the configured public-data fallback.
+    """
+    global _ACTIVE_BASE_URL
+
     query = urllib.parse.urlencode(
         {
             key: json.dumps(value, separators=(",", ":"))
@@ -43,39 +55,72 @@ def _request_json(path: str, params: dict[str, Any], *, attempts: int = 3) -> An
             for key, value in params.items()
         }
     )
-    url = f"{BASE_URL}{path}?{query}"
+    hosts: list[str] = []
+    for candidate in (_ACTIVE_BASE_URL, BASE_URL, FALLBACK_BASE_URL):
+        base = str(candidate or "").rstrip("/")
+        if base and base not in hosts:
+            hosts.append(base)
+
     last_error: Exception | None = None
+    retry_count = max(1, int(attempts))
+    for host_index, base_url in enumerate(hosts):
+        host_error: Exception | None = None
+        for attempt in range(1, retry_count + 1):
+            url = f"{base_url}{path}?{query}"
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "shadow-trading-bot-binance-relay/1.0"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    payload = json.load(response)
+                if _ACTIVE_BASE_URL != base_url:
+                    _ACTIVE_BASE_URL = base_url
+                    print(
+                        "Binance REST host switched to configured fallback",
+                        file=sys.stderr,
+                    )
+                return payload
+            except urllib.error.HTTPError as exc:
+                last_error = host_error = exc
+                if exc.code in (418, 429):
+                    body = exc.read().decode("utf-8", errors="replace")[:500]
+                    raise RelayError(
+                        f"Binance HTTP {exc.code} for {path}; refusing host failover: {body}"
+                    ) from exc
 
-    for attempt in range(1, attempts + 1):
-        request = urllib.request.Request(
-            url,
-            headers={"User-Agent": "shadow-trading-bot-binance-relay/1.0"},
-            method="GET",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as exc:
-            last_error = exc
-            if exc.code == 418:
-                raise RelayError(
-                    f"Binance returned 418 for {path}; refusing to retry a ban response"
-                ) from exc
-            if exc.code not in (429, 500, 502, 503, 504) or attempt >= attempts:
-                body = exc.read().decode("utf-8", errors="replace")[:500]
-                raise RelayError(
-                    f"Binance HTTP {exc.code} for {path}: {body}"
-                ) from exc
-            retry_after = exc.headers.get("Retry-After")
-            delay = min(float(retry_after or (5 * attempt)), 30.0)
-            time.sleep(delay + random.uniform(0.0, 1.0))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            last_error = exc
-            if attempt >= attempts:
-                raise RelayError(f"Binance request failed for {path}: {exc}") from exc
-            time.sleep(min(5.0 * attempt, 15.0))
+                # Access/routing failures are host-specific; switch immediately.
+                if exc.code in (403, 404, 451):
+                    break
 
-    raise RelayError(f"Binance request failed for {path}: {last_error}")
+                if exc.code not in (500, 502, 503, 504):
+                    body = exc.read().decode("utf-8", errors="replace")[:500]
+                    raise RelayError(
+                        f"Binance HTTP {exc.code} for {path}: {body}"
+                    ) from exc
+
+                if attempt >= retry_count:
+                    break
+                retry_after = exc.headers.get("Retry-After")
+                delay = min(float(retry_after or (5 * attempt)), 30.0)
+                time.sleep(delay + random.uniform(0.0, 1.0))
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                last_error = host_error = exc
+                if attempt >= retry_count:
+                    break
+                time.sleep(min(5.0 * attempt, 15.0))
+
+        if host_index < len(hosts) - 1:
+            print(
+                f"Binance REST host unavailable for {path}; trying configured fallback",
+                file=sys.stderr,
+            )
+            continue
+        if host_error is not None:
+            break
+
+    raise RelayError(f"Binance REST request failed across configured hosts for {path}: {last_error}") from last_error
 
 
 def _candle(raw: list[Any]) -> dict[str, Any]:
