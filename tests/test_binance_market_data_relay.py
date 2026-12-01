@@ -1,12 +1,7 @@
 from __future__ import annotations
 
-import io
-import urllib.error
-from email.message import Message
-
 import pytest
 
-import market_data_relay.tools.binance_market_data_relay as relay
 from market_data_relay.tools.binance_market_data_relay import DEFAULT_LIMITS, RelayError, SYMBOLS, build_snapshot
 
 
@@ -39,6 +34,10 @@ def test_build_snapshot_covers_22_symbols_and_four_intervals() -> None:
     assert set(snapshot["symbols"]["BTCUSDT"]["klines"]) == {"5m", "15m", "1h", "4h"}
     assert len(snapshot["symbols"]["BTCUSDT"]["klines"]["5m"]) == 100
 
+
+
+def test_default_snapshot_limits_match_consumer_history_depth() -> None:
+    assert DEFAULT_LIMITS == {"5m": 301, "15m": 150, "1h": 60, "4h": 60}
 
 
 def test_default_snapshot_keeps_300_closed_5m_candles_when_rest_includes_open_bar() -> None:
