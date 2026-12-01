@@ -14,6 +14,25 @@ try:
 except ImportError:  # pragma: no cover - only relevant during dependency install
     requests = None
 
+def _record_render_external_http_request(method, url, kwargs) -> None:
+    # Import lazily: importing the core package during sitecustomize startup
+    # would also start its delayed market-data bootstrap thread too early.
+    try:
+        from core.render_egress_metrics import record_http_request
+
+        record_http_request(
+            method=method,
+            url=str(url),
+            params=kwargs.get("params"),
+            headers=kwargs.get("headers"),
+            data=kwargs.get("data"),
+            json_payload=kwargs.get("json"),
+        )
+    except Exception:
+        # Diagnostic counters must never block an exchange or service request.
+        pass
+
+
 os.environ.setdefault("BINANCE_REST_URL", "https://data-api.binance.vision")
 
 _BINANCE_BLOCK_LOCK = threading.RLock()
@@ -262,6 +281,7 @@ if requests is not None:
                 )
                 return response
 
+        _record_render_external_http_request(method, url_string, kwargs)
         response = _original_session_request(self, method, url, **kwargs)
 
         if is_binance:

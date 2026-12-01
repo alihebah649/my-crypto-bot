@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from core.postgres_evidence_store import PostgresEvidenceStore
+from core import render_egress_metrics
 
 
 class _FakeResult:
@@ -121,7 +122,14 @@ def test_postgres_store_persists_across_new_store_instances_and_is_idempotent():
         },
     }
 
+    before_writes = render_egress_metrics.snapshot()["postgres_evidence_writes"]
     assert first.append(record) is True
+    after_first_write = render_egress_metrics.snapshot()["postgres_evidence_writes"]
+    assert after_first_write["record_count"] == before_writes["record_count"] + 1
+    assert after_first_write["json_payload_bytes_sent"] == (
+        before_writes["json_payload_bytes_sent"]
+        + len(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    )
     assert first.append(record) is False
     assert first.summary() == {
         "backend": "postgres",

@@ -36,6 +36,10 @@ def test_build_snapshot_covers_22_symbols_and_four_intervals() -> None:
 
 
 
+def test_default_snapshot_limits_match_consumer_history_depth() -> None:
+    assert DEFAULT_LIMITS == {"5m": 301, "15m": 150, "1h": 60, "4h": 60}
+
+
 def test_default_snapshot_keeps_300_closed_5m_candles_when_rest_includes_open_bar() -> None:
     assert DEFAULT_LIMITS["5m"] == 301
 
