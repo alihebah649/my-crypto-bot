@@ -182,6 +182,15 @@ class RelayState:
         self._last_downstream_broadcast_at: dict[str, float] = {}
         self._downstream_market_events_sent = 0
         self._downstream_market_events_coalesced = 0
+        self._downstream_payload_bytes_sent = 0
+        self._downstream_messages_sent = 0
+        self._downstream_bootstrap_payload_bytes_sent = 0
+        self._downstream_bootstrap_messages_sent = 0
+        self._downstream_live_payload_bytes_sent = 0
+        self._downstream_live_messages_sent = 0
+        self._downstream_queue_peak_depth = 0
+        self._downstream_queue_overflow_disconnects = 0
+        self._rest_refresh_count = 0
         self.last_rest_refresh_at = 0.0
 
     @property
@@ -441,9 +450,28 @@ class RelayState:
         for websocket, queue in list(self.subscribers.items()):
             try:
                 queue.put_nowait(message)
+                self._downstream_queue_peak_depth = max(
+                    self._downstream_queue_peak_depth, queue.qsize()
+                )
             except asyncio.QueueFull:
+                self._downstream_queue_overflow_disconnects += 1
                 self.subscribers.pop(websocket, None)
                 asyncio.create_task(websocket.close(code=1013, message=b"consumer too slow"))
+
+    def record_downstream_send(self, message: str, *, bootstrap: bool = False) -> None:
+        """Record UTF-8 payload bytes after a successful downstream WebSocket send.
+
+        These counters measure application payload bytes, not WebSocket/TLS framing.
+        """
+        payload_bytes = len(message.encode("utf-8"))
+        self._downstream_payload_bytes_sent += payload_bytes
+        self._downstream_messages_sent += 1
+        if bootstrap:
+            self._downstream_bootstrap_payload_bytes_sent += payload_bytes
+            self._downstream_bootstrap_messages_sent += 1
+        else:
+            self._downstream_live_payload_bytes_sent += payload_bytes
+            self._downstream_live_messages_sent += 1
 
     def compact_bootstrap_message(self) -> str:
         if self.snapshot is None:
@@ -476,7 +504,12 @@ class RelayState:
                         self.last_refresh_error = None
                         self._rest_backoff = 30.0
                         await self.persist_snapshot()
-                        self._broadcast(self.compact_bootstrap_message())
+                        self._rest_refresh_count += 1
+                        # Keep connected consumers on compact live deltas. A full
+                        # history snapshot is sent only when a consumer connects or
+                        # reconnects, where it also repairs any missed history.
+                        # Re-broadcasting this multi-symbol payload every 15 minutes
+                        # wastes downstream bandwidth and client memory/CPU.
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -536,6 +569,17 @@ class RelayState:
                 / max(1, self._downstream_market_events_sent + self._downstream_market_events_coalesced),
                 4,
             ),
+            "downstream_payload_bytes_sent_total": self._downstream_payload_bytes_sent,
+            "downstream_payload_mb_sent_total": round(self._downstream_payload_bytes_sent / 1_000_000, 3),
+            "downstream_messages_sent_total": self._downstream_messages_sent,
+            "downstream_bootstrap_payload_bytes_sent_total": self._downstream_bootstrap_payload_bytes_sent,
+            "downstream_bootstrap_messages_sent_total": self._downstream_bootstrap_messages_sent,
+            "downstream_live_payload_bytes_sent_total": self._downstream_live_payload_bytes_sent,
+            "downstream_live_messages_sent_total": self._downstream_live_messages_sent,
+            "downstream_queue_peak_depth": self._downstream_queue_peak_depth,
+            "downstream_queue_capacity": 512,
+            "downstream_queue_overflow_disconnects_total": self._downstream_queue_overflow_disconnects,
+            "rest_refreshes_total": self._rest_refresh_count,
             "downstream_broadcast_intervals_seconds": {
                 "ticker": DOWNSTREAM_TICKER_INTERVAL_SECONDS,
                 "kline_5m_15m": DOWNSTREAM_FAST_KLINE_INTERVAL_SECONDS,
@@ -576,12 +620,15 @@ async def stream_handler(request: web.Request) -> web.StreamResponse:
     state.subscribers[websocket] = queue
     sender: asyncio.Task | None = None
     try:
-        await websocket.send_str(state.compact_bootstrap_message())
+        bootstrap_message = state.compact_bootstrap_message()
+        await websocket.send_str(bootstrap_message)
+        state.record_downstream_send(bootstrap_message, bootstrap=True)
 
         async def send_pending() -> None:
             while not websocket.closed:
                 message = await queue.get()
                 await websocket.send_str(message)
+                state.record_downstream_send(message)
 
         sender = asyncio.create_task(send_pending(), name="relay-subscriber-sender")
         async for message in websocket:
