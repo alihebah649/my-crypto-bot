@@ -6,6 +6,7 @@ portfolio. Closed outcomes remain append-only in their own evidence types.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import time
@@ -72,6 +73,7 @@ class PostgresPaperLabState:
             raise RuntimeError(f"incomplete {self.venue} Paper lab state snapshot")
         execution_adapter.restore_snapshot(account)
         position_repository.restore_snapshot(positions)
+        self._restore_compatibility_entry_contexts(position_repository)
         self._last_state_hash = self._snapshot_hash(account, positions)
         return True
 
@@ -91,6 +93,7 @@ class PostgresPaperLabState:
         positions = position_repository.export_snapshot(
             closed_since_epoch=time.time() - 40.0 * 24.0 * 60.0 * 60.0
         )
+        self._compact_duplicate_entry_contexts(positions)
         state_hash = self._snapshot_hash(account, positions)
         if state_hash == self._last_state_hash:
             return False
@@ -109,6 +112,50 @@ class PostgresPaperLabState:
             )
         self._last_state_hash = state_hash
         return True
+
+    @staticmethod
+    def _compact_duplicate_entry_contexts(positions: dict[str, Any]) -> None:
+        """Keep one durable copy of the immutable entry context per position.
+
+        ShadowTradeManagerRuntime mirrors the same context into three Position
+        fields for in-memory compatibility. PositionRepository.export_snapshot()
+        serializes all three copies, so rewriting the lab state row every minute
+        otherwise transmits the same potentially large strategy snapshot three
+        times. The canonical copy is Position.entry_context; outcome evidence
+        continues to read it unchanged.
+        """
+        rows = positions.get("positions", [])
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            canonical = row.get("entry_context")
+            if not isinstance(canonical, dict):
+                continue
+            for metadata_key in ("entry_metadata", "metadata"):
+                metadata = row.get(metadata_key)
+                if (
+                    isinstance(metadata, dict)
+                    and metadata.get("entry_context") == canonical
+                ):
+                    metadata.pop("entry_context", None)
+
+    @staticmethod
+    def _restore_compatibility_entry_contexts(position_repository: PositionRepository) -> None:
+        """Rebuild the in-memory mirrors omitted from compact durable snapshots."""
+        for position in position_repository.get_all():
+            canonical = getattr(position, "entry_context", None)
+            if not isinstance(canonical, dict):
+                continue
+            if isinstance(position.entry_metadata, dict):
+                position.entry_metadata.setdefault(
+                    "entry_context", deepcopy(canonical)
+                )
+            if isinstance(position.metadata, dict):
+                position.metadata.setdefault(
+                    "entry_context", deepcopy(canonical)
+                )
 
     @staticmethod
     def _snapshot_hash(account: dict[str, Any], positions: dict[str, Any]) -> str:
