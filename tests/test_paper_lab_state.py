@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import time
 
@@ -211,14 +213,15 @@ def test_paper_lab_snapshot_keeps_active_and_recent_closed_risk_ledger_positions
         for (kind, _identity), payload in db.rows.items()
         if kind == "PAPER_LAB_STATE_OKX"
     )
+    _account, saved_positions = state._decode_snapshot_payload(snapshot)
     saved_ids = {
         item["position_id"]
-        for item in snapshot["positions"]["positions"]
+        for item in saved_positions["positions"]
     }
     assert saved_ids == {"recent-closed", "active-position"}
 
     restored = PositionRepository()
-    restored.restore_snapshot(snapshot["positions"])
+    restored.restore_snapshot(saved_positions)
     assert restored.get("old-closed") is None
     assert restored.get("recent-closed").status is PositionStatus.CLOSED
     assert restored.get("active-position").status is PositionStatus.OPEN
@@ -256,7 +259,10 @@ def test_lab_state_deduplicates_entry_context_in_storage_and_restores_runtime_mi
 
     assert state.save(adapter, repository) is True
     stored = db.rows[("PAPER_LAB_STATE_BYBIT", "paper_venue_lab_runtime_v1")]
-    stored_position = stored["positions"]["positions"][0]
+    assert stored["state_compression"] == "gzip+base64+json"
+    assert "account" not in stored
+    assert "positions" not in stored
+    stored_position = state._decode_snapshot_payload(stored)[1]["positions"][0]
 
     assert stored_position["entry_context"] == context
     assert "entry_context" not in stored_position["entry_metadata"]
@@ -264,7 +270,7 @@ def test_lab_state_deduplicates_entry_context_in_storage_and_restores_runtime_mi
     stored_bytes = len(
         json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     )
-    assert stored_bytes < uncompressed_bytes * 0.5
+    assert stored_bytes < uncompressed_bytes * 0.25
 
     restored_state = PostgresPaperLabState(
         "postgres://test", venue="BYBIT", connect_factory=connect
@@ -280,3 +286,45 @@ def test_lab_state_deduplicates_entry_context_in_storage_and_restores_runtime_mi
     assert restored.metadata["entry_context"] == context
     # A no-change save after restore remains idempotent and sends no new row.
     assert restored_state.save(restored_adapter, restored_repository) is False
+
+
+
+def test_paper_lab_state_loads_legacy_uncompressed_rows():
+    db = FakeDatabase()
+    account = {
+        "version": 1,
+        "cash": 876.5,
+        "reserved": 0.0,
+        "assets": {"BTCUSDT": 0.01},
+        "market_prices": {},
+        "fee_rate": 0.001,
+    }
+    positions = {"version": 1, "positions": []}
+    db.rows[("PAPER_LAB_STATE_OKX", "paper_venue_lab_runtime_v1")] = {
+        "record_id": "paper_venue_lab_runtime_v1",
+        "schema_version": 1,
+        "venue": "OKX",
+        "account": account,
+        "positions": positions,
+    }
+
+    def connect(_url):
+        return FakeConnection(db)
+
+    state = PostgresPaperLabState(
+        "postgres://test", venue="OKX", connect_factory=connect
+    )
+    adapter = PaperExecutionAdapter(initial_cash=1000.0, fee_rate=0.001)
+    repository = PositionRepository()
+    assert state.load_into(adapter, repository) is True
+    assert adapter.balance.cash == pytest.approx(876.5)
+    assert adapter.balance.assets == {"BTCUSDT": pytest.approx(0.01)}
+    assert state.save(adapter, repository) is False
+
+
+def test_compressed_paper_lab_state_payload_rejects_corrupt_data():
+    with pytest.raises(ValueError, match="unable to decode compressed Paper lab state"):
+        PostgresPaperLabState._decode_snapshot_payload({
+            "state_compression": "gzip+base64+json",
+            "state_payload": base64.b64encode(b"not-gzip").decode("ascii"),
+        })
