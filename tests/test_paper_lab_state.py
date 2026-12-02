@@ -222,3 +222,61 @@ def test_paper_lab_snapshot_keeps_active_and_recent_closed_risk_ledger_positions
     assert restored.get("old-closed") is None
     assert restored.get("recent-closed").status is PositionStatus.CLOSED
     assert restored.get("active-position").status is PositionStatus.OPEN
+
+
+
+def test_lab_state_deduplicates_entry_context_in_storage_and_restores_runtime_mirrors():
+    db = FakeDatabase()
+
+    def connect(_url):
+        return FakeConnection(db)
+
+    state = PostgresPaperLabState(
+        "postgres://test", venue="BYBIT", connect_factory=connect
+    )
+    adapter = PaperExecutionAdapter(initial_cash=1000.0, fee_rate=0.001)
+    repository = PositionRepository()
+    position = _position("bybit-context-1", "BTCUSDT", 50_000.0)
+    context = {
+        "schema_version": 1,
+        "strategy_score": {
+            "reasons": ["ENTRY_CONTEXT_EVIDENCE"] * 500,
+            "diagnostic_payload": "x" * 24_000,
+        },
+    }
+    position.entry_context = context
+    position.entry_metadata["entry_context"] = json.loads(json.dumps(context))
+    position.metadata["entry_context"] = json.loads(json.dumps(context))
+    repository.add(position)
+
+    uncompressed_snapshot = repository.export_snapshot()
+    uncompressed_bytes = len(
+        json.dumps(uncompressed_snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+
+    assert state.save(adapter, repository) is True
+    stored = db.rows[("PAPER_LAB_STATE_BYBIT", "paper_venue_lab_runtime_v1")]
+    stored_position = stored["positions"]["positions"][0]
+
+    assert stored_position["entry_context"] == context
+    assert "entry_context" not in stored_position["entry_metadata"]
+    assert "entry_context" not in stored_position["metadata"]
+    stored_bytes = len(
+        json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    assert stored_bytes < uncompressed_bytes * 0.5
+
+    restored_state = PostgresPaperLabState(
+        "postgres://test", venue="BYBIT", connect_factory=connect
+    )
+    restored_adapter = PaperExecutionAdapter(initial_cash=1000.0, fee_rate=0.001)
+    restored_repository = PositionRepository()
+    assert restored_state.load_into(restored_adapter, restored_repository) is True
+
+    restored = restored_repository.get("bybit-context-1")
+    assert restored is not None
+    assert restored.entry_context == context
+    assert restored.entry_metadata["entry_context"] == context
+    assert restored.metadata["entry_context"] == context
+    # A no-change save after restore remains idempotent and sends no new row.
+    assert restored_state.save(restored_adapter, restored_repository) is False
