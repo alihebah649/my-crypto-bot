@@ -6,7 +6,9 @@ portfolio. Closed outcomes remain append-only in their own evidence types.
 """
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
+import gzip
 import hashlib
 import json
 import time
@@ -18,6 +20,7 @@ from trade_manager.repository import PositionRepository
 
 _SUPPORTED_VENUES = {"BINANCE", "BYBIT", "OKX"}
 _STATE_RECORD_ID = "paper_venue_lab_runtime_v1"
+_STATE_COMPRESSION = "gzip+base64+json"
 
 
 class PostgresPaperLabState:
@@ -67,8 +70,7 @@ class PostgresPaperLabState:
         if int(record.get("schema_version", 0) or 0) != self.SCHEMA_VERSION:
             raise RuntimeError(f"unsupported {self.venue} Paper lab state schema")
 
-        account = record.get("account")
-        positions = record.get("positions")
+        account, positions = self._decode_snapshot_payload(record)
         if not isinstance(account, dict) or not isinstance(positions, dict):
             raise RuntimeError(f"incomplete {self.venue} Paper lab state snapshot")
         execution_adapter.restore_snapshot(account)
@@ -98,12 +100,23 @@ class PostgresPaperLabState:
         if state_hash == self._last_state_hash:
             return False
 
+        canonical_payload = json.dumps(
+            {"account": account, "positions": positions},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        compressed_payload = gzip.compress(
+            canonical_payload,
+            compresslevel=6,
+            mtime=0,
+        )
         record = {
             "record_id": _STATE_RECORD_ID,
             "schema_version": self.SCHEMA_VERSION,
             "venue": self.venue,
-            "account": account,
-            "positions": positions,
+            "state_compression": _STATE_COMPRESSION,
+            "state_payload": base64.b64encode(compressed_payload).decode("ascii"),
         }
         if not self.store.upsert(record):
             raise RuntimeError(
@@ -112,6 +125,36 @@ class PostgresPaperLabState:
             )
         self._last_state_hash = state_hash
         return True
+
+    @staticmethod
+    def _decode_snapshot_payload(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Decode current compressed snapshots and retain compatibility with legacy rows."""
+        compression = record.get("state_compression")
+        if compression is None:
+            # Existing rows written before compression remain readable until
+            # the next state change replaces them in the compressed format.
+            account = record.get("account")
+            positions = record.get("positions")
+        elif compression == _STATE_COMPRESSION:
+            encoded = record.get("state_payload")
+            if not isinstance(encoded, str) or not encoded:
+                raise ValueError("compressed Paper lab state payload is missing")
+            try:
+                compressed = base64.b64decode(encoded, validate=True)
+                payload = json.loads(gzip.decompress(compressed).decode("utf-8"))
+            except Exception as exc:
+                raise ValueError(
+                    f"unable to decode compressed Paper lab state: {type(exc).__name__}"
+                ) from exc
+            if not isinstance(payload, dict):
+                raise ValueError("compressed Paper lab state payload must be an object")
+            account = payload.get("account")
+            positions = payload.get("positions")
+        else:
+            raise ValueError(f"unsupported Paper lab state compression: {compression!r}")
+        if not isinstance(account, dict) or not isinstance(positions, dict):
+            raise ValueError("incomplete Paper lab state snapshot")
+        return account, positions
 
     @staticmethod
     def _compact_duplicate_entry_contexts(positions: dict[str, Any]) -> None:
