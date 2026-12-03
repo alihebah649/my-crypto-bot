@@ -15,7 +15,7 @@ import os
 import threading
 from typing import Any, Callable, Iterable, Mapping
 
-from .render_egress_metrics import record_postgres_write
+from .render_egress_metrics import record_postgres_read, record_postgres_write
 
 
 class PostgresEvidenceStore:
@@ -116,6 +116,20 @@ class PostgresEvidenceStore:
         )
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def _record_read_payloads(self, operation: str, payloads: Iterable[Any]) -> None:
+        """Estimate the decoded JSON payload returned by one SELECT operation."""
+        safe_rows = [self._safe(row) for row in payloads if isinstance(row, Mapping)]
+        payload_bytes = sum(
+            len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            for row in safe_rows
+        )
+        record_postgres_read(
+            self.evidence_type,
+            operation,
+            len(safe_rows),
+            payload_bytes,
+        )
+
     def append(self, record: Mapping[str, Any]) -> bool:
         return self.append_many((record,)) == 1
 
@@ -210,6 +224,12 @@ class PostgresEvidenceStore:
             (self.evidence_type,),
         ).fetchone()
         count = int(row[0]) if row else 0
+        record_postgres_read(
+            self.evidence_type,
+            "retention_count",
+            1 if row else 0,
+            len(str(count).encode("utf-8")),
+        )
         if count <= self.max_records:
             return
         delete_count = count - self.max_records
@@ -246,6 +266,10 @@ class PostgresEvidenceStore:
                         """,
                         (self.evidence_type, key),
                     ).fetchone()
+                    self._record_read_payloads(
+                        "get_by_identity",
+                        [row[0]] if row and isinstance(row[0], Mapping) else [],
+                    )
                     self.last_error = None
                     if not row or not isinstance(row[0], Mapping):
                         return None
@@ -285,6 +309,7 @@ class PostgresEvidenceStore:
                             dict(row[0]) for row in rows
                             if row and isinstance(row[0], Mapping)
                         )
+                    self._record_read_payloads("read_by_identity_keys", rows_out)
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -328,6 +353,7 @@ class PostgresEvidenceStore:
                             dict(row[0]) for row in rows
                             if row and isinstance(row[0], Mapping)
                         )
+                    self._record_read_payloads("read_by_payload_values", rows_out)
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -353,8 +379,10 @@ class PostgresEvidenceStore:
                         """,
                         (self.evidence_type,),
                     ).fetchall()
+                    records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    self._record_read_payloads("read_all", records)
                     self.last_error = None
-                    return [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    return records
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     self._reset_connection()
@@ -402,8 +430,10 @@ class PostgresEvidenceStore:
                             str(end_utc),
                         ),
                     ).fetchall()
+                    records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    self._record_read_payloads("read_time_range", records)
                     self.last_error = None
-                    return [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    return records
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     self._reset_connection()
@@ -421,8 +451,15 @@ class PostgresEvidenceStore:
                         "SELECT COUNT(*) FROM paper_evidence WHERE evidence_type = %s",
                         (self.evidence_type,),
                     ).fetchone()
+                    count = int(row[0]) if row else 0
+                    record_postgres_read(
+                        self.evidence_type,
+                        "count",
+                        1 if row else 0,
+                        len(str(count).encode("utf-8")),
+                    )
                     self.last_error = None
-                    return int(row[0]) if row else 0
+                    return count
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     self._reset_connection()
