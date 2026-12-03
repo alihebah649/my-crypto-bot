@@ -6,7 +6,7 @@ existing Binance-oriented Paper strategy code.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 import requests
@@ -35,10 +35,16 @@ class BybitMarketDataClient:
     base_url: str = "https://api.bybit.com"
     timeout_seconds: float = 12.0
     user_agent: str = "ShadowTradingBot/Paper-BybitMarketData"
+    _session: requests.Session = field(
+        default_factory=requests.Session,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         try:
-            response = requests.get(
+            response = self._session.get(
                 f"{self.base_url.rstrip('/')}{path}",
                 params=params,
                 headers={"User-Agent": self.user_agent},
@@ -100,15 +106,25 @@ class BybitMarketDataClient:
         wanted = {str(symbol).upper() for symbol in symbols}
         if not wanted:
             return {}
-        payload = self._get("/v5/market/tickers", {"category": "spot"})
-        rows = ((payload.get("result") or {}).get("list") or [])
         result: dict[str, dict[str, Any]] = {}
-        for item in rows:
-            if not isinstance(item, dict):
-                continue
-            symbol = str(item.get("symbol", "")).upper()
-            if symbol in wanted:
-                result[symbol] = self._normalize_ticker(item)
+        # Bybit returns the entire Spot ticker universe when symbol is omitted.
+        # Request only the symbols owned by this Paper shard so one 11-symbol
+        # refresh does not download every Spot market every cache interval.
+        # Reuse one HTTP session to keep the sequential, rate-safe requests on
+        # pooled connections instead of opening a new TCP/TLS connection per symbol.
+        for symbol in sorted(wanted):
+            payload = self._get(
+                "/v5/market/tickers",
+                {"category": "spot", "symbol": symbol},
+            )
+            rows = ((payload.get("result") or {}).get("list") or [])
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                returned_symbol = str(item.get("symbol", "")).upper()
+                if returned_symbol == symbol:
+                    result[symbol] = self._normalize_ticker(item)
+                    break
         return result
 
     def fetch_klines(

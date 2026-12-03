@@ -18,45 +18,51 @@ class FakeResponse:
         return self._payload
 
 
-def test_bybit_ticker_normalization(monkeypatch):
-    calls = {}
+def test_bybit_ticker_normalization_requests_only_requested_symbols(monkeypatch):
+    calls = []
 
-    def fake_get(url, params=None, headers=None, timeout=None):
-        calls.update({"url": url, "params": params, "headers": headers, "timeout": timeout})
-        return FakeResponse(
-            {
-                "retCode": 0,
-                "retMsg": "OK",
-                "result": {
-                    "category": "spot",
-                    "list": [
-                        {
-                            "symbol": "FETUSDT",
-                            "bid1Price": "0.2380",
-                            "ask1Price": "0.2383",
-                            "lastPrice": "0.2382",
-                            "price24hPcnt": "0.0125",
-                            "turnover24h": "12345.6",
-                            "volume24h": "50000",
-                            "highPrice24h": "0.25",
-                            "lowPrice24h": "0.22",
-                        }
-                    ],
-                },
-            }
-        )
+    def fake_get(_session, url, params=None, headers=None, timeout=None):
+        calls.append({
+            "url": url,
+            "params": dict(params or {}),
+            "headers": dict(headers or {}),
+            "timeout": timeout,
+        })
+        symbol = params["symbol"]
+        ticker = {
+            "symbol": symbol,
+            "bid1Price": "0.2380",
+            "ask1Price": "0.2383",
+            "lastPrice": "0.2382",
+            "price24hPcnt": "0.0125",
+            "turnover24h": "12345.6",
+            "volume24h": "50000",
+            "highPrice24h": "0.25",
+            "lowPrice24h": "0.22",
+        }
+        return FakeResponse({
+            "retCode": 0,
+            "retMsg": "OK",
+            "result": {"category": "spot", "list": [ticker]},
+        })
 
-    monkeypatch.setattr(requests, "get", fake_get)
-    result = BybitMarketDataClient().fetch_tickers(["FETUSDT"])
+    monkeypatch.setattr(requests.Session, "get", fake_get)
+    result = BybitMarketDataClient().fetch_tickers(["FETUSDT", "BTCUSDT", "FETUSDT"])
 
-    assert calls["url"].endswith("/v5/market/tickers")
-    assert calls["params"] == {"category": "spot"}
+    assert len(calls) == 2
+    assert all(call["url"].endswith("/v5/market/tickers") for call in calls)
+    assert [call["params"] for call in calls] == [
+        {"category": "spot", "symbol": "BTCUSDT"},
+        {"category": "spot", "symbol": "FETUSDT"},
+    ]
+    assert all(call["headers"]["User-Agent"] == "ShadowTradingBot/Paper-BybitMarketData" for call in calls)
     assert result["FETUSDT"]["lastPrice"] == 0.2382
     assert result["FETUSDT"]["bidPrice"] == 0.238
     assert result["FETUSDT"]["askPrice"] == 0.2383
     assert result["FETUSDT"]["quoteVolume"] == 12345.6
     assert result["FETUSDT"]["priceChangePercent"] == 1.25
     assert result["FETUSDT"]["market_data_source"] == "BYBIT"
+    assert result["BTCUSDT"]["symbol"] == "BTCUSDT"
 
 
 def test_bybit_kline_normalization_reverses_response_and_derives_close_time(monkeypatch):
@@ -65,7 +71,7 @@ def test_bybit_kline_normalization_reverses_response_and_derives_close_time(monk
         ["0", "1", "1.2", "0.9", "1.1", "10", "unused"],
     ]
 
-    def fake_get(url, params=None, headers=None, timeout=None):
+    def fake_get(_session, url, params=None, headers=None, timeout=None):
         assert url.endswith("/v5/market/kline")
         assert params == {
             "category": "spot",
@@ -75,7 +81,7 @@ def test_bybit_kline_normalization_reverses_response_and_derives_close_time(monk
         }
         return FakeResponse({"retCode": 0, "retMsg": "OK", "result": {"list": rows}})
 
-    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests.Session, "get", fake_get)
     candles = BybitMarketDataClient().fetch_klines("FETUSDT", "5m", 2)
 
     assert [c["open_time"] for c in candles] == [0, 300000]
@@ -85,10 +91,10 @@ def test_bybit_kline_normalization_reverses_response_and_derives_close_time(monk
 
 
 def test_bybit_rate_limit_raises_market_data_error(monkeypatch):
-    def fake_get(*args, **kwargs):
+    def fake_get(_session, *args, **kwargs):
         return FakeResponse({"retCode": 0}, status_code=403, text="access too frequent")
 
-    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests.Session, "get", fake_get)
     with pytest.raises(BybitMarketDataError):
         BybitMarketDataClient().fetch_tickers(["FETUSDT"])
 
