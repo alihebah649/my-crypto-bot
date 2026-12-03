@@ -254,3 +254,36 @@ def test_selected_venue_websocket_health_never_falls_back_to_binance_in_okx_mode
     assert snapshot["available"] is False
     assert snapshot["connected"] is False
     assert snapshot["reason"] == "SELECTED_VENUE_STREAM_UNAVAILABLE"
+
+
+def test_okx_fetch_single_ticker_uses_instrument_filter_and_persistent_session(monkeypatch):
+    client = OKXMarketDataClient()
+    calls = {}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        calls.update({"url": url, "params": params, "headers": headers, "timeout": timeout})
+        return FakeResponse({
+            "code": "0",
+            "msg": "",
+            "data": [{
+                "instId": "BTC-USDT",
+                "last": "60000",
+                "bidPx": "59999",
+                "askPx": "60001",
+                "open24h": "59000",
+                "vol24h": "12.5",
+                "volCcy24h": "750000",
+                "high24h": "61000",
+                "low24h": "58000",
+                "ts": "1791500000000",
+            }],
+        })
+
+    monkeypatch.setattr(client._ticker_session, "get", fake_get)
+    ticker = client.fetch_ticker("BTCUSDT")
+
+    assert calls["url"].endswith("/api/v5/market/ticker")
+    assert calls["params"] == {"instId": "BTC-USDT"}
+    assert ticker["symbol"] == "BTCUSDT"
+    assert ticker["lastPrice"] == 60000.0
+    assert ticker["event_time"] == "1791500000000"
