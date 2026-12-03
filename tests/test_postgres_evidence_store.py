@@ -168,15 +168,22 @@ def test_postgres_reads_track_decoded_payload_bytes_by_type_and_operation():
     assert store.append(record) is True
 
     before = render_egress_metrics.snapshot()["postgres_evidence_reads"]
+    before_queries = render_egress_metrics.snapshot()["postgres_query_requests"]
     assert store.read_all() == [record]
     assert store.get_by_identity("POS-READ-1") == record
     assert store.count() == 1
     after = render_egress_metrics.snapshot()["postgres_evidence_reads"]
+    after_queries = render_egress_metrics.snapshot()["postgres_query_requests"]
 
     expected_bytes = len(
         json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     )
     assert after["query_count"] == before["query_count"] + 3
+    assert after_queries["query_count"] == before_queries["query_count"] + 3
+    assert after_queries["estimated_request_bytes"] > before_queries["estimated_request_bytes"]
+    assert after_queries["query_count_by_evidence_type_operation"][
+        "PAPER_OUTCOME_READ_TELEMETRY:read_all"
+    ] >= 1
     assert after["returned_row_count"] == before["returned_row_count"] + 2
     assert after["json_payload_bytes_returned"] == before["json_payload_bytes_returned"] + (
         expected_bytes * 2 + len(b"1")
