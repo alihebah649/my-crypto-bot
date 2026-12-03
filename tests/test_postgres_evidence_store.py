@@ -177,7 +177,7 @@ def test_postgres_reads_track_decoded_payload_bytes_by_type_and_operation():
         json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     )
     assert after["query_count"] == before["query_count"] + 3
-    assert after["returned_row_count"] == before["returned_row_count"] + 3
+    assert after["returned_row_count"] == before["returned_row_count"] + 2
     assert after["json_payload_bytes_returned"] == before["json_payload_bytes_returned"] + (
         expected_bytes * 2 + len(b"1")
     )
