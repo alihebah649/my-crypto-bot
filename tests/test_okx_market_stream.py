@@ -132,3 +132,28 @@ def test_okx_health_requires_both_public_and_business_connections():
     assert stream.snapshot()["connected"] is False
     stream._set_connection_state("business", True)
     assert stream.snapshot()["connected"] is True
+
+
+def test_okx_rest_ticker_mode_skips_public_ticker_socket_and_keeps_candle_health():
+    stream = OKXMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream.set_ticker_websocket_enabled(False)
+
+    assert stream.ticker_subscription_args == []
+    assert len(stream.candle_subscription_args) == 1
+    assert stream.stream_count == 1
+
+    stream._set_connection_state("business", True)
+    snapshot = stream.snapshot()
+    assert snapshot["connected"] is True
+    assert snapshot["public_connected"] is True
+    assert snapshot["public_websocket_connected"] is False
+    assert snapshot["business_connected"] is True
+    assert snapshot["ticker_websocket_enabled"] is False
+
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT",
+        "lastPrice": 60000,
+        "bidPrice": 59999,
+        "askPrice": 60001,
+    }, transport="REST_POLL") is True
+    assert stream.snapshot()["ticker_rest_updates"] == 1
