@@ -319,6 +319,55 @@ class PostgresEvidenceStore:
                         return None
         return None
 
+    def existing_identity_keys(self, identity_keys: Iterable[str]) -> set[str]:
+        """Return which stable identities already exist without fetching JSON payloads."""
+        keys = list(dict.fromkeys(
+            str(value).strip() for value in identity_keys if str(value).strip()
+        ))
+        if not keys:
+            self.last_error = None
+            return set()
+        found: set[str] = set()
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    self._ensure_schema()
+                    conn = self._connect()
+                    for offset in range(0, len(keys), 500):
+                        batch = keys[offset:offset + 500]
+                        rows = self._execute(
+                            conn,
+                            "existing_identity_keys",
+                            """
+                            SELECT identity_key
+                            FROM paper_evidence
+                            WHERE evidence_type = %s
+                              AND identity_key = ANY(%s::text[])
+                            """,
+                            (self.evidence_type, batch),
+                        ).fetchall()
+                        existing = [
+                            str(row[0]) for row in rows
+                            if row and row[0] is not None
+                        ]
+                        found.update(existing)
+                        record_postgres_read(
+                            self.evidence_type,
+                            "existing_identity_keys",
+                            len(existing),
+                            sum(len(value.encode("utf-8")) for value in existing),
+                        )
+                    self.last_error = None
+                    return found
+                except Exception as exc:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self._reset_connection()
+                    self._initialized = False
+                    found = set()
+                    if attempt == 1:
+                        return set()
+        return set()
+
     def read_by_identity_keys(self, identity_keys: Iterable[str]) -> list[dict[str, Any]]:
         """Fetch only selected evidence identities without materializing the store."""
         keys = list(dict.fromkeys(str(value).strip() for value in identity_keys if str(value).strip()))
