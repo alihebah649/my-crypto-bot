@@ -15,7 +15,7 @@ import os
 import threading
 from typing import Any, Callable, Iterable, Mapping
 
-from .render_egress_metrics import record_postgres_write
+from .render_egress_metrics import record_postgres_query, record_postgres_read, record_postgres_write
 
 
 class PostgresEvidenceStore:
@@ -56,6 +56,29 @@ class PostgresEvidenceStore:
             return value
         return str(value)
 
+    def _execute(self, conn: Any, operation: str, sql: str, params: Any = ()) -> Any:
+        """Run SQL while estimating request bytes sent to the database."""
+        sql_bytes = len(str(sql).encode("utf-8"))
+        try:
+            parameter_bytes = (
+                0 if params is None or params == () else len(
+                    json.dumps(
+                        self._safe(params),
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                )
+            )
+        except (TypeError, ValueError):
+            parameter_bytes = len(str(params).encode("utf-8"))
+        record_postgres_query(
+            self.evidence_type,
+            operation,
+            sql_bytes,
+            parameter_bytes,
+        )
+        return conn.execute(sql, params)
+
     def _connect(self) -> Any:
         if self._conn is not None and not getattr(self._conn, "closed", False):
             return self._conn
@@ -82,7 +105,9 @@ class PostgresEvidenceStore:
         if self._initialized:
             return
         conn = self._connect()
-        conn.execute(
+        self._execute(
+            conn,
+            "create_table",
             """
             CREATE TABLE IF NOT EXISTS paper_evidence (
                 id BIGSERIAL PRIMARY KEY,
@@ -94,7 +119,9 @@ class PostgresEvidenceStore:
             )
             """
         )
-        conn.execute(
+        self._execute(
+            conn,
+            "create_index",
             """
             CREATE INDEX IF NOT EXISTS idx_paper_evidence_type_recorded
             ON paper_evidence (evidence_type, recorded_at, id)
@@ -116,6 +143,20 @@ class PostgresEvidenceStore:
         )
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def _record_read_payloads(self, operation: str, payloads: Iterable[Any]) -> None:
+        """Estimate the decoded JSON payload returned by one SELECT operation."""
+        safe_rows = [self._safe(row) for row in payloads if isinstance(row, Mapping)]
+        payload_bytes = sum(
+            len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            for row in safe_rows
+        )
+        record_postgres_read(
+            self.evidence_type,
+            operation,
+            len(safe_rows),
+            payload_bytes,
+        )
+
     def append(self, record: Mapping[str, Any]) -> bool:
         return self.append_many((record,)) == 1
 
@@ -135,7 +176,9 @@ class PostgresEvidenceStore:
                     self._ensure_schema()
                     key = self._identity_key(prepared)
                     payload_json = json.dumps(prepared, ensure_ascii=False, separators=(",", ":"))
-                    result = conn.execute(
+                    result = self._execute(
+                        conn,
+                        "upsert",
                         """
                         INSERT INTO paper_evidence
                             (evidence_type, identity_key, payload)
@@ -174,7 +217,9 @@ class PostgresEvidenceStore:
                     for record in prepared:
                         key = self._identity_key(record)
                         payload_json = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-                        result = conn.execute(
+                        result = self._execute(
+                            conn,
+                            "append",
                             """
                             INSERT INTO paper_evidence
                                 (evidence_type, identity_key, payload)
@@ -205,15 +250,25 @@ class PostgresEvidenceStore:
         # Evidence volume in this experiment is expected to remain well below
         # the bound. Keep the retention rule explicit without deleting history
         # during normal operation unless the configured ceiling is exceeded.
-        row = conn.execute(
+        row = self._execute(
+            conn,
+            "retention_count",
             "SELECT COUNT(*) FROM paper_evidence WHERE evidence_type = %s",
             (self.evidence_type,),
         ).fetchone()
         count = int(row[0]) if row else 0
+        record_postgres_read(
+            self.evidence_type,
+            "retention_count",
+            0,
+            len(str(count).encode("utf-8")),
+        )
         if count <= self.max_records:
             return
         delete_count = count - self.max_records
-        conn.execute(
+        self._execute(
+            conn,
+            "retention_delete",
             """
             DELETE FROM paper_evidence
             WHERE id IN (
@@ -237,7 +292,9 @@ class PostgresEvidenceStore:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
-                    row = self._connect().execute(
+                    row = self._execute(
+                        self._connect(),
+                        "get_by_identity",
                         """
                         SELECT payload
                         FROM paper_evidence
@@ -246,6 +303,10 @@ class PostgresEvidenceStore:
                         """,
                         (self.evidence_type, key),
                     ).fetchone()
+                    self._record_read_payloads(
+                        "get_by_identity",
+                        [row[0]] if row and isinstance(row[0], Mapping) else [],
+                    )
                     self.last_error = None
                     if not row or not isinstance(row[0], Mapping):
                         return None
@@ -272,7 +333,9 @@ class PostgresEvidenceStore:
                     conn = self._connect()
                     for offset in range(0, len(keys), 500):
                         batch = keys[offset:offset + 500]
-                        rows = conn.execute(
+                        rows = self._execute(
+                            conn,
+                            "read_by_identity_keys",
                             """
                             SELECT payload
                             FROM paper_evidence
@@ -281,10 +344,12 @@ class PostgresEvidenceStore:
                             """,
                             (self.evidence_type, batch),
                         ).fetchall()
-                        rows_out.extend(
+                        batch_records = [
                             dict(row[0]) for row in rows
                             if row and isinstance(row[0], Mapping)
-                        )
+                        ]
+                        rows_out.extend(batch_records)
+                        self._record_read_payloads("read_by_identity_keys", batch_records)
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -315,7 +380,9 @@ class PostgresEvidenceStore:
                     conn = self._connect()
                     for offset in range(0, len(keys), 500):
                         batch = keys[offset:offset + 500]
-                        rows = conn.execute(
+                        rows = self._execute(
+                            conn,
+                            "read_by_payload_values",
                             """
                             SELECT payload
                             FROM paper_evidence
@@ -324,10 +391,12 @@ class PostgresEvidenceStore:
                             """,
                             (self.evidence_type, field, batch),
                         ).fetchall()
-                        rows_out.extend(
+                        batch_records = [
                             dict(row[0]) for row in rows
                             if row and isinstance(row[0], Mapping)
-                        )
+                        ]
+                        rows_out.extend(batch_records)
+                        self._record_read_payloads("read_by_payload_values", batch_records)
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -344,7 +413,9 @@ class PostgresEvidenceStore:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
-                    rows = self._connect().execute(
+                    rows = self._execute(
+                        self._connect(),
+                        "read_all",
                         """
                         SELECT payload
                         FROM paper_evidence
@@ -353,8 +424,10 @@ class PostgresEvidenceStore:
                         """,
                         (self.evidence_type,),
                     ).fetchall()
+                    records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    self._record_read_payloads("read_all", records)
                     self.last_error = None
-                    return [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    return records
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     self._reset_connection()
@@ -383,7 +456,9 @@ class PostgresEvidenceStore:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
-                    rows = self._connect().execute(
+                    rows = self._execute(
+                        self._connect(),
+                        "read_time_range",
                         """
                         SELECT payload
                         FROM paper_evidence
@@ -402,8 +477,10 @@ class PostgresEvidenceStore:
                             str(end_utc),
                         ),
                     ).fetchall()
+                    records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    self._record_read_payloads("read_time_range", records)
                     self.last_error = None
-                    return [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    return records
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     self._reset_connection()
@@ -417,12 +494,21 @@ class PostgresEvidenceStore:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
-                    row = self._connect().execute(
+                    row = self._execute(
+                        self._connect(),
+                        "count",
                         "SELECT COUNT(*) FROM paper_evidence WHERE evidence_type = %s",
                         (self.evidence_type,),
                     ).fetchone()
+                    count = int(row[0]) if row else 0
+                    record_postgres_read(
+                        self.evidence_type,
+                        "count",
+                        0,
+                        len(str(count).encode("utf-8")),
+                    )
                     self.last_error = None
-                    return int(row[0]) if row else 0
+                    return count
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     self._reset_connection()

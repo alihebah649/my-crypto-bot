@@ -148,6 +148,58 @@ def test_postgres_store_persists_across_new_store_instances_and_is_idempotent():
     assert second.count() == 1
 
 
+
+def test_postgres_reads_track_decoded_payload_bytes_by_type_and_operation():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_OUTCOME_READ_TELEMETRY",
+        connect_factory=connect,
+    )
+    record = {
+        "position_id": "POS-READ-1",
+        "symbol": "BTCUSDT",
+        "details": {"net_pnl": -0.25, "reason": "STOP_LOSS"},
+    }
+    assert store.append(record) is True
+
+    before = render_egress_metrics.snapshot()["postgres_evidence_reads"]
+    before_queries = render_egress_metrics.snapshot()["postgres_query_requests"]
+    assert store.read_all() == [record]
+    assert store.get_by_identity("POS-READ-1") == record
+    assert store.count() == 1
+    after = render_egress_metrics.snapshot()["postgres_evidence_reads"]
+    after_queries = render_egress_metrics.snapshot()["postgres_query_requests"]
+
+    expected_bytes = len(
+        json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    assert after["query_count"] == before["query_count"] + 3
+    assert after_queries["query_count"] == before_queries["query_count"] + 3
+    assert after_queries["estimated_request_bytes"] > before_queries["estimated_request_bytes"]
+    assert after_queries["query_count_by_evidence_type_operation"][
+        "PAPER_OUTCOME_READ_TELEMETRY:read_all"
+    ] >= 1
+    assert after["returned_row_count"] == before["returned_row_count"] + 2
+    assert after["json_payload_bytes_returned"] == before["json_payload_bytes_returned"] + (
+        expected_bytes * 2 + len(b"1")
+    )
+    assert after["query_count_by_evidence_type"]["PAPER_OUTCOME_READ_TELEMETRY"] >= 2
+    assert after["json_payload_bytes_by_evidence_type"]["PAPER_OUTCOME_READ_TELEMETRY"] >= expected_bytes * 2
+    assert after["query_count_by_evidence_type_operation"][
+        "PAPER_OUTCOME_READ_TELEMETRY:read_all"
+    ] >= 1
+    assert after["query_count_by_evidence_type_operation"][
+        "PAPER_OUTCOME_READ_TELEMETRY:get_by_identity"
+    ] >= 1
+    safe_snapshot = json.dumps(after, sort_keys=True)
+    assert "secret@" not in safe_snapshot
+    assert "POS-READ-1" not in safe_snapshot
+
 def test_postgres_store_separates_evidence_types():
     db = _FakeDatabase()
 
