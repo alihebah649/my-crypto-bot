@@ -34,6 +34,14 @@ _POSTGRES_READ_ROWS_BY_TYPE: Counter[str] = Counter()
 _POSTGRES_READ_BYTES_BY_TYPE: Counter[str] = Counter()
 _POSTGRES_READ_QUERIES_BY_OPERATION: Counter[str] = Counter()
 
+_POSTGRES_QUERY_COUNT = 0
+_POSTGRES_QUERY_REQUEST_BYTES = 0
+_POSTGRES_QUERY_SQL_BYTES = 0
+_POSTGRES_QUERY_PARAMETER_BYTES = 0
+_POSTGRES_QUERY_COUNT_BY_TYPE: Counter[str] = Counter()
+_POSTGRES_QUERY_BYTES_BY_TYPE: Counter[str] = Counter()
+_POSTGRES_QUERY_COUNT_BY_OPERATION: Counter[str] = Counter()
+
 _HTTP_RESPONSE_COUNT = 0
 _HTTP_RESPONSE_BYTES = 0
 _HTTP_RESPONSE_UNKNOWN_SIZE = 0
@@ -152,6 +160,30 @@ def record_postgres_write(evidence_type: str, payload_bytes: int) -> None:
         _bump(_POSTGRES_WRITE_RECORDS_BY_TYPE, key, 1)
 
 
+def record_postgres_query(
+    evidence_type: str,
+    operation: str,
+    sql_bytes: int,
+    parameter_bytes: int,
+) -> None:
+    """Estimate one PostgreSQL request sent from the app to its database."""
+    global _POSTGRES_QUERY_COUNT, _POSTGRES_QUERY_REQUEST_BYTES
+    global _POSTGRES_QUERY_SQL_BYTES, _POSTGRES_QUERY_PARAMETER_BYTES
+    type_key = _bounded_key(evidence_type, max_length=100)
+    operation_key = _bounded_key(operation, max_length=60)
+    sql_size = max(0, int(sql_bytes))
+    parameter_size = max(0, int(parameter_bytes))
+    request_size = sql_size + parameter_size
+    with _LOCK:
+        _POSTGRES_QUERY_COUNT += 1
+        _POSTGRES_QUERY_REQUEST_BYTES += request_size
+        _POSTGRES_QUERY_SQL_BYTES += sql_size
+        _POSTGRES_QUERY_PARAMETER_BYTES += parameter_size
+        _bump(_POSTGRES_QUERY_COUNT_BY_TYPE, type_key, 1)
+        _bump(_POSTGRES_QUERY_BYTES_BY_TYPE, type_key, request_size)
+        _bump(_POSTGRES_QUERY_COUNT_BY_OPERATION, f"{type_key}:{operation_key}", 1)
+
+
 def record_postgres_read(
     evidence_type: str,
     operation: str,
@@ -245,6 +277,16 @@ def snapshot() -> dict[str, Any]:
                 "json_payload_bytes_by_evidence_type": dict(_POSTGRES_WRITE_BY_TYPE),
                 "record_count_by_evidence_type": dict(_POSTGRES_WRITE_RECORDS_BY_TYPE),
             },
+            "postgres_query_requests": {
+                "query_count": _POSTGRES_QUERY_COUNT,
+                "estimated_request_bytes": _POSTGRES_QUERY_REQUEST_BYTES,
+                "estimated_request_mb": round(_POSTGRES_QUERY_REQUEST_BYTES / 1_000_000, 4),
+                "sql_text_bytes": _POSTGRES_QUERY_SQL_BYTES,
+                "parameter_bytes": _POSTGRES_QUERY_PARAMETER_BYTES,
+                "query_count_by_evidence_type": dict(_POSTGRES_QUERY_COUNT_BY_TYPE),
+                "estimated_request_bytes_by_evidence_type": dict(_POSTGRES_QUERY_BYTES_BY_TYPE),
+                "query_count_by_evidence_type_operation": dict(_POSTGRES_QUERY_COUNT_BY_OPERATION),
+            },
             "postgres_evidence_reads": {
                 "query_count": _POSTGRES_READ_QUERIES,
                 "returned_row_count": _POSTGRES_READ_ROWS,
@@ -268,4 +310,4 @@ def snapshot() -> dict[str, Any]:
         }
 
 
-__all__ = ["record_http_request", "record_postgres_write", "record_postgres_read", "record_http_response", "snapshot"]
+__all__ = ["record_http_request", "record_postgres_write", "record_postgres_query", "record_postgres_read", "record_http_response", "snapshot"]
