@@ -227,7 +227,7 @@ class PostgresEvidenceStore:
         record_postgres_read(
             self.evidence_type,
             "retention_count",
-            1 if row else 0,
+            0,
             len(str(count).encode("utf-8")),
         )
         if count <= self.max_records:
@@ -305,11 +305,12 @@ class PostgresEvidenceStore:
                             """,
                             (self.evidence_type, batch),
                         ).fetchall()
-                        rows_out.extend(
+                        batch_records = [
                             dict(row[0]) for row in rows
                             if row and isinstance(row[0], Mapping)
-                        )
-                    self._record_read_payloads("read_by_identity_keys", rows_out)
+                        ]
+                        rows_out.extend(batch_records)
+                        self._record_read_payloads("read_by_identity_keys", batch_records)
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -349,11 +350,12 @@ class PostgresEvidenceStore:
                             """,
                             (self.evidence_type, field, batch),
                         ).fetchall()
-                        rows_out.extend(
+                        batch_records = [
                             dict(row[0]) for row in rows
                             if row and isinstance(row[0], Mapping)
-                        )
-                    self._record_read_payloads("read_by_payload_values", rows_out)
+                        ]
+                        rows_out.extend(batch_records)
+                        self._record_read_payloads("read_by_payload_values", batch_records)
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -455,7 +457,7 @@ class PostgresEvidenceStore:
                     record_postgres_read(
                         self.evidence_type,
                         "count",
-                        1 if row else 0,
+                        0,
                         len(str(count).encode("utf-8")),
                     )
                     self.last_error = None
