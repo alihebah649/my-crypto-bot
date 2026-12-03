@@ -135,3 +135,34 @@ def test_ticker_router_does_not_send_bybit_symbols_to_binance():
         assert all(result[s]["market_data_source"] == "BYBIT" for s in shadow_main._BYBIT_MARKET_DATA_SYMBOLS)
     finally:
         shadow_main._BYBIT_TICKER_CACHE = original_bybit_cache
+
+
+def test_bybit_fetch_single_ticker_uses_symbol_filter_and_persistent_session(monkeypatch):
+    client = BybitMarketDataClient()
+    calls = {}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        calls.update({"url": url, "params": params, "headers": headers, "timeout": timeout})
+        return FakeResponse({
+            "retCode": 0,
+            "retMsg": "OK",
+            "time": 1791500000000,
+            "result": {"list": [{
+                "symbol": "FETUSDT",
+                "lastPrice": "0.2382",
+                "bid1Price": "0.2380",
+                "ask1Price": "0.2383",
+                "price24hPcnt": "0.0125",
+                "turnover24h": "12345.6",
+                "volume24h": "50000",
+            }]},
+        })
+
+    monkeypatch.setattr(client._ticker_session, "get", fake_get)
+    ticker = client.fetch_ticker("FETUSDT")
+
+    assert calls["url"].endswith("/v5/market/tickers")
+    assert calls["params"] == {"category": "spot", "symbol": "FETUSDT"}
+    assert ticker["symbol"] == "FETUSDT"
+    assert ticker["lastPrice"] == 0.2382
+    assert ticker["event_time"] == 1791500000000

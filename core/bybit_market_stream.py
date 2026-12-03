@@ -1,9 +1,7 @@
-"""Bybit Spot public WebSocket market stream for Paper-only venue lab runs.
+"""Bybit Spot public WebSocket kline stream for a Paper-only venue lab.
 
-This module has no account, order, or execution responsibilities. It keeps a
-small in-process ticker/candle history so the venue lab can run 22/22 symbols
-from Bybit without periodic REST polling. REST is reserved for cold-start
-history seeding by the surrounding market-data guard.
+Ticker updates can be supplied by the rate-controlled public REST poller.
+This module has no account, order, or execution responsibilities.
 """
 from __future__ import annotations
 
@@ -53,10 +51,12 @@ class BybitMarketStream:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._connected = False
+        self.ticker_websocket_enabled = True
         self._last_event_at: float | None = None
         self._events_total = 0
         self._kline_events = 0
         self._ticker_events = 0
+        self._ticker_rest_updates = 0
         self._closed_kline_events = 0
         self._reconnects = 0
         self._parse_errors = 0
@@ -70,10 +70,18 @@ class BybitMarketStream:
     def topic_names(self) -> list[str]:
         topics: list[str] = []
         for symbol in self.symbols:
-            topics.append(f"tickers.{symbol}")
+            if self.ticker_websocket_enabled:
+                topics.append(f"tickers.{symbol}")
             for interval in self.intervals:
                 topics.append(f"kline.{_INTERVAL_TO_BYBIT[interval]}.{symbol}")
         return topics
+
+    def set_ticker_websocket_enabled(self, enabled: bool) -> None:
+        """Enable or disable ticker topics before the WebSocket thread starts."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("ticker subscription mode cannot change after stream start")
+            self.ticker_websocket_enabled = bool(enabled)
 
     @staticmethod
     def _chunk_topics(topics: list[str], batch_size: int = 10) -> list[list[str]]:
@@ -312,6 +320,28 @@ class BybitMarketStream:
             value = self._latest_ticker.get(str(symbol).upper())
             return dict(value) if isinstance(value, Mapping) else None
 
+    def publish_ticker(
+        self,
+        ticker: Mapping[str, Any],
+        *,
+        transport: str = "REST_POLL",
+        received_at: float | None = None,
+    ) -> bool:
+        """Publish a normalized public ticker into the venue-local cache."""
+        symbol = str(ticker.get("symbol") or "").upper()
+        if symbol not in self.symbols or _float(ticker.get("lastPrice")) <= 0.0:
+            return False
+        row = dict(ticker)
+        row["symbol"] = symbol
+        row["received_at"] = time.time() if received_at is None else float(received_at)
+        row["market_data_source"] = "BYBIT"
+        row["market_data_transport"] = str(transport).upper()
+        with self._lock:
+            self._latest_ticker[symbol] = row
+            if str(transport).upper() != "WEBSOCKET":
+                self._ticker_rest_updates += 1
+        return True
+
     def get_latest_closed_kline(self, symbol: str, interval: str) -> dict[str, Any] | None:
         with self._lock:
             value = self._latest_closed_kline.get((str(symbol).upper(), str(interval)))
@@ -330,6 +360,8 @@ class BybitMarketStream:
                 "mode": "PAPER_VENUE_LAB_BYBIT_WS",
                 "connected": self._connected,
                 "stream_count": self.stream_count,
+                "ticker_websocket_enabled": self.ticker_websocket_enabled,
+                "ticker_transport": "WEBSOCKET" if self.ticker_websocket_enabled else "REST_POLL",
                 "symbol_count": len(self.symbols),
                 "intervals": list(self.intervals),
                 "expected_kline_streams": len(self.symbols) * len(self.intervals),
@@ -352,6 +384,7 @@ class BybitMarketStream:
                 "events_total": self._events_total,
                 "kline_events": self._kline_events,
                 "ticker_events": self._ticker_events,
+                "ticker_rest_updates": self._ticker_rest_updates,
                 "closed_kline_events": self._closed_kline_events,
                 "reconnects": self._reconnects,
                 "parse_errors": self._parse_errors,

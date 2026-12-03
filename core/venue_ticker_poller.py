@@ -1,0 +1,163 @@
+"""Rate-controlled per-symbol REST ticker updates for hosted Paper venue labs.
+
+This module only reads public market data. It has no account, order, or
+execution responsibilities. Requests are serialized over each client's
+persistent HTTP session and spaced evenly across the polling interval.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any, Mapping
+
+
+class VenueTickerPoller:
+    """Refresh venue tickers without a high-frequency ticker WebSocket feed."""
+
+    def __init__(
+        self,
+        *,
+        venue: str,
+        client: Any,
+        stream: Any,
+        symbols: list[str] | tuple[str, ...],
+        interval_seconds: float = 5.0,
+    ) -> None:
+        self.venue = str(venue).upper()
+        self.client = client
+        self.stream = stream
+        self._symbols = tuple(dict.fromkeys(str(s).upper() for s in symbols if str(s).strip()))
+        self.interval_seconds = max(5.0, min(30.0, float(interval_seconds)))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.RLock()
+        self._cycles = 0
+        self._requests = 0
+        self._updates = 0
+        self._errors = 0
+        self._last_error: str | None = None
+        self._last_success_at: float | None = None
+        self._errors_by_symbol: dict[str, int] = {}
+        self._last_error_by_symbol: dict[str, str] = {}
+        self._last_success_at_by_symbol: dict[str, float] = {}
+        self._last_cycle_seconds = 0.0
+        self._last_cycle_at: float | None = None
+
+    def set_symbols(self, symbols: list[str] | tuple[str, ...]) -> None:
+        normalized = tuple(dict.fromkeys(str(s).upper() for s in symbols if str(s).strip()))
+        with self._lock:
+            self._symbols = normalized
+            self._last_success_at_by_symbol = {
+                symbol: timestamp
+                for symbol, timestamp in self._last_success_at_by_symbol.items()
+                if symbol in normalized
+            }
+            self._last_error_by_symbol = {
+                symbol: error
+                for symbol, error in self._last_error_by_symbol.items()
+                if symbol in normalized
+            }
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=self._run,
+                daemon=True,
+                name=f"{self.venue.lower()}-paper-ticker-rest-poller",
+            )
+            self._thread.start()
+
+    def _poll_symbol(self, symbol: str) -> bool:
+        with self._lock:
+            self._requests += 1
+        try:
+            ticker = self.client.fetch_ticker(symbol)
+            if not isinstance(ticker, Mapping):
+                raise ValueError("INVALID_TICKER_RESPONSE")
+            returned_symbol = str(ticker.get("symbol") or symbol).upper()
+            price = float(ticker.get("lastPrice") or 0.0)
+            if returned_symbol != symbol or price <= 0.0:
+                raise ValueError("INVALID_TICKER_SYMBOL_OR_PRICE")
+            accepted = bool(self.stream.publish_ticker(ticker, transport="REST_POLL"))
+            if not accepted:
+                raise ValueError("TICKER_PUBLISH_REJECTED")
+        except Exception as exc:
+            with self._lock:
+                self._errors += 1
+                self._last_error = type(exc).__name__
+                self._errors_by_symbol[symbol] = self._errors_by_symbol.get(symbol, 0) + 1
+                self._last_error_by_symbol[symbol] = type(exc).__name__
+            return False
+
+        with self._lock:
+            success_at = time.monotonic()
+            self._updates += 1
+            self._last_success_at = success_at
+            self._last_success_at_by_symbol[symbol] = success_at
+            self._last_error = None
+            self._last_error_by_symbol.pop(symbol, None)
+        return True
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            cycle_started = time.monotonic()
+            with self._lock:
+                symbols = self._symbols
+            spacing = self.interval_seconds / max(1, len(symbols))
+            for index, symbol in enumerate(symbols):
+                target = cycle_started + index * spacing
+                wait_seconds = max(0.0, target - time.monotonic())
+                if wait_seconds and self._stop.wait(wait_seconds):
+                    return
+                if self._stop.is_set():
+                    return
+                self._poll_symbol(symbol)
+
+            duration = max(0.0, time.monotonic() - cycle_started)
+            with self._lock:
+                self._cycles += 1
+                self._last_cycle_seconds = round(duration, 4)
+                self._last_cycle_at = time.monotonic()
+            self._stop.wait(max(0.0, self.interval_seconds - duration))
+
+    def stop(self, *, join_timeout: float = 2.0) -> bool:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, float(join_timeout)))
+        return thread is None or not thread.is_alive()
+
+    def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            thread = self._thread
+            age = (
+                None
+                if self._last_success_at is None
+                else max(0.0, current - self._last_success_at)
+            )
+            return {
+                "enabled": True,
+                "running": bool(thread is not None and thread.is_alive()),
+                "interval_seconds": self.interval_seconds,
+                "symbol_count": len(self._symbols),
+                "cycles": self._cycles,
+                "requests": self._requests,
+                "updates": self._updates,
+                "errors": self._errors,
+                "last_error": self._last_error,
+                "last_success_age_seconds": None if age is None else round(age, 3),
+                "last_success_age_seconds_by_symbol": {
+                    symbol: round(max(0.0, current - timestamp), 3)
+                    for symbol, timestamp in self._last_success_at_by_symbol.items()
+                },
+                "errors_by_symbol": dict(self._errors_by_symbol),
+                "last_error_by_symbol": dict(self._last_error_by_symbol),
+                "last_cycle_seconds": self._last_cycle_seconds,
+            }
+
+
+__all__ = ["VenueTickerPoller"]

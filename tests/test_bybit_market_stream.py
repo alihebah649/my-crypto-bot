@@ -108,3 +108,27 @@ def test_bybit_spot_subscriptions_are_batched_to_ten_topics_per_request():
     assert [len(batch) for batch in batches] == [10, 5]
     assert all(len(batch) <= 10 for batch in batches)
     assert [topic for batch in batches for topic in batch] == stream.topic_names
+
+
+def test_bybit_rest_ticker_mode_subscribes_to_klines_only_and_accepts_polled_ticker():
+    stream = BybitMarketStream(["BTCUSDT", "ETHUSDT"], intervals=("5m", "15m"))
+    stream.set_ticker_websocket_enabled(False)
+
+    assert stream.stream_count == 4
+    assert all(not topic.startswith("tickers.") for topic in stream.topic_names)
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT",
+        "lastPrice": 80000,
+        "bidPrice": 79999,
+        "askPrice": 80001,
+    }, transport="REST_POLL", received_at=1000.0) is True
+
+    ticker = stream.get_latest_ticker("BTCUSDT")
+    assert ticker is not None
+    assert ticker["received_at"] == 1000.0
+    assert ticker["market_data_transport"] == "REST_POLL"
+    snapshot = stream.snapshot(now=1001.0)
+    assert snapshot["ticker_websocket_enabled"] is False
+    assert snapshot["ticker_transport"] == "REST_POLL"
+    assert snapshot["ticker_rest_updates"] == 1
+    assert snapshot["coverage_ticker_percent"] == 50.0
