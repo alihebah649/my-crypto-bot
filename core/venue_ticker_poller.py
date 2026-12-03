@@ -37,6 +37,9 @@ class VenueTickerPoller:
         self._errors = 0
         self._last_error: str | None = None
         self._last_success_at: float | None = None
+        self._errors_by_symbol: dict[str, int] = {}
+        self._last_error_by_symbol: dict[str, str] = {}
+        self._last_success_at_by_symbol: dict[str, float] = {}
         self._last_cycle_seconds = 0.0
         self._last_cycle_at: float | None = None
 
@@ -44,6 +47,16 @@ class VenueTickerPoller:
         normalized = tuple(dict.fromkeys(str(s).upper() for s in symbols if str(s).strip()))
         with self._lock:
             self._symbols = normalized
+            self._last_success_at_by_symbol = {
+                symbol: timestamp
+                for symbol, timestamp in self._last_success_at_by_symbol.items()
+                if symbol in normalized
+            }
+            self._last_error_by_symbol = {
+                symbol: error
+                for symbol, error in self._last_error_by_symbol.items()
+                if symbol in normalized
+            }
 
     def start(self) -> None:
         with self._lock:
@@ -75,12 +88,17 @@ class VenueTickerPoller:
             with self._lock:
                 self._errors += 1
                 self._last_error = type(exc).__name__
+                self._errors_by_symbol[symbol] = self._errors_by_symbol.get(symbol, 0) + 1
+                self._last_error_by_symbol[symbol] = type(exc).__name__
             return False
 
         with self._lock:
+            success_at = time.monotonic()
             self._updates += 1
-            self._last_success_at = time.monotonic()
+            self._last_success_at = success_at
+            self._last_success_at_by_symbol[symbol] = success_at
             self._last_error = None
+            self._last_error_by_symbol.pop(symbol, None)
         return True
 
     def _run(self) -> None:
@@ -132,6 +150,12 @@ class VenueTickerPoller:
                 "errors": self._errors,
                 "last_error": self._last_error,
                 "last_success_age_seconds": None if age is None else round(age, 3),
+                "last_success_age_seconds_by_symbol": {
+                    symbol: round(max(0.0, current - timestamp), 3)
+                    for symbol, timestamp in self._last_success_at_by_symbol.items()
+                },
+                "errors_by_symbol": dict(self._errors_by_symbol),
+                "last_error_by_symbol": dict(self._last_error_by_symbol),
                 "last_cycle_seconds": self._last_cycle_seconds,
             }
 
