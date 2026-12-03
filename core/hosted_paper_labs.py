@@ -1,7 +1,8 @@
 """One-process, isolated Paper labs for Binance, Bybit and OKX.
 
-The runner reuses MAIN's Binance public stream and owns one additional Bybit
-stream plus OKX's two public sockets. Each venue has its own Paper account,
+The runner reuses MAIN's Binance public stream and owns Bybit/OKX candle
+WebSockets; their ticker snapshots can be updated through controlled REST polling.
+Each venue has its own Paper account,
 Trade Manager repository, Brain authority, state snapshot and outcome namespace.
 It never shares or mutates MAIN's portfolio, strategy runtime or entry function.
 """
@@ -446,8 +447,8 @@ class _VenueLab:
                 len(self.requested_symbols),
                 ",".join(self.unsupported_symbols),
             )
-        # One bounded cold-start seed per venue. After this, WebSocket updates
-        # own the data; the runner never performs periodic REST polling.
+        # One bounded cold-start seed per venue. Candle WebSockets own ongoing
+        # OHLC updates; REST-poll mode refreshes only symbol-scoped ticker snapshots.
         warm_symbols: list[str] = []
         incomplete_symbols: list[str] = []
         for symbol in self.ticker_supported_symbols:
