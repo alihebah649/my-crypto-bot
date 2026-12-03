@@ -1140,7 +1140,26 @@ class _VenueLab:
 
     def _persist_new_outcomes(self) -> None:
         unresolved_error: str | None = None
-        for position in self.repository.get_closed_positions():
+        closed_positions = list(self.repository.get_closed_positions())
+        pending_positions = [
+            position
+            for position in closed_positions
+            if str(position.position_id) not in self._reported_closed_ids
+        ]
+
+        # A restored Paper account can contain many closed positions whose
+        # outcomes are already durable. Check their compact identity keys in
+        # one indexed query before sending full outcome payloads again. This
+        # avoids duplicate INSERT attempts and one retention-count query per
+        # historical position on every process restart.
+        existing_identity_lookup = getattr(self.outcomes, "existing_identity_keys", None)
+        if pending_positions and callable(existing_identity_lookup):
+            pending_ids = [str(position.position_id) for position in pending_positions]
+            existing_ids = existing_identity_lookup(pending_ids)
+            if getattr(self.outcomes, "last_error", None) is None:
+                self._reported_closed_ids.update(existing_ids)
+
+        for position in pending_positions:
             position_id = str(position.position_id)
             if position_id in self._reported_closed_ids:
                 continue

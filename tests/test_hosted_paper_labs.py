@@ -45,6 +45,13 @@ class FakeConnection:
                 return FakeResult(rowcount=0)
             self.database.rows[key] = json.loads(payload)
             return FakeResult(rowcount=1)
+        if normalized.startswith("SELECT IDENTITY_KEY"):
+            evidence_type = params[0]
+            identities = set(params[1])
+            return FakeResult(rows=[
+                (identity,) for (kind, identity) in self.database.rows
+                if kind == evidence_type and identity in identities
+            ])
         if normalized.startswith("SELECT PAYLOAD"):
             evidence_type = params[0]
             return FakeResult(rows=[
@@ -1097,6 +1104,45 @@ def test_hosted_lab_outcome_write_failure_is_visible_and_blocks_future_entries(m
         assert lab.outcome_persistence_error == "database write unavailable"
         assert lab.snapshot()["outcome_persistence_error"] == "database write unavailable"
         assert "okx-closed-pending-outcome" not in lab._reported_closed_ids
+    finally:
+        runner.close()
+
+
+def test_hosted_lab_does_not_repost_already_persisted_outcomes(monkeypatch):
+    import core.hosted_paper_labs as hosted_module
+
+    database = FakeDatabase()
+    runner = _runner(database)
+    lab = runner.labs["OKX"]
+    try:
+        existing_id = "okx-closed-already-stored"
+        new_id = "okx-closed-new"
+        assert lab.outcomes.append({"position_id": existing_id, "symbol": "BTCUSDT"}) is True
+
+        lab.repository.get_closed_positions = lambda: [
+            SimpleNamespace(position_id=existing_id),
+            SimpleNamespace(position_id=new_id),
+        ]
+        monkeypatch.setattr(
+            hosted_module,
+            "build_paper_outcome_evidence",
+            lambda position: {"position_id": position.position_id},
+        )
+        appended = []
+        original_append = lab.outcomes.append
+
+        def track_append(record):
+            appended.append(record["position_id"])
+            return original_append(record)
+
+        monkeypatch.setattr(lab.outcomes, "append", track_append)
+        lab._persist_new_outcomes()
+
+        assert appended == [new_id]
+        assert lab._reported_closed_ids == {existing_id, new_id}
+        assert lab.outcomes.last_error is None
+        assert (lab.outcomes.evidence_type, existing_id) in database.rows
+        assert (lab.outcomes.evidence_type, new_id) in database.rows
     finally:
         runner.close()
 

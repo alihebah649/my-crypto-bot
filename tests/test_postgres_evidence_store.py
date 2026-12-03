@@ -48,6 +48,14 @@ class _FakeConnection:
             evidence_type = params[0]
             count = sum(1 for key in self.db.rows if key[0] == evidence_type)
             return _FakeResult(rows=[(count,)])
+        if normalized.startswith("SELECT IDENTITY_KEY"):
+            evidence_type = params[0]
+            identities = set(params[1])
+            rows = [
+                (identity,) for (kind, identity) in self.db.rows
+                if kind == evidence_type and identity in identities
+            ]
+            return _FakeResult(rows=rows)
         if normalized.startswith("SELECT PAYLOAD"):
             evidence_type = params[0]
             if "IDENTITY_KEY = %S" in normalized:
@@ -199,6 +207,43 @@ def test_postgres_reads_track_decoded_payload_bytes_by_type_and_operation():
     safe_snapshot = json.dumps(after, sort_keys=True)
     assert "secret@" not in safe_snapshot
     assert "POS-READ-1" not in safe_snapshot
+
+def test_existing_identity_keys_checks_presence_without_fetching_payloads():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_OUTCOME_EXISTENCE",
+        connect_factory=connect,
+    )
+    assert store.append({"position_id": "POS-EXISTING", "details": "large" * 100}) is True
+
+    before_reads = render_egress_metrics.snapshot()["postgres_evidence_reads"]
+    before_queries = render_egress_metrics.snapshot()["postgres_query_requests"]
+    found = store.existing_identity_keys([
+        "POS-EXISTING",
+        "POS-MISSING",
+        "POS-EXISTING",
+    ])
+    after_reads = render_egress_metrics.snapshot()["postgres_evidence_reads"]
+    after_queries = render_egress_metrics.snapshot()["postgres_query_requests"]
+
+    assert found == {"POS-EXISTING"}
+    assert after_reads["query_count"] == before_reads["query_count"] + 1
+    assert after_reads["returned_row_count"] == before_reads["returned_row_count"] + 1
+    assert after_queries["query_count"] == before_queries["query_count"] + 1
+    assert after_queries["query_count_by_evidence_type_operation"][
+        "PAPER_OUTCOME_EXISTENCE:existing_identity_keys"
+    ] >= 1
+    assert after_reads["json_payload_bytes_returned"] - before_reads["json_payload_bytes_returned"] == len(
+        b"POS-EXISTING"
+    )
+    safe_snapshot = json.dumps(sorted(store.existing_identity_keys(["POS-EXISTING"])), sort_keys=True)
+    assert "secret@" not in safe_snapshot
+
 
 def test_postgres_store_separates_evidence_types():
     db = _FakeDatabase()
