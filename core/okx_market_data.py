@@ -5,7 +5,7 @@ order, signing, or execution responsibilities.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 import requests
@@ -65,10 +65,17 @@ class OKXMarketDataClient:
     base_url: str = _DEFAULT_BASE_URL
     timeout_seconds: float = 12.0
     user_agent: str = "ShadowTradingBot/Paper-OKXMarketData"
+    _ticker_session: requests.Session = field(default_factory=requests.Session, init=False, repr=False)
 
-    def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _get(
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        session: requests.Session | None = None,
+    ) -> dict[str, Any]:
         try:
-            response = requests.get(
+            response = (session or requests).get(
                 f"{self.base_url.rstrip('/')}{path}",
                 params=params,
                 headers={"User-Agent": self.user_agent},
@@ -129,6 +136,35 @@ class OKXMarketDataClient:
             if symbol in wanted:
                 result[symbol] = self._normalize_ticker(item)
         return result
+
+    def fetch_ticker(self, symbol: str) -> dict[str, Any]:
+        """Fetch one Spot instrument ticker over a reusable HTTP connection."""
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
+            raise ValueError("symbol is required")
+        payload = self._get(
+            "/api/v5/market/ticker",
+            {"instId": to_okx_inst_id(normalized_symbol)},
+            session=self._ticker_session,
+        )
+        rows = payload.get("data") or []
+        item = next(
+            (
+                row for row in rows
+                if isinstance(row, dict)
+                and from_okx_inst_id(row.get("instId", "")) == normalized_symbol
+            ),
+            None,
+        )
+        if item is None:
+            raise OKXMarketDataError(f"OKX ticker missing for {normalized_symbol}")
+        ticker = self._normalize_ticker(item)
+        ticker["event_time"] = item.get("ts")
+        return ticker
+
+    def close(self) -> None:
+        """Close the persistent ticker connection pool."""
+        self._ticker_session.close()
 
     def fetch_klines(
         self,
