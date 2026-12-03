@@ -307,10 +307,8 @@ def _sample_interfaces() -> dict[str, Any]:
 
 
 def _accumulate_tcp(connections: list[dict[str, Any]]) -> dict[str, Any]:
+    sampled_at = time.time()
     with _LOCK:
-        previously_active = {
-            key for key, value in _TCP_LAST.items() if bool(value.get("active"))
-        }
         for value in _TCP_LAST.values():
             value["active"] = False
 
@@ -324,7 +322,13 @@ def _accumulate_tcp(connections: list[dict[str, Any]]) -> dict[str, Any]:
                 int(row["remote_port"]),
             )
             previous = _TCP_LAST.get(key)
-            same_connection = previous is not None and key in previously_active
+            # A single procfs scan can race with socket close/open activity.
+            # Treat a socket identity seen in the last 30 seconds as continuous;
+            # counter rollback still detects descriptor/inode reuse.
+            same_connection = (
+                previous is not None
+                and sampled_at - float(previous.get("last_seen_at", 0.0)) <= 30.0
+            )
             current_sent = int(row["bytes_sent"])
             current_acked = int(row["bytes_acked"])
             current_received = int(row["bytes_received"])
@@ -368,7 +372,7 @@ def _accumulate_tcp(connections: list[dict[str, Any]]) -> dict[str, Any]:
                 "bytes_acked": current_acked,
                 "bytes_received": current_received,
                 "active": True,
-                "last_seen_at": time.time(),
+                "last_seen_at": sampled_at,
             }
             active_rows.append({
                 "destination": destination,
