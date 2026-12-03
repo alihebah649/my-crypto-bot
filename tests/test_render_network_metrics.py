@@ -51,7 +51,7 @@ def test_tcp_info_parser_uses_acked_bytes_on_older_kernel_layout():
 
 
 def test_dns_resolution_maps_peer_to_hostname_without_retaining_urls():
-    address = "198.51.100.77"
+    address = "8.8.8.8"
     hostname = "market-relay.example.test"
     network_metrics.record_dns_resolution(
         hostname,
@@ -62,7 +62,7 @@ def test_dns_resolution_maps_peer_to_hostname_without_retaining_urls():
     label, scope = network_metrics._destination_label(address, 443)
 
     assert label == hostname
-    assert scope == "NON_PUBLIC"
+    assert scope == "PUBLIC"
 
 
 def test_database_destination_is_role_label_not_hostname_or_credentials(monkeypatch):
