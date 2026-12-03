@@ -37,6 +37,7 @@ from core.paper_risk_overlay import (
     strong_bullish_btc_exception,
 )
 from core.postgres_evidence_store import PostgresEvidenceStore
+from core.venue_ticker_poller import VenueTickerPoller
 from dual_mode_strategy import score_symbol
 from engine.entry_v2_adapter import EntryV2MarketFacts
 from engine.entry_v2_capture import capture_entry_v2
@@ -206,6 +207,35 @@ class _VenueLab:
         self.persistence_error: str | None = None
         self.outcome_persistence_error: str | None = None
         self.warmup_client = warmup_client
+        self.ticker_transport = "WEBSOCKET"
+        self._ticker_poller: VenueTickerPoller | None = None
+        ticker_mode = str(os.getenv("PAPER_HOSTED_LAB_TICKER_TRANSPORT", "rest_poll")).strip().upper()
+        ticker_fetcher = getattr(self.warmup_client, "fetch_ticker", None)
+        ticker_mode_setter = getattr(self.stream, "set_ticker_websocket_enabled", None)
+        ticker_publisher = getattr(self.stream, "publish_ticker", None)
+        if (
+            self.venue in {"BYBIT", "OKX"}
+            and ticker_mode in {"REST", "REST_POLL"}
+            and callable(ticker_fetcher)
+            and callable(ticker_mode_setter)
+            and callable(ticker_publisher)
+        ):
+            try:
+                ticker_poll_interval = float(
+                    os.getenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", "5")
+                )
+            except (TypeError, ValueError):
+                ticker_poll_interval = 5.0
+            ticker_poll_interval = max(5.0, min(30.0, ticker_poll_interval))
+            ticker_mode_setter(False)
+            self._ticker_poller = VenueTickerPoller(
+                venue=self.venue,
+                client=self.warmup_client,
+                stream=self.stream,
+                symbols=self.requested_symbols,
+                interval_seconds=ticker_poll_interval,
+            )
+            self.ticker_transport = "REST_POLL"
         self._warmup_started = False
         self._warmup_stop = threading.Event()
         self._warmup_cancelled = False
@@ -389,6 +419,23 @@ class _VenueLab:
                 ",".join(self.unsupported_symbols),
             )
             return
+
+        if self._ticker_poller is not None:
+            # Seed immediate prices from the one-time preflight response, then
+            # refresh each supported symbol through its targeted REST endpoint.
+            for symbol in supported:
+                ticker = listing.get(symbol)
+                if isinstance(ticker, Mapping):
+                    self.stream.publish_ticker(ticker, transport="REST_PREFLIGHT")
+            self._ticker_poller.set_symbols(supported)
+            self._ticker_poller.start()
+            logger.info(
+                "[HOSTED-PAPER-LAB-TICKER] venue=%s transport=REST_POLL symbols=%d "
+                "interval_seconds=%.1f websocket_ticker_topics=0",
+                self.venue,
+                len(supported),
+                self._ticker_poller.interval_seconds,
+            )
 
         self.universe_ready = False
         if self.unsupported_symbols:
@@ -1371,6 +1418,8 @@ class _VenueLab:
             "venue": self.venue,
             "enabled": True,
             "stream": stream,
+            "ticker_transport": self.ticker_transport,
+            "ticker_poller": self._ticker_poller.snapshot() if self._ticker_poller is not None else {"enabled": False},
             "requested_symbols": len(self.requested_symbols),
             "ticker_supported_symbols": list(self.ticker_supported_symbols),
             "supported_symbol_count": len(self.ticker_supported_symbols),
@@ -1409,8 +1458,10 @@ class _VenueLab:
         }
 
     def cancel_warmup(self) -> None:
-        """Signal the cold-start REST worker to stop without blocking MAIN."""
+        """Signal cold-start and venue ticker REST workers to stop."""
         self._warmup_stop.set()
+        if self._ticker_poller is not None:
+            self._ticker_poller.stop()
 
     def close(self) -> None:
         # Startup can be aborted by the Render memory guard while the cold
@@ -1426,6 +1477,12 @@ class _VenueLab:
                     "the worker will exit after its in-flight REST call",
                     self.venue,
                 )
+        if self._ticker_poller is not None:
+            poller_stopped = self._ticker_poller.stop(join_timeout=2.0)
+            if poller_stopped:
+                closer = getattr(self.warmup_client, "close", None)
+                if callable(closer):
+                    closer()
         if self.stream is not None and self.owns_stream:
             self.stream.stop()
         if self.state is not None:
