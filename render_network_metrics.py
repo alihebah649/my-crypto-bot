@@ -22,6 +22,7 @@ _STARTED_AT = time.time()
 _DNS_HOSTS: dict[tuple[str, int], set[str]] = {}
 _TCP_LAST: dict[tuple[int, str, int, str, int], dict[str, Any]] = {}
 _TCP_TOTALS: dict[str, dict[str, int]] = {}
+_TCP_SEGMENT_TOTALS: dict[str, dict[str, int]] = {}
 _INTERFACE_LAST = None
 _INTERFACE_TOTALS: dict[str, dict[str, int]] = {}
 
@@ -159,7 +160,7 @@ _INTERFACE_LAST = _read_net_dev() or None
 
 
 def _parse_tcp_info(raw: bytes) -> dict[str, int] | None:
-    """Read stable Linux tcp_info byte counters from an already-open TCP socket."""
+    """Read Linux tcp_info byte and segment counters from an open TCP socket."""
     if not isinstance(raw, (bytes, bytearray)) or len(raw) < 136:
         return None
     try:
@@ -173,13 +174,26 @@ def _parse_tcp_info(raw: bytes) -> dict[str, int] | None:
             if len(raw) >= 208
             else bytes_acked
         )
+        parsed = {
+            "bytes_sent": max(0, bytes_sent),
+            "bytes_acked": max(0, bytes_acked),
+            "bytes_received": max(0, bytes_received),
+        }
+        # Linux appends fields to struct tcp_info. These segment counters are
+        # present when the returned structure reaches 160 bytes:
+        # tcpi_segs_out@136, tcpi_segs_in@140,
+        # tcpi_data_segs_in@152, tcpi_data_segs_out@156.
+        # Keeping them optional preserves compatibility with older kernels.
+        if len(raw) >= 160:
+            parsed.update({
+                "segments_out": max(0, int(struct.unpack_from("=I", raw, 136)[0])),
+                "segments_in": max(0, int(struct.unpack_from("=I", raw, 140)[0])),
+                "data_segments_in": max(0, int(struct.unpack_from("=I", raw, 152)[0])),
+                "data_segments_out": max(0, int(struct.unpack_from("=I", raw, 156)[0])),
+            })
+        return parsed
     except (struct.error, TypeError, ValueError):
         return None
-    return {
-        "bytes_sent": max(0, bytes_sent),
-        "bytes_acked": max(0, bytes_acked),
-        "bytes_received": max(0, bytes_received),
-    }
 
 
 def _read_active_tcp_connections() -> list[dict[str, Any]]:
@@ -333,6 +347,29 @@ def _accumulate_tcp(connections: list[dict[str, Any]]) -> dict[str, Any]:
             current_acked = int(row["bytes_acked"])
             current_received = int(row["bytes_received"])
 
+            # TCP_INFO exposes both all-segment and data-segment counters.
+            # Their difference is a count of non-data segments (mostly ACK and
+            # control packets), not an exact byte estimate.
+            segment_deltas: dict[str, int] = {}
+            for field in (
+                "segments_out",
+                "segments_in",
+                "data_segments_out",
+                "data_segments_in",
+            ):
+                current_value = row.get(field)
+                if current_value is None:
+                    continue
+                current_value = int(current_value)
+                previous_value = (
+                    previous.get(field) if same_connection and previous is not None else None
+                )
+                if previous_value is None or current_value < int(previous_value):
+                    delta = current_value
+                else:
+                    delta = current_value - int(previous_value)
+                segment_deltas[field] = max(0, delta)
+
             if same_connection:
                 sent_delta = max(0, current_sent - int(previous.get("bytes_sent", 0)))
                 acked_delta = max(0, current_acked - int(previous.get("bytes_acked", 0)))
@@ -366,11 +403,45 @@ def _accumulate_tcp(connections: list[dict[str, Any]]) -> dict[str, Any]:
             totals["bytes_acked"] += acked_delta
             totals["bytes_received"] += received_delta
 
+            if segment_deltas:
+                segment_totals = _TCP_SEGMENT_TOTALS.setdefault(
+                    destination,
+                    {
+                        "segments_out": 0,
+                        "segments_in": 0,
+                        "data_segments_out": 0,
+                        "data_segments_in": 0,
+                        "non_data_segments_out": 0,
+                        "non_data_segments_in": 0,
+                    },
+                )
+                for field, delta in segment_deltas.items():
+                    segment_totals[field] += delta
+                if {"segments_out", "data_segments_out"}.issubset(segment_deltas):
+                    segment_totals["non_data_segments_out"] += max(
+                        0,
+                        segment_deltas["segments_out"] - segment_deltas["data_segments_out"],
+                    )
+                if {"segments_in", "data_segments_in"}.issubset(segment_deltas):
+                    segment_totals["non_data_segments_in"] += max(
+                        0,
+                        segment_deltas["segments_in"] - segment_deltas["data_segments_in"],
+                    )
+
             _TCP_LAST[key] = {
                 "destination": destination,
                 "bytes_sent": current_sent,
                 "bytes_acked": current_acked,
                 "bytes_received": current_received,
+                **{
+                    field: row.get(field)
+                    for field in (
+                        "segments_out",
+                        "segments_in",
+                        "data_segments_out",
+                        "data_segments_in",
+                    )
+                },
                 "active": True,
                 "last_seen_at": sampled_at,
             }
@@ -383,6 +454,14 @@ def _accumulate_tcp(connections: list[dict[str, Any]]) -> dict[str, Any]:
                 "socket_bytes_sent_lifetime": current_sent,
                 "socket_bytes_acked_lifetime": current_acked,
                 "socket_bytes_received_lifetime": current_received,
+                "socket_segments_out_lifetime": row.get("segments_out"),
+                "socket_data_segments_out_lifetime": row.get("data_segments_out"),
+                "socket_non_data_segments_out_lifetime": (
+                    max(0, int(row["segments_out"]) - int(row["data_segments_out"]))
+                    if row.get("segments_out") is not None
+                    and row.get("data_segments_out") is not None
+                    else None
+                ),
             })
 
         if len(_TCP_LAST) > 512:
@@ -407,10 +486,19 @@ def _accumulate_tcp(connections: list[dict[str, Any]]) -> dict[str, Any]:
             key=lambda item: item["socket_bytes_sent_lifetime"],
             reverse=True,
         )
+        segment_totals_out = {
+            key: dict(value)
+            for key, value in sorted(
+                _TCP_SEGMENT_TOTALS.items(),
+                key=lambda item: item[1]["non_data_segments_out"],
+                reverse=True,
+            )[:20]
+        }
         return {
             "sampled_active_connection_count": len(connections),
             "tcp_info_available": True,
             "payload_totals_by_destination_since_first_sample": totals_out,
+            "segment_totals_by_destination_since_first_sample": segment_totals_out,
             "active_connections": active_rows[:20],
             "tracked_socket_identities": len(_TCP_LAST),
         }
@@ -439,7 +527,9 @@ def snapshot() -> dict[str, Any]:
         "measurement_notes": [
             "Network-interface counters include all traffic in the container network namespace, including private and loopback traffic; Render may exclude some categories.",
             "TCP_INFO payload counters include bytes sent/acked/received on active TCP sockets sampled by health requests; short-lived sockets between samples can be missed.",
-            "TCP_INFO payload counters exclude IP/TCP headers and TCP acknowledgments; interface TX includes packet overhead.",
+            "TCP_INFO payload byte counters exclude IP/TCP headers and TCP acknowledgments; interface TX includes packet overhead.",
+            "TCP_INFO segment counters separate data segments from non-data segments, which are mostly ACK/control packets; segment counts are not exact byte counts.",
+            "Short-lived sockets between health samples can still be missed by TCP_INFO attribution.",
             "Database peers are labelled POSTGRES_DATABASE without exposing the connection hostname or credentials.",
         ],
     }
