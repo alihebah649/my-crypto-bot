@@ -57,7 +57,7 @@ def _inst_id_from_symbol(symbol: str) -> str:
 
 
 class OKXMarketStream:
-    """Public OKX Spot ticker + kline stream used only by the Paper venue lab."""
+    """Public OKX Spot candle stream plus an isolated ticker cache for Paper labs."""
 
     def __init__(
         self,
@@ -254,9 +254,8 @@ class OKXMarketStream:
                 self._set_connection_state(connection, False)
 
     async def _run_loop(self) -> None:
-        # OKX does not serve candlestick subscriptions from the ticker-only
-        # public endpoint; both connections are read-only and independently
-        # reconnect, while the combined health is healthy only when both are up.
+        # OKX candles use the business socket. The public ticker socket is
+        # optional: REST-poll mode opens only the business connection.
         connections = [
             self._run_connection(
                 base_url=self.business_base_url,
@@ -493,7 +492,7 @@ class OKXMarketStream:
                 "available": True,
                 "mode": "PAPER_VENUE_LAB_OKX_WS",
                 "connected": self._connected,
-                "public_connected": bool(not self.ticker_websocket_enabled or self._public_connected),
+                "public_connected": self._public_connected,
                 "public_websocket_connected": self._public_connected,
                 "business_connected": self._business_connected,
                 "ticker_websocket_enabled": self.ticker_websocket_enabled,
