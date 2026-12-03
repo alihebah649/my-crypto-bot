@@ -83,12 +83,14 @@ class OKXMarketStream:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._connected = False
+        self.ticker_websocket_enabled = True
         self._public_connected = False
         self._business_connected = False
         self._last_event_at: float | None = None
         self._events_total = 0
         self._kline_events = 0
         self._ticker_events = 0
+        self._ticker_rest_updates = 0
         self._closed_kline_events = 0
         self._reconnects = 0
         self._parse_errors = 0
@@ -103,13 +105,23 @@ class OKXMarketStream:
         names = []
         for symbol in self.symbols:
             inst_id = _inst_id_from_symbol(symbol)
-            names.append(f"tickers:{inst_id}")
+            if self.ticker_websocket_enabled:
+                names.append(f"tickers:{inst_id}")
             for interval in self.intervals:
                 names.append(f"{_INTERVAL_TO_CHANNEL[interval]}:{inst_id}")
         return names
 
+    def set_ticker_websocket_enabled(self, enabled: bool) -> None:
+        """Enable or disable ticker subscriptions before the WebSocket thread starts."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("ticker subscription mode cannot change after stream start")
+            self.ticker_websocket_enabled = bool(enabled)
+
     @property
     def ticker_subscription_args(self) -> list[dict[str, str]]:
+        if not self.ticker_websocket_enabled:
+            return []
         return [
             {"channel": "tickers", "instId": _inst_id_from_symbol(symbol)}
             for symbol in self.symbols
@@ -175,7 +187,7 @@ class OKXMarketStream:
                 self._public_connected = connected
             else:
                 self._business_connected = connected
-            self._connected = self._public_connected and self._business_connected
+            self._connected = (not self.ticker_websocket_enabled or self._public_connected) and self._business_connected
             if error is not None:
                 self._last_error = error
             elif self._connected:
@@ -245,18 +257,25 @@ class OKXMarketStream:
         # OKX does not serve candlestick subscriptions from the ticker-only
         # public endpoint; both connections are read-only and independently
         # reconnect, while the combined health is healthy only when both are up.
-        await asyncio.gather(
-            self._run_connection(
-                base_url=self.base_url,
-                args=self.ticker_subscription_args,
-                connection="public",
-            ),
+        connections = [
             self._run_connection(
                 base_url=self.business_base_url,
                 args=self.candle_subscription_args,
                 connection="business",
-            ),
-        )
+            )
+        ]
+        if self.ticker_websocket_enabled:
+            connections.insert(
+                0,
+                self._run_connection(
+                    base_url=self.base_url,
+                    args=self.ticker_subscription_args,
+                    connection="public",
+                ),
+            )
+        else:
+            self._set_connection_state("public", False)
+        await asyncio.gather(*connections)
 
     def _consume_message(self, message: str | bytes) -> None:
         if message == "pong":
@@ -429,6 +448,28 @@ class OKXMarketStream:
             value = self._latest_ticker.get(str(symbol).upper())
             return dict(value) if isinstance(value, Mapping) else None
 
+    def publish_ticker(
+        self,
+        ticker: Mapping[str, Any],
+        *,
+        transport: str = "REST_POLL",
+        received_at: float | None = None,
+    ) -> bool:
+        """Publish a normalized public ticker into the venue-local cache."""
+        symbol = str(ticker.get("symbol") or "").upper()
+        if symbol not in self.symbols or _float(ticker.get("lastPrice")) <= 0.0:
+            return False
+        row = dict(ticker)
+        row["symbol"] = symbol
+        row["received_at"] = time.time() if received_at is None else float(received_at)
+        row["market_data_source"] = "OKX"
+        row["market_data_transport"] = str(transport).upper()
+        with self._lock:
+            self._latest_ticker[symbol] = row
+            if str(transport).upper() != "WEBSOCKET":
+                self._ticker_rest_updates += 1
+        return True
+
     def get_latest_kline(self, symbol: str, interval: str) -> dict[str, Any] | None:
         with self._lock:
             value = self._latest_kline.get((str(symbol).upper(), str(interval)))
@@ -452,8 +493,11 @@ class OKXMarketStream:
                 "available": True,
                 "mode": "PAPER_VENUE_LAB_OKX_WS",
                 "connected": self._connected,
-                "public_connected": self._public_connected,
+                "public_connected": bool(not self.ticker_websocket_enabled or self._public_connected),
+                "public_websocket_connected": self._public_connected,
                 "business_connected": self._business_connected,
+                "ticker_websocket_enabled": self.ticker_websocket_enabled,
+                "ticker_transport": "WEBSOCKET" if self.ticker_websocket_enabled else "REST_POLL",
                 "public_url": self.base_url,
                 "business_url": self.business_base_url,
                 "stream_count": self.stream_count,
@@ -473,6 +517,7 @@ class OKXMarketStream:
                 "events_total": self._events_total,
                 "kline_events": self._kline_events,
                 "ticker_events": self._ticker_events,
+                "ticker_rest_updates": self._ticker_rest_updates,
                 "closed_kline_events": self._closed_kline_events,
                 "reconnects": self._reconnects,
                 "parse_errors": self._parse_errors,
