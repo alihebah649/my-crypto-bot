@@ -241,7 +241,7 @@ def test_existing_identity_keys_checks_presence_without_fetching_payloads():
     assert after_reads["json_payload_bytes_returned"] - before_reads["json_payload_bytes_returned"] == len(
         b"POS-EXISTING"
     )
-    safe_snapshot = json.dumps(store.existing_identity_keys(["POS-EXISTING"]), sort_keys=True)
+    safe_snapshot = json.dumps(sorted(store.existing_identity_keys(["POS-EXISTING"])), sort_keys=True)
     assert "secret@" not in safe_snapshot
 
 
