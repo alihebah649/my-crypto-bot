@@ -739,7 +739,11 @@ class _VenueLab:
                 "entry_price": float(entry_price),
                 "stop_loss": float(stop_loss),
                 "market_data_source": self.venue,
-                "market_data_transport": "WEBSOCKET",
+                "market_data_transport": (
+                    "REST_TICKER_WEBSOCKET_CANDLES"
+                    if self.ticker_transport == "REST_POLL"
+                    else "WEBSOCKET"
+                ),
                 "market_regime": str(market_regime or "UNKNOWN").upper(),
             },
             "entry_economics": dict(economics),
@@ -1359,7 +1363,11 @@ class _VenueLab:
                     frames["4h"],
                 )
                 score["market_data_source"] = self.venue
-                score["market_data_transport"] = "WEBSOCKET"
+                score["market_data_transport"] = (
+                    "REST_TICKER_WEBSOCKET_CANDLES"
+                    if self.ticker_transport == "REST_POLL"
+                    else "WEBSOCKET"
+                )
                 self.latest_scores[symbol] = score
                 self.scored_symbols += 1
 
@@ -1458,10 +1466,12 @@ class _VenueLab:
         }
 
     def cancel_warmup(self) -> None:
-        """Signal cold-start and venue ticker REST workers to stop."""
+        """Stop only the cold-start history worker.
+
+        The venue ticker poller remains active while an existing Paper
+        portfolio still needs current prices for position management.
+        """
         self._warmup_stop.set()
-        if self._ticker_poller is not None:
-            self._ticker_poller.stop()
 
     def close(self) -> None:
         # Startup can be aborted by the Render memory guard while the cold
@@ -1635,14 +1645,17 @@ class HostedPaperLabRunner:
         self._warmup_sequence_stop.set()
         for lab in self.labs.values():
             lab.cancel_warmup()
-            if self.monitor_only and lab.stream is not None and lab.owns_stream:
-                try:
-                    lab.stream.stop()
-                except Exception:
-                    logger.exception(
-                        "[HOSTED-PAPER-LABS] monitor feed shutdown failed venue=%s",
-                        lab.venue,
-                    )
+            if self.monitor_only:
+                if lab._ticker_poller is not None:
+                    lab._ticker_poller.stop()
+                if lab.stream is not None and lab.owns_stream:
+                    try:
+                        lab.stream.stop()
+                    except Exception:
+                        logger.exception(
+                            "[HOSTED-PAPER-LABS] monitor feed shutdown failed venue=%s",
+                            lab.venue,
+                        )
         if self.monitor_only:
             self._monitor_streams_stopped = True
 
