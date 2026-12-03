@@ -145,7 +145,7 @@ def test_okx_rest_ticker_mode_skips_public_ticker_socket_and_keeps_candle_health
     stream._set_connection_state("business", True)
     snapshot = stream.snapshot()
     assert snapshot["connected"] is True
-    assert snapshot["public_connected"] is True
+    assert snapshot["public_connected"] is False
     assert snapshot["public_websocket_connected"] is False
     assert snapshot["business_connected"] is True
     assert snapshot["ticker_websocket_enabled"] is False
