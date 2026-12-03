@@ -14,6 +14,28 @@ try:
 except ImportError:  # pragma: no cover - only relevant during dependency install
     requests = None
 
+# Record DNS-to-host associations so active TCP sockets can be attributed to
+# their public destination. The tracker only retains hostname/IP/port metadata.
+try:
+    import socket
+    from render_network_metrics import record_dns_resolution as _record_dns_resolution
+
+    if not getattr(socket.getaddrinfo, "_render_dns_traced", False):
+        _ORIGINAL_SOCKET_GETADDRINFO = socket.getaddrinfo
+
+        def _render_traced_getaddrinfo(host, port, *args, **kwargs):
+            result = _ORIGINAL_SOCKET_GETADDRINFO(host, port, *args, **kwargs)
+            try:
+                _record_dns_resolution(host, port, result)
+            except Exception:
+                pass
+            return result
+
+        _render_traced_getaddrinfo._render_dns_traced = True
+        socket.getaddrinfo = _render_traced_getaddrinfo
+except Exception:  # pragma: no cover - procfs/network attribution is optional
+    _record_dns_resolution = None
+
 def _record_render_external_http_request(method, url, kwargs) -> None:
     # Import lazily: importing the core package during sitecustomize startup
     # would also start its delayed market-data bootstrap thread too early.

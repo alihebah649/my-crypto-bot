@@ -254,13 +254,14 @@ def record_http_response(
 
 
 def snapshot() -> dict[str, Any]:
-    """Return bounded aggregate counters since this process started."""
+    """Return bounded application estimates plus separate OS-level network counters."""
     with _LOCK:
-        return {
+        payload = {
             "scope": "process_since_start",
             "measurement_note": (
                 "Application payload estimates only; excludes TLS/TCP/IP framing, "
-                "Postgres protocol overhead, and response bytes received by Render."
+                "Postgres protocol overhead, and response bytes received by Render. "
+                "See network_transport for separate Linux interface/TCP_INFO counters."
             ),
             "service_initiated_http_requests": {
                 "count": _HTTP_REQUEST_CALLS,
@@ -308,6 +309,19 @@ def snapshot() -> dict[str, Any]:
                 "response_count_by_client_scope": dict(_HTTP_RESPONSE_COUNT_BY_CLIENT_SCOPE),
             },
         }
+
+    # Keep OS inspection outside the egress-counter lock. It only reads procfs
+    # and TCP_INFO from duplicated descriptors; it never sends network traffic.
+    try:
+        from render_network_metrics import snapshot as _network_snapshot
+
+        payload["network_transport"] = _network_snapshot()
+    except Exception as exc:  # diagnostics must never affect Paper execution
+        payload["network_transport"] = {
+            "available": False,
+            "error": type(exc).__name__,
+        }
+    return payload
 
 
 __all__ = ["record_http_request", "record_postgres_write", "record_postgres_query", "record_postgres_read", "record_http_response", "snapshot"]
