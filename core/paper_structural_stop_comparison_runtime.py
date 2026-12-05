@@ -84,7 +84,22 @@ class PaperStructuralStopComparisonCoordinator:
         restored = 0
         if restore and evidence_store is not None:
             try:
-                records = evidence_store.read_all()
+                # Only rows tied to positions still in this venue's bounded
+                # Paper repository can need restoration. Avoid downloading the
+                # full historical START/FINAL evidence stream on every restart.
+                get_all = getattr(repository, "get_all", None)
+                read_selected = getattr(evidence_store, "read_by_payload_values", None)
+                if callable(get_all) and callable(read_selected):
+                    positions = list(get_all() or [])
+                    position_ids = list(dict.fromkeys(
+                        str(_position_value(position, "position_id", "") or "").strip()
+                        for position in positions
+                        if str(_position_value(position, "position_id", "") or "").strip()
+                    ))
+                    records = read_selected("position_id", position_ids) if position_ids else []
+                else:
+                    # Backward-compatible path for older stores and test doubles.
+                    records = evidence_store.read_all()
                 if getattr(evidence_store, "last_error", None):
                     raise RuntimeError("STRUCTURAL_STOP_CONTEXT_RESTORE_READ_FAILED")
                 final_ids = {
