@@ -173,6 +173,28 @@ def test_lab_state_does_not_silently_reset_on_database_read_failure():
 
 
 
+def test_required_lab_state_fails_closed_when_snapshot_is_missing():
+    db = FakeDatabase()
+
+    def connect(_url):
+        return FakeConnection(db)
+
+    state = PostgresPaperLabState(
+        "postgres://test", venue="BYBIT", connect_factory=connect
+    )
+    adapter = PaperExecutionAdapter(initial_cash=1000.0, fee_rate=0.001)
+    repository = PositionRepository()
+
+    with pytest.raises(RuntimeError, match="Required BYBIT Paper lab state is missing"):
+        state.load_into(adapter, repository, require_existing=True)
+
+    # A missing source snapshot must never be replaced by a new $1,000 account.
+    assert db.rows == {}
+    assert state.store._conn is None
+    assert adapter.balance.cash == pytest.approx(1000.0)
+    assert repository.get_open_positions() == []
+
+
 def test_paper_lab_snapshot_keeps_active_and_recent_closed_risk_ledger_positions():
     db = FakeDatabase()
 
