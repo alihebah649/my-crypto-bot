@@ -146,14 +146,13 @@ def main() -> None:
     _venue = normalize_venue(os.getenv("PAPER_VENUE", ""))
     apply_low_egress_defaults()
 
-    database_url = database_url_from_env()
-    if not database_url:
-        raise RuntimeError("PAPER_EVIDENCE_DATABASE_URL (or DATABASE_URL) is required")
-
-    # The first deployment should use monitor-only mode for feed validation.
-    # Paper entries are enabled only by an explicit environment opt-in after
-    # MAIN has stopped hosting this venue, preventing concurrent DB writers.
+    # Monitor-only startup is deliberately database-free: its evidence stores
+    # are disabled and it must not touch shared Neon while MAIN still owns this venue.
+    # Durable Paper mode still requires the shared evidence database.
     monitor_only = not _bool_env("PAPER_HOSTED_LAB_ALLOW_ENTRIES", False)
+    database_url = database_url_from_env()
+    if not database_url and not monitor_only:
+        raise RuntimeError("PAPER_EVIDENCE_DATABASE_URL (or DATABASE_URL) is required")
     try:
         _runtime = SingleVenuePaperBotRuntime(
             venue=_venue,
