@@ -47,9 +47,7 @@ from trade_manager.core_risk_providers import KlineCorrelationProvider
 # Re-screen before live trading because crypto Shariah opinions and project
 # mechanics can change. TON is intentionally excluded because Binance replaced
 # the TON ticker with GRAM in July 2026.
-_ADDITIONAL_HALAL_SPOT_SYMBOLS = [
-    "XRPUSDT", "XLMUSDT", "HBARUSDT", "SUIUSDT", "BCHUSDT", "TRXUSDT",
-]
+from core.venue_universe import ADDITIONAL_HALAL_SPOT_SYMBOLS as _ADDITIONAL_HALAL_SPOT_SYMBOLS
 for _symbol in _ADDITIONAL_HALAL_SPOT_SYMBOLS:
     if _symbol not in _legacy.TRADING_SYMBOLS:
         _legacy.TRADING_SYMBOLS.append(_symbol)

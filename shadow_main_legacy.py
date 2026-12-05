@@ -50,10 +50,12 @@ BINANCE_MARKET_DATA_REST = os.getenv(
     "https://data-api.binance.vision",
 )
 
-from core.venue_universe import TRADING_SYMBOLS as _CANONICAL_TRADING_SYMBOLS
-
-# The combined and independent venue processes share the same screened Spot universe.
-TRADING_SYMBOLS = list(_CANONICAL_TRADING_SYMBOLS)
+TRADING_SYMBOLS = [
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "LINKUSDT",
+    "ADAUSDT", "DOTUSDT", "NEARUSDT", "ARBUSDT",
+    "OPUSDT", "RENDERUSDT", "BNBUSDT", "AVAXUSDT",
+    "ALGOUSDT", "ATOMUSDT", "FETUSDT", "LTCUSDT",
+]
 
 BUY_SCORE_THRESHOLD = 80
 EMA_POINTS = 20
