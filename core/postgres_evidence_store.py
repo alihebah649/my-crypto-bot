@@ -9,6 +9,8 @@ in the repository or returned by diagnostics.
 """
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
 import json
 import os
@@ -30,6 +32,8 @@ class PostgresEvidenceStore:
         evidence_type: str,
         max_records: int = 50_000,
         connect_factory: Callable[..., Any] | None = None,
+        compress_fields: Iterable[str] = (),
+        retention_check_interval: int = 64,
     ) -> None:
         if not database_url:
             raise ValueError("database_url is required")
@@ -41,6 +45,12 @@ class PostgresEvidenceStore:
         self.evidence_type = str(evidence_type)
         self.max_records = int(max_records)
         self._connect_factory = connect_factory
+        self.compress_fields = tuple(
+            dict.fromkeys(str(field).strip() for field in compress_fields if str(field).strip())
+        )
+        self.retention_check_interval = max(1, int(retention_check_interval))
+        self._writes_since_retention_check = 0
+        self._retention_check_due = True
         self._lock = threading.RLock()
         self._conn: Any | None = None
         self.last_error: str | None = None
@@ -157,6 +167,74 @@ class PostgresEvidenceStore:
             payload_bytes,
         )
 
+    def _compress_storage_record(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """Compress selected large JSON fields, keeping identity/query metadata readable."""
+        prepared = self._safe(record)
+        if not self.compress_fields:
+            return prepared
+
+        compressed: dict[str, str] = {}
+        for field in self.compress_fields:
+            if field not in prepared:
+                continue
+            value = prepared.pop(field)
+            raw = json.dumps(
+                value,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(raw) < 256:
+                prepared[field] = value
+                continue
+            packed = gzip.compress(raw, compresslevel=6, mtime=0)
+            compressed[field] = base64.b64encode(packed).decode("ascii")
+
+        if compressed:
+            prepared["__paper_evidence_compressed_fields_v1"] = compressed
+        return prepared
+
+    @staticmethod
+    def _restore_storage_record(record: Mapping[str, Any]) -> dict[str, Any]:
+        """Restore compressed fields while remaining compatible with old uncompressed rows."""
+        restored = dict(record)
+        compressed = restored.pop("__paper_evidence_compressed_fields_v1", None)
+        if compressed is None:
+            return restored
+        if not isinstance(compressed, Mapping):
+            raise ValueError("compressed evidence field marker must be an object")
+        for field, encoded in compressed.items():
+            if not isinstance(field, str) or not isinstance(encoded, str):
+                raise ValueError("compressed evidence field entry is invalid")
+            if field in restored:
+                raise ValueError(f"compressed evidence field conflicts with stored field: {field}")
+            try:
+                raw = gzip.decompress(base64.b64decode(encoded, validate=True))
+                restored[field] = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise ValueError(
+                    f"unable to restore compressed evidence field {field}: {type(exc).__name__}"
+                ) from exc
+        return restored
+
+    def _decode_rows(self, rows: Iterable[Any]) -> list[dict[str, Any]]:
+        return [
+            self._restore_storage_record(dict(row))
+            for row in rows
+            if isinstance(row, Mapping)
+        ]
+
+    def _maybe_compact_after_append(self, conn: Any, inserted: int) -> None:
+        """Amortize retention count queries without changing the configured record cap."""
+        self._writes_since_retention_check += max(0, int(inserted))
+        if (
+            not self._retention_check_due
+            and self._writes_since_retention_check < self.retention_check_interval
+        ):
+            return
+        self._compact_if_needed(conn)
+        self._retention_check_due = False
+        self._writes_since_retention_check = 0
+
     def append(self, record: Mapping[str, Any]) -> bool:
         return self.append_many((record,)) == 1
 
@@ -175,7 +253,8 @@ class PostgresEvidenceStore:
                     conn = self._connect()
                     self._ensure_schema()
                     key = self._identity_key(prepared)
-                    payload_json = json.dumps(prepared, ensure_ascii=False, separators=(",", ":"))
+                    stored_record = self._compress_storage_record(prepared)
+                    payload_json = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":"))
                     result = self._execute(
                         conn,
                         "upsert",
@@ -216,7 +295,8 @@ class PostgresEvidenceStore:
                     inserted = 0
                     for record in prepared:
                         key = self._identity_key(record)
-                        payload_json = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+                        stored_record = self._compress_storage_record(record)
+                        payload_json = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":"))
                         result = self._execute(
                             conn,
                             "append",
@@ -236,7 +316,7 @@ class PostgresEvidenceStore:
                         inserted += int(getattr(result, "rowcount", 0) or 0)
                     conn.commit()
                     self.last_error = None
-                    self._compact_if_needed(conn)
+                    self._maybe_compact_after_append(conn, inserted)
                     return inserted
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
@@ -310,7 +390,7 @@ class PostgresEvidenceStore:
                     self.last_error = None
                     if not row or not isinstance(row[0], Mapping):
                         return None
-                    return dict(row[0])
+                    return self._restore_storage_record(dict(row[0]))
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     self._reset_connection()
@@ -393,12 +473,12 @@ class PostgresEvidenceStore:
                             """,
                             (self.evidence_type, batch),
                         ).fetchall()
-                        batch_records = [
+                        raw_records = [
                             dict(row[0]) for row in rows
                             if row and isinstance(row[0], Mapping)
                         ]
-                        rows_out.extend(batch_records)
-                        self._record_read_payloads("read_by_identity_keys", batch_records)
+                        self._record_read_payloads("read_by_identity_keys", raw_records)
+                        rows_out.extend(self._decode_rows(raw_records))
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -440,12 +520,12 @@ class PostgresEvidenceStore:
                             """,
                             (self.evidence_type, field, batch),
                         ).fetchall()
-                        batch_records = [
+                        raw_records = [
                             dict(row[0]) for row in rows
                             if row and isinstance(row[0], Mapping)
                         ]
-                        rows_out.extend(batch_records)
-                        self._record_read_payloads("read_by_payload_values", batch_records)
+                        self._record_read_payloads("read_by_payload_values", raw_records)
+                        rows_out.extend(self._decode_rows(raw_records))
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -473,8 +553,9 @@ class PostgresEvidenceStore:
                         """,
                         (self.evidence_type,),
                     ).fetchall()
-                    records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
-                    self._record_read_payloads("read_all", records)
+                    raw_records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    self._record_read_payloads("read_all", raw_records)
+                    records = self._decode_rows(raw_records)
                     self.last_error = None
                     return records
                 except Exception as exc:
@@ -526,8 +607,9 @@ class PostgresEvidenceStore:
                             str(end_utc),
                         ),
                     ).fetchall()
-                    records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
-                    self._record_read_payloads("read_time_range", records)
+                    raw_records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
+                    self._record_read_payloads("read_time_range", raw_records)
+                    records = self._decode_rows(raw_records)
                     self.last_error = None
                     return records
                 except Exception as exc:

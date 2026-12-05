@@ -10,6 +10,7 @@ class FakeStore:
     def __init__(self):
         self.rows = {}
         self.last_error = None
+        self.read_all_calls = 0
 
     def append(self, row):
         key = row["capture_id"]
@@ -23,8 +24,17 @@ class FakeStore:
         return True
 
     def read_all(self):
+        self.read_all_calls += 1
         self.last_error = None
         return [dict(row) for row in self.rows.values()]
+
+    def read_by_payload_values(self, field, values):
+        allowed = set(values)
+        self.last_error = None
+        return [
+            dict(row) for row in self.rows.values()
+            if str(row.get(field) or "") in allowed
+        ]
 
 
 class FakeRepository:
@@ -40,6 +50,9 @@ class FakeRepository:
         if self.position.get("status") in {"OPEN", "HOLD", "REVIEW_REQUIRED", "PARTIALLY_CLOSED"}:
             return [self.position]
         return []
+
+    def get_all(self):
+        return [self.position]
 
 
 class FakeStream:
@@ -249,6 +262,7 @@ def test_restore_resumes_each_context_only_from_its_own_start_record():
 
     assert result["restored_active_positions"] == 1
     assert coordinator.snapshot()["contexts"]["OKX"]["active_positions"] == 1
+    assert store.read_all_calls == 0
 
 
 def test_unmeasurable_capture_creates_decision_and_no_active_watch():

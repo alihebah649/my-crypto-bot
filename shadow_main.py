@@ -163,6 +163,18 @@ _paper_outcome_store = (
         _evidence_database_url,
         evidence_type=f"PAPER_OUTCOME{_EVIDENCE_NAMESPACE}",
         max_records=50_000,
+        compress_fields=(
+            "market_data_alignment",
+            "exit_protection",
+            "entry_decision_chain",
+            "entry_economics",
+            "entry_v2",
+            "brain",
+            "strategy",
+            "regime",
+            "freshness_5m",
+            "entry_forensics",
+        ),
     )
     if _evidence_database_url
     else None

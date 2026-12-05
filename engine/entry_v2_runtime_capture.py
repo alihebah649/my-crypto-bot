@@ -55,6 +55,12 @@ class EntryV2RuntimeCapture:
                     database_url,
                     evidence_type="ENTRY_V2_CAPTURE",
                     max_records=10_000,
+                    compress_fields=(
+                        "legacy_result",
+                        "entry_scenario",
+                        "adaptive_scalp_shadow",
+                        "closed_candle_windows",
+                    ),
                 )
             else:
                 persistence_dir = getattr(self.runtime, "persistence_dir", None)

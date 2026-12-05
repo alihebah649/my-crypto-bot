@@ -269,12 +269,30 @@ class _VenueLab:
                 evidence_type=f"PAPER_OUTCOME_{venue}_HOSTED_LAB",
                 max_records=10_000,
                 connect_factory=outcome_connect_factory,
+                compress_fields=(
+                    "market_data_alignment",
+                    "exit_protection",
+                    "entry_decision_chain",
+                    "entry_economics",
+                    "entry_v2",
+                    "brain",
+                    "strategy",
+                    "regime",
+                    "freshness_5m",
+                    "entry_forensics",
+                ),
             )
             self.entry_captures = PostgresEvidenceStore(
                 database_url,
                 evidence_type=f"ENTRY_V2_CAPTURE_{venue}_HOSTED_LAB",
                 max_records=2_000,
                 connect_factory=outcome_connect_factory,
+                compress_fields=(
+                    "legacy_result",
+                    "entry_scenario",
+                    "adaptive_scalp_shadow",
+                    "closed_candle_windows",
+                ),
             )
         self.runtime = ShadowTradeManagerRuntime(
             initial_cash=initial_cash,

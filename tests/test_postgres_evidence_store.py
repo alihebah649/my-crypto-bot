@@ -477,3 +477,75 @@ def test_read_by_payload_values_loads_only_matching_position_captures(monkeypatc
 
     assert {row["position_id"] for row in selected} == {"POS-2", "POS-100"}
     assert store.last_error is None
+
+
+def test_selected_large_fields_are_compressed_at_rest_and_restored_on_reads():
+    import base64
+    import gzip
+
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="ENTRY_V2_CAPTURE_BYBIT_HOSTED_LAB",
+        compress_fields=("entry_scenario", "closed_candle_windows"),
+        connect_factory=connect,
+    )
+    record = {
+        "capture_id": "CAP-COMPRESSED-1",
+        "position_id": "POS-COMPRESSED-1",
+        "observed_at": "2026-12-05T00:00:00+00:00",
+        "entry_scenario": {
+            "diagnostics": "market-context-" * 300,
+            "levels": [{"price": 100 + index} for index in range(100)],
+        },
+        "closed_candle_windows": {"5m": [{"close": 100.0}] * 32},
+        "final_decision": "REJECTED_BRAIN_AUTHORITY",
+    }
+
+    assert store.append(record) is True
+    stored = db.rows[("ENTRY_V2_CAPTURE_BYBIT_HOSTED_LAB", "CAP-COMPRESSED-1")]
+    compressed = stored["__paper_evidence_compressed_fields_v1"]
+    assert "entry_scenario" not in stored
+    assert "closed_candle_windows" not in stored
+    assert set(compressed) == {"entry_scenario", "closed_candle_windows"}
+    restored = json.loads(
+        gzip.decompress(base64.b64decode(compressed["entry_scenario"])).decode("utf-8")
+    )
+    assert restored == record["entry_scenario"]
+
+    assert store.get_by_identity("CAP-COMPRESSED-1") == record
+    assert store.read_by_payload_values("position_id", ["POS-COMPRESSED-1"]) == [record]
+    assert store.read_all() == [record]
+
+
+def test_retention_count_checks_are_amortized_without_changing_record_ceiling(monkeypatch):
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="RETENTION_BATCH_TEST",
+        max_records=3,
+        retention_check_interval=3,
+        connect_factory=connect,
+    )
+    calls = {"count": 0}
+    original_compact = store._compact_if_needed
+
+    def tracked_compact(conn):
+        calls["count"] += 1
+        return original_compact(conn)
+
+    monkeypatch.setattr(store, "_compact_if_needed", tracked_compact)
+
+    for index in range(4):
+        assert store.append({"capture_id": f"RET-{index}", "value": index}) is True
+
+    assert calls["count"] == 2
+    assert store.count() == 3
