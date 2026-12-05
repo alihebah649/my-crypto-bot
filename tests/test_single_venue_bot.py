@@ -44,3 +44,38 @@ def test_low_egress_defaults_force_rest_tickers_at_30_seconds():
     assert env["PAPER_HOSTED_LAB_TICKER_TRANSPORT"] == "REST_POLL"
     assert env["PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS"] == "30"
     assert env["PAPER_HOSTED_LAB_SCAN_BATCH"] == "4"
+
+
+
+def test_standalone_runtime_allows_monitor_only_without_neon(monkeypatch):
+    import core.single_venue_bot as single_venue_bot
+
+    class FakeRunner:
+        def __init__(self, **kwargs):
+            assert kwargs["database_url"] is None
+            assert kwargs["monitor_only"] is True
+            self.enabled = True
+            self.start_error = None
+            self.labs = {"BYBIT": object()}
+
+    monkeypatch.setattr(single_venue_bot, "HostedPaperLabRunner", FakeRunner)
+    runtime = single_venue_bot.SingleVenuePaperBotRuntime(
+        venue="BYBIT",
+        database_url=None,
+        monitor_only=True,
+        components={"bybit_stream": object(), "bybit_client": object()},
+    )
+    assert runtime.lab is not None
+    assert runtime.coordinator is None
+
+
+def test_standalone_runtime_still_requires_neon_outside_monitor_only():
+    from core.single_venue_bot import SingleVenuePaperBotRuntime
+
+    with pytest.raises(ValueError, match="required outside monitor-only mode"):
+        SingleVenuePaperBotRuntime(
+            venue="BYBIT",
+            database_url=None,
+            monitor_only=False,
+            components={"bybit_stream": object(), "bybit_client": object()},
+        )

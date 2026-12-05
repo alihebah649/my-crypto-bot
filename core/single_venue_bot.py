@@ -115,7 +115,7 @@ class SingleVenuePaperBotRuntime:
         self,
         *,
         venue: str,
-        database_url: str,
+        database_url: str | None,
         telegram_notifier: Callable[[str], Any] | None = None,
         monitor_only: bool = False,
         connect_factory: Any = None,
@@ -123,8 +123,8 @@ class SingleVenuePaperBotRuntime:
         symbols: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.venue = normalize_venue(venue)
-        if not database_url:
-            raise ValueError("PAPER_EVIDENCE_DATABASE_URL (or DATABASE_URL) is required")
+        if not database_url and not monitor_only:
+            raise ValueError("PAPER_EVIDENCE_DATABASE_URL (or DATABASE_URL) is required outside monitor-only mode")
         self.symbols = tuple(str(symbol).upper() for symbol in (symbols or TRADING_SYMBOLS))
         feeds = dict(components or create_venue_components(self.venue, self.symbols))
         expected = (
