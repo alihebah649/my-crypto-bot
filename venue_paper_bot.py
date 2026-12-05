@@ -47,7 +47,15 @@ def _send_telegram_message(message: str) -> bool:
     )
     chat_id = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAMID")
     if not token or not chat_id:
-        logger.warning("Telegram notification skipped: shared bot/chat not configured")
+        missing = []
+        if not token:
+            missing.append("TOKEN")
+        if not chat_id:
+            missing.append("TELEGRAMID")
+        logger.error(
+            "Telegram sendMessage skipped: missing environment keys=%s",
+            ",".join(missing),
+        )
         return False
     try:
         response = requests.post(
@@ -59,10 +67,35 @@ def _send_telegram_message(message: str) -> bool:
             logger.error("Telegram sendMessage returned HTTP %s", response.status_code)
             return False
         payload = response.json()
-        return bool(payload.get("ok", False))
+        if not isinstance(payload, dict) or not payload.get("ok", False):
+            error_code = payload.get("error_code") if isinstance(payload, dict) else None
+            description = payload.get("description") if isinstance(payload, dict) else None
+            logger.error(
+                "Telegram sendMessage rejected error_code=%s description=%s",
+                error_code,
+                str(description or "invalid Telegram response")[:160],
+            )
+            return False
+        return True
     except Exception as exc:
         logger.warning("Telegram sendMessage failed error=%s", type(exc).__name__)
         return False
+
+
+def _send_startup_telegram_notification(venue: str) -> bool:
+    """Send one startup connectivity check when a standalone Paper bot is enabled."""
+    message = (
+        "✅ اتصال تنبيهات Telegram ناجح\n"
+        f"الخدمة: {venue}\n"
+        "الوضع: PAPER_ONLY\n"
+        "لا يتم إرسال أوامر حقيقية."
+    )
+    delivered = _send_telegram_message(message)
+    if delivered:
+        logger.info("[TELEGRAM-STARTUP-CHECK] delivered venue=%s", venue)
+    else:
+        logger.error("[TELEGRAM-STARTUP-CHECK] not_delivered venue=%s", venue)
+    return delivered
 
 
 def _paper_cycle_loop() -> None:
@@ -161,6 +194,8 @@ def main() -> None:
             monitor_only=monitor_only,
         )
         _runtime.start()
+        if not monitor_only:
+            _send_startup_telegram_notification(_venue)
         threading.Thread(
             target=_paper_cycle_loop,
             daemon=True,
