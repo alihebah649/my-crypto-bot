@@ -53,15 +53,29 @@ class PostgresPaperLabState:
     def last_error(self) -> str | None:
         return self.store.last_error
 
-    def load_into(self, execution_adapter, position_repository: PositionRepository) -> bool:
-        """Restore state or raise; never silently start an empty account on DB failure."""
+    def load_into(
+        self,
+        execution_adapter,
+        position_repository: PositionRepository,
+        *,
+        require_existing: bool = False,
+    ) -> bool:
+        """Restore state or fail closed when the caller requires an existing account."""
         records = self.store.read_all()
         if self.store.last_error:
+            error = self.store.last_error
+            self.close()
             raise RuntimeError(
-                f"Unable to read {self.venue} Paper lab state: {self.store.last_error}"
+                f"Unable to read {self.venue} Paper lab state: {error}"
             )
         if not records:
             self._last_state_hash = None
+            if require_existing:
+                self.close()
+                raise RuntimeError(
+                    f"Required {self.venue} Paper lab state is missing; "
+                    "refusing to start with an empty account"
+                )
             return False
 
         record = records[-1]

@@ -184,6 +184,29 @@ def _runner(database, telegram_notifier=None):
 
 
 
+def test_required_existing_state_disables_lab_instead_of_creating_empty_account(monkeypatch):
+    monkeypatch.setenv("PAPER_HOSTED_LAB_REQUIRE_EXISTING_STATE", "1")
+    database = FakeDatabase()
+    symbols = ["BTCUSDT", "ETHUSDT"]
+
+    runner = HostedPaperLabRunner(
+        symbols=symbols,
+        binance_stream=None,
+        bybit_stream=FakeStream("BYBIT", symbols),
+        okx_stream=None,
+        database_url="postgres://test",
+        initial_cash=1000.0,
+        fee_rate=0.001,
+        scan_batch_size=1,
+        enabled_venues=["BYBIT"],
+        connect_factory=lambda _url: FakeConnection(database),
+    )
+
+    assert runner.enabled is False
+    assert "Required BYBIT Paper lab state is missing" in (runner.start_error or "")
+    assert database.rows == {}
+
+
 def test_hosted_lab_open_and_close_alerts_are_venue_specific_and_paper_only():
     database = FakeDatabase()
     sent_messages = []

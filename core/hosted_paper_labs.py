@@ -263,7 +263,13 @@ class _VenueLab:
                 venue=venue,
                 connect_factory=state_connect_factory,
             )
-            restored = self.state.load_into(self.adapter, self.repository)
+            restored = self.state.load_into(
+                self.adapter,
+                self.repository,
+                require_existing=_bool_env(
+                    "PAPER_HOSTED_LAB_REQUIRE_EXISTING_STATE", False
+                ),
+            )
             self.outcomes = PostgresEvidenceStore(
                 database_url,
                 evidence_type=f"PAPER_OUTCOME_{venue}_HOSTED_LAB",
