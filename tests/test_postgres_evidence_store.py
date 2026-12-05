@@ -522,7 +522,7 @@ def test_selected_large_fields_are_compressed_at_rest_and_restored_on_reads():
     assert store.read_all() == [record]
 
 
-def test_retention_count_checks_are_amortized_without_changing_record_ceiling():
+def test_retention_count_checks_are_amortized_without_changing_record_ceiling(monkeypatch):
     db = _FakeDatabase()
 
     def connect(_url):
@@ -535,15 +535,17 @@ def test_retention_count_checks_are_amortized_without_changing_record_ceiling():
         retention_check_interval=3,
         connect_factory=connect,
     )
-    before = render_egress_metrics.snapshot()["postgres_query_requests"][
-        "query_count_by_evidence_type_operation"
-    ].get("RETENTION_BATCH_TEST:retention_count", 0)
+    calls = {"count": 0}
+    original_compact = store._compact_if_needed
+
+    def tracked_compact(conn):
+        calls["count"] += 1
+        return original_compact(conn)
+
+    monkeypatch.setattr(store, "_compact_if_needed", tracked_compact)
 
     for index in range(4):
         assert store.append({"capture_id": f"RET-{index}", "value": index}) is True
 
-    after = render_egress_metrics.snapshot()["postgres_query_requests"][
-        "query_count_by_evidence_type_operation"
-    ].get("RETENTION_BATCH_TEST:retention_count", 0)
-    assert after - before == 2
+    assert calls["count"] == 2
     assert store.count() == 3
