@@ -282,24 +282,21 @@ class PaperPriceActionPatternRuntime:
         self.logger.info("[PAPER-PRICE-ACTION] restored venue=%s active_watches=%d", self.venue, restored)
         return restored
 
-    def _persist_new_event(self, event: Mapping[str, Any]) -> bool:
+    def _persist_new_event(
+        self,
+        event: Mapping[str, Any],
+        *,
+        existing_keys: set[str],
+    ) -> bool:
         event_id = str(event.get("event_id") or "").strip()
         if not event_id:
             return False
+        identity_key = self._store_identity(event_id)
         with self._lock:
             if event_id in self._known_ids:
                 return False
-
-        existing = self.store.existing_identity_keys([self._store_identity(event_id)])
-        if getattr(self.store, "last_error", None):
-            self.logger.error(
-                "[PAPER-PRICE-ACTION] identity lookup failed venue=%s event_id=%s error=%s",
-                self.venue, event_id, self.store.last_error,
-            )
-            return False
-        if self._store_identity(event_id) in existing:
-            with self._lock:
-                self._known_ids.add(event_id)
+            self._known_ids.add(event_id)
+        if identity_key in existing_keys:
             return False
 
         try:
@@ -312,15 +309,16 @@ class PaperPriceActionPatternRuntime:
         except (TypeError, ValueError) as exc:
             self.logger.warning("[PAPER-PRICE-ACTION] invalid event venue=%s reason=%s", self.venue, exc)
             return False
-        persisted = self.store.upsert(record)
+        self.store.upsert(record)
         if getattr(self.store, "last_error", None):
+            with self._lock:
+                self._known_ids.discard(event_id)
             self.logger.error(
                 "[PAPER-PRICE-ACTION] WATCH persistence failed venue=%s event_id=%s error=%s",
                 self.venue, event_id, self.store.last_error,
             )
             return False
         with self._lock:
-            self._known_ids.add(event_id)
             if record["record_type"] == "WATCH":
                 self._active[event_id] = record
             self._detected += 1
@@ -337,14 +335,17 @@ class PaperPriceActionPatternRuntime:
         return True
 
     def observe(self) -> int:
-        """Detect patterns from the existing local stream cache; no network I/O."""
+        """Detect patterns from the existing local stream cache; no network I/O.
+
+        Existence checks are batched once per cycle, avoiding one Postgres
+        read for every candidate in a busy market.
+        """
         if self.store is None or self.stream is None:
             return 0
         getter = getattr(self.stream, "get_kline_history", None)
         if not callable(getter):
             return 0
-        detected = 0
-        series: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        candidates: dict[str, dict[str, Any]] = {}
         for symbol in self.symbols:
             for timeframe in _SUPPORTED_TIMEFRAMES:
                 try:
@@ -355,15 +356,47 @@ class PaperPriceActionPatternRuntime:
                         self.venue, symbol, timeframe,
                     )
                     continue
-                series[(symbol, timeframe)] = [dict(row) for row in rows if isinstance(row, Mapping)]
                 analysis = analyze_price_action_patterns(
-                    series[(symbol, timeframe)],
+                    rows,
                     symbol=symbol,
                     timeframe=timeframe,
                 )
                 for event in analysis.get("patterns", []):
-                    if self._persist_new_event(event):
-                        detected += 1
+                    event_id = str(event.get("event_id") or "").strip()
+                    if event_id:
+                        candidates[event_id] = dict(event)
+
+        if not candidates:
+            with self._lock:
+                self._cycles += 1
+            return 0
+
+        unseen = []
+        with self._lock:
+            unseen = [
+                event_id for event_id in candidates
+                if event_id not in self._known_ids
+            ]
+        if not unseen:
+            with self._lock:
+                self._cycles += 1
+            return 0
+
+        identity_keys = [self._store_identity(event_id) for event_id in unseen]
+        existing = self.store.existing_identity_keys(identity_keys)
+        if getattr(self.store, "last_error", None):
+            self.logger.error(
+                "[PAPER-PRICE-ACTION] batched identity lookup failed venue=%s candidate_count=%d error=%s",
+                self.venue, len(identity_keys), self.store.last_error,
+            )
+            with self._lock:
+                self._cycles += 1
+            return 0
+
+        detected = 0
+        for event_id in unseen:
+            if self._persist_new_event(candidates[event_id], existing_keys=existing):
+                detected += 1
         with self._lock:
             self._cycles += 1
         return detected
