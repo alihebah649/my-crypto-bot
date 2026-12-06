@@ -8,12 +8,14 @@ def should_notify_market_health(
     state: str,
     force: bool = False,
 ) -> bool:
-    """Notify once when an outage starts and once when full health returns.
+    """Notify only after a healthy baseline exists, on outage and full recovery.
 
-    UNKNOWN -> UP is a normal startup baseline, not a recovery notification.
-    UNKNOWN -> non-UP is reported as an initial detected outage.
-    All non-UP states belong to the same outage episode, avoiding repeated
-    alerts when diagnostic labels change while the feed is still impaired.
+    While the process is starting, UNKNOWN -> any state only establishes the
+    initial baseline. This prevents a normal WebSocket warm-up from looking
+    like a real outage. Once MARKET DATA UP has been observed, the first move
+    away from UP starts an outage episode and the next full UP reports recovery.
+    All non-UP states belong to one outage episode, so diagnostic label changes
+    do not create repeated Telegram alerts.
     """
     if force:
         return True
@@ -23,10 +25,13 @@ def should_notify_market_health(
     if previous == current:
         return False
 
-    if current == "MARKET DATA UP":
-        return previous not in {"UNKNOWN", "MARKET DATA UP"}
+    if previous == "UNKNOWN":
+        return False
 
-    return previous in {"UNKNOWN", "MARKET DATA UP"}
+    if current == "MARKET DATA UP":
+        return True
+
+    return previous == "MARKET DATA UP"
 
 
 __all__ = ["should_notify_market_health"]
