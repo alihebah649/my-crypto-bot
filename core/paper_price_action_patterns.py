@@ -204,11 +204,12 @@ def _double_triple_events(
     previous_close = float(rows[-2]["close"])
     current_close = float(rows[-1]["close"])
 
+    triple_top_confirmed = False
     if len(highs) >= 2:
         last_three = list(highs[-3:])
         if len(last_three) == 3:
             p1, p2, p3 = last_three
-            close_levels = max(p.price for p in []) if False else (
+            close_levels = (
                 max(float(p1["price"]), float(p2["price"]), float(p3["price"]))
                 - min(float(p1["price"]), float(p2["price"]), float(p3["price"]))
                 <= tolerance
@@ -223,6 +224,7 @@ def _double_triple_events(
                 if first and second:
                     neckline = max(first[0], second[0])
                     if _crossed_down(previous_close, current_close, neckline):
+                        triple_top_confirmed = True
                         events.append(_event(
                             symbol=symbol, timeframe=timeframe, pattern="TRIPLE_TOP",
                             direction="BEARISH", rows=rows, pivot_points=last_three,
@@ -230,7 +232,7 @@ def _double_triple_events(
                             details={"neckline_segments": [first[0], second[0]]},
                         ))
         p1, p2 = highs[-2], highs[-1]
-        if p2["index"] - p1["index"] >= 3 and abs(float(p1["price"]) - float(p2["price"])) <= tolerance:
+        if not triple_top_confirmed and p2["index"] - p1["index"] >= 3 and abs(float(p1["price"]) - float(p2["price"])) <= tolerance:
             neckline_data = _between_extreme(rows, int(p1["index"]), int(p2["index"]), "low", "MIN")
             if neckline_data and _crossed_down(previous_close, current_close, neckline_data[0]):
                 events.append(_event(
@@ -239,6 +241,7 @@ def _double_triple_events(
                     reference_level=neckline_data[0], trigger="NECKLINE_BREAK",
                 ))
 
+    triple_bottom_confirmed = False
     if len(lows) >= 2:
         last_three = list(lows[-3:])
         if len(last_three) == 3:
@@ -258,6 +261,7 @@ def _double_triple_events(
                 if first and second:
                     neckline = min(first[0], second[0])
                     if _crossed_up(previous_close, current_close, neckline):
+                        triple_bottom_confirmed = True
                         events.append(_event(
                             symbol=symbol, timeframe=timeframe, pattern="TRIPLE_BOTTOM",
                             direction="BULLISH", rows=rows, pivot_points=last_three,
@@ -265,7 +269,7 @@ def _double_triple_events(
                             details={"neckline_segments": [first[0], second[0]]},
                         ))
         p1, p2 = lows[-2], lows[-1]
-        if p2["index"] - p1["index"] >= 3 and abs(float(p1["price"]) - float(p2["price"])) <= tolerance:
+        if not triple_bottom_confirmed and p2["index"] - p1["index"] >= 3 and abs(float(p1["price"]) - float(p2["price"])) <= tolerance:
             neckline_data = _between_extreme(rows, int(p1["index"]), int(p2["index"]), "high", "MAX")
             if neckline_data and _crossed_up(previous_close, current_close, neckline_data[0]):
                 events.append(_event(
@@ -550,10 +554,15 @@ def _breakout_retest_events(
         if not after:
             continue
         last = after[-1]
+        previous_retest = after[-2] if len(after) >= 2 else None
         if (
             float(breakout["close"]) > resistance + tolerance
             and abs(float(last["low"]) - resistance) <= tolerance * 1.5
             and float(last["close"]) > resistance
+            and (
+                previous_retest is None
+                or abs(float(previous_retest["low"]) - resistance) > tolerance * 1.5
+            )
         ):
             return [_event(
                 symbol=symbol, timeframe=timeframe, pattern="BREAKOUT_RETEST",
@@ -565,6 +574,10 @@ def _breakout_retest_events(
             float(breakout["close"]) < support - tolerance
             and abs(float(last["high"]) - support) <= tolerance * 1.5
             and float(last["close"]) < support
+            and (
+                previous_retest is None
+                or abs(float(previous_retest["high"]) - support) > tolerance * 1.5
+            )
         ):
             return [_event(
                 symbol=symbol, timeframe=timeframe, pattern="BREAKOUT_RETEST",
@@ -661,7 +674,7 @@ def analyze_price_action_patterns(
             int(item.get("signal_open_time_ms") or 0),
             str(item.get("pattern") or ""),
         ),
-    )[-6:]
+    )[-8:]
     return {
         "available": True,
         "symbol": str(symbol).upper(),
