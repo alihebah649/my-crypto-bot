@@ -2960,26 +2960,23 @@ def _hosted_lab_daily_report_loop() -> None:
 
 
 _MARKET_HEALTH_STATE = "UNKNOWN"
-_MARKET_HEALTH_LAST_ALERT_AT = 0.0
-_MARKET_HEALTH_HEARTBEAT_SECONDS = 3600.0
 _MARKET_HEALTH_LOCK = threading.Lock()
 
 
 def _market_health_notify(state: str, detail: str, *, force: bool = False) -> None:
-    global _MARKET_HEALTH_STATE, _MARKET_HEALTH_LAST_ALERT_AT
-    now = time.time()
+    global _MARKET_HEALTH_STATE
     with _MARKET_HEALTH_LOCK:
-        changed = state != _MARKET_HEALTH_STATE
-        heartbeat_due = (now - _MARKET_HEALTH_LAST_ALERT_AT) >= _MARKET_HEALTH_HEARTBEAT_SECONDS
-        if not _should_notify_market_health(
-            venue_mode=PAPER_VENUE_MODE,
-            changed=changed,
-            heartbeat_due=heartbeat_due,
+        previous_state = _MARKET_HEALTH_STATE
+        should_notify = _should_notify_market_health(
+            previous_state=previous_state,
+            state=state,
             force=force,
-        ):
-            return
+        )
+        # Keep the observed state current even when an alert is suppressed;
+        # recovery is measured against the latest state in the outage episode.
         _MARKET_HEALTH_STATE = state
-        _MARKET_HEALTH_LAST_ALERT_AT = now
+        if not should_notify:
+            return
     message = f"📡 PAPER MARKET HEALTH\nState: {state}\n{detail}\nPAPER ONLY"
     try:
         _legacy.send_telegram_message(message)
@@ -3115,8 +3112,8 @@ def _market_data_trace_endpoint():
 
 def _market_health_loop() -> None:
     # Give the engine time to complete its first cycle before declaring a data
-    # outage. Then sample once per minute; notifications remain transition/
-    # heartbeat based, so this does not create Telegram spam.
+    # outage. Then sample once per minute; Telegram alerts are transition-only,
+    # so polling does not create duplicate messages.
     time.sleep(30.0)
     while True:
         try:
