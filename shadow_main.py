@@ -93,6 +93,11 @@ from core.paper_structural_stop_comparison_runtime import (
 from core.paper_structural_stop_comparison_reporting import (
     read_structural_stop_comparison_sources,
 )
+from core.paper_price_action_pattern_runtime import PaperPriceActionPatternRuntime
+from core.paper_price_action_pattern_reporting import (
+    build_price_action_pattern_report,
+    read_price_action_pattern_sources,
+)
 from engine.entry_v2_capture import capture_summary as _entry_v2_capture_summary
 from core.market_health_notifications import should_notify_market_health as _should_notify_market_health
 from core.market_health_summary import (
@@ -2040,6 +2045,34 @@ _paper_structural_stop_comparison_venue_stores = (
     if _evidence_database_url
     else {}
 )
+# Price-action pattern research uses one compact row per unique event. The
+# independent BYBIT/OKX services own their writes; MAIN reads those namespaces
+# only when the consolidated report endpoint is requested.
+_PAPER_PRICE_ACTION_PATTERN_ENABLED = bool(
+    _evidence_database_url
+    and PAPER_VENUE_MODE in _PAPER_STRUCTURAL_STOP_COMPARISON_VENUES
+)
+_paper_price_action_pattern_store = (
+    PostgresEvidenceStore(
+        _evidence_database_url,
+        evidence_type=f"PAPER_PRICE_ACTION_PATTERNS{_EVIDENCE_NAMESPACE}",
+        max_records=10_000,
+    )
+    if _PAPER_PRICE_ACTION_PATTERN_ENABLED
+    else None
+)
+_paper_price_action_pattern_venue_stores = (
+    {
+        venue: PostgresEvidenceStore(
+            _evidence_database_url,
+            evidence_type=f"PAPER_PRICE_ACTION_PATTERNS_{venue}_HOSTED_LAB",
+            max_records=10_000,
+        )
+        for venue in ("BYBIT", "OKX")
+    }
+    if _evidence_database_url
+    else {}
+)
 _paper_structural_stop_comparison_lock = threading.RLock()
 _paper_structural_stop_comparison_active: dict[str, dict[str, Any]] = {}
 _paper_structural_stop_comparison_missing_stream_warned: set[str] = set()
@@ -2134,6 +2167,21 @@ def _structural_stop_comparison_stream(venue_mode: str | None = None):
         return "UNKNOWN", None, mode
     venue, stream_name, report_mode = spec
     return venue, globals().get(stream_name), report_mode
+
+_pattern_market_venue, _pattern_market_stream, _pattern_report_mode = _structural_stop_comparison_stream()
+_paper_price_action_pattern_runtime = (
+    PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode=str(PAPER_VENUE_MODE or "MIXED").upper(),
+        stream=_pattern_market_stream,
+        symbols=TRADING_SYMBOLS,
+        evidence_store=_paper_price_action_pattern_store,
+        fee_rate_per_side=float(getattr(getattr(runtime, "execution_adapter", None), "fee_rate", 0.001) or 0.001),
+        logger=_legacy.logger,
+    )
+    if _PAPER_PRICE_ACTION_PATTERN_ENABLED and _pattern_market_stream is not None
+    else None
+)
 
 
 def _restore_structural_stop_comparison_watches() -> None:
@@ -2704,6 +2752,17 @@ def _process_market_cycle_with_overlays():
         _hosted_paper_structural_stop_coordinator.advance()
     except Exception:
         _legacy.logger.exception("Hosted venue structural-stop comparison tracker failed")
+    if _paper_price_action_pattern_runtime is not None:
+        try:
+            pattern_cycle = _paper_price_action_pattern_runtime.process_cycle()
+            if pattern_cycle.get("detected") or pattern_cycle.get("completed"):
+                _legacy.logger.info(
+                    "[PAPER-PRICE-ACTION-CYCLE] venue=MAIN detected=%d completed=%d",
+                    int(pattern_cycle.get("detected") or 0),
+                    int(pattern_cycle.get("completed") or 0),
+                )
+        except Exception:
+            _legacy.logger.exception("MAIN price-action pattern shadow observer failed")
     if _last_btc_guard["crashing"]:
         for symbol, score in sorted((_legacy.latest_scores or {}).items(), key=lambda item: float(item[1].get("swing_score", 0.0) or 0.0), reverse=True):
             if not strong_bullish_btc_exception(score):
@@ -3242,6 +3301,60 @@ def _paper_entry_gate_summary():
     )
     payload["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
     return jsonify(payload), 200
+
+
+@app.get("/paper/price-action-patterns")
+def _paper_price_action_pattern_report():
+    """Read-only MAIN + BYBIT + OKX price-action pattern research report."""
+    store = _paper_price_action_pattern_store
+    venue_mode = str(PAPER_VENUE_MODE or "UNKNOWN").upper()
+    if store is None:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue_mode": venue_mode,
+            "reason": "PAPER_PRICE_ACTION_PATTERN_STORE_UNAVAILABLE",
+        }), 503
+    try:
+        records, source_record_counts = read_price_action_pattern_sources(
+            main_store=store,
+            venue_stores=_paper_price_action_pattern_venue_stores,
+        )
+        payload = build_price_action_pattern_report(records)
+        payload["current_service_venue"] = "MAIN"
+        payload["current_service_venue_mode"] = venue_mode
+        payload["source_record_counts"] = source_record_counts
+        payload["aggregated_venues"] = ["MAIN", "BYBIT", "OKX"]
+        payload["runtime"] = (
+            _paper_price_action_pattern_runtime.snapshot()
+            if _paper_price_action_pattern_runtime is not None
+            else {"available": False, "reason": "MAIN_PATTERN_RUNTIME_UNAVAILABLE"}
+        )
+        payload["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        _legacy.logger.info(
+            "[PAPER-PRICE-ACTION-REPORT] %s",
+            json.dumps(
+                {
+                    "unique_pattern_events": payload.get("unique_pattern_events"),
+                    "completed_directional_samples": payload.get("completed_directional_samples"),
+                    "pending_watches": payload.get("pending_watches"),
+                    "source_record_counts": source_record_counts,
+                    "cohort_count": len(payload.get("cohorts") or []),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        )
+        return jsonify(payload), 200
+    except Exception as exc:
+        _legacy.logger.exception("Consolidated price-action pattern report failed")
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue_mode": venue_mode,
+            "reason": "PAPER_PRICE_ACTION_PATTERN_READ_FAILED",
+            "error": type(exc).__name__,
+        }), 503
 
 
 @app.get("/paper/structural-stop-comparison")
