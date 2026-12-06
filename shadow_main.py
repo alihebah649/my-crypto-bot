@@ -90,6 +90,9 @@ from core.paper_structural_stop_comparison import (
 from core.paper_structural_stop_comparison_runtime import (
     PaperStructuralStopComparisonCoordinator,
 )
+from core.paper_structural_stop_comparison_reporting import (
+    read_structural_stop_comparison_sources,
+)
 from engine.entry_v2_capture import capture_summary as _entry_v2_capture_summary
 from core.market_health_notifications import should_notify_market_health as _should_notify_market_health
 from core.market_health_summary import (
@@ -2022,6 +2025,21 @@ _paper_structural_stop_comparison_store = (
     if _PAPER_STRUCTURAL_STOP_COMPARISON_ENABLED
     else None
 )
+# The independent venue services write to these same evidence namespaces.
+# Keep them as lazy readers on MAIN: no connection or payload is loaded until
+# the consolidated report endpoint is explicitly requested.
+_paper_structural_stop_comparison_venue_stores = (
+    {
+        venue: PostgresEvidenceStore(
+            _evidence_database_url,
+            evidence_type=f"PAPER_STRUCTURAL_STOP_COMPARISON_{venue}_HOSTED_LAB",
+            max_records=20_000,
+        )
+        for venue in ("BYBIT", "OKX")
+    }
+    if _evidence_database_url
+    else {}
+)
 _paper_structural_stop_comparison_lock = threading.RLock()
 _paper_structural_stop_comparison_active: dict[str, dict[str, Any]] = {}
 _paper_structural_stop_comparison_missing_stream_warned: set[str] = set()
@@ -3236,19 +3254,17 @@ def _paper_structural_stop_comparison_report():
             "reason": "STRUCTURAL_STOP_COMPARISON_STORE_UNAVAILABLE",
         }), 503
     try:
-        records = store.read_all()
-        if getattr(store, "last_error", None):
-            return jsonify({
-                "available": False,
-                "mode": "PAPER_ONLY",
-                "venue_mode": venue_mode,
-                "reason": "STRUCTURAL_STOP_COMPARISON_READ_FAILED",
-            }), 503
-        records.extend(_hosted_paper_structural_stop_coordinator.read_all_records())
+        records, source_record_counts = read_structural_stop_comparison_sources(
+            main_store=store,
+            hosted_coordinator=_hosted_paper_structural_stop_coordinator,
+            venue_stores=_paper_structural_stop_comparison_venue_stores,
+        )
         payload = build_structural_stop_comparison_report(records)
         payload["current_service_venue_mode"] = venue_mode
         payload["current_service_venue"] = _structural_stop_comparison_stream()[0]
         payload["hosted_lab_monitor"] = _hosted_paper_structural_stop_coordinator.snapshot()
+        payload["source_record_counts"] = source_record_counts
+        payload["aggregated_venues"] = ["MAIN", "BYBIT", "OKX"]
         _legacy.logger.warning(
             "[PAPER-STRUCTURAL-STOP-SAMPLE-PROGRESS] %s",
             json.dumps(
