@@ -562,15 +562,18 @@ class PaperStructuralStopComparisonCoordinator:
                 if isinstance(actual_outcome, Mapping)
                 else "NOT_FOUND"
             )
-            actual_still_open = actual_status in _ACTIVE_POSITION_STATES
+            actual_closed = actual_status == "CLOSED"
             paths_complete = _status(updated.get("status")) in {
                 "COMPLETE",
                 "UNMEASURABLE_CONTEXT",
             }
 
-            # A finished shadow pair waits for the real Paper position close.
-            # This avoids reporting an unrealized Paper outcome as if it were final.
-            if not paths_complete or actual_still_open:
+            # A finished shadow pair is final only after the owning Paper
+            # repository confirms an explicit CLOSED state. A missing or
+            # temporarily unavailable position is not proof that it closed;
+            # keep the watch active so a restart or repository recovery can
+            # supply the authoritative close snapshot later.
+            if not paths_complete or not actual_closed:
                 if state_changed:
                     store = context["store"]
                     try:
