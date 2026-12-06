@@ -249,6 +249,13 @@ def test_report_compares_only_paired_decisive_positions():
     )
     final["record_type"] = "FINAL"
     final["record_id"] = "POS-structural-1:FINAL"
+    final["actual_paper_outcome"] = {
+        "status": "CLOSED",
+        "realized_pnl": -0.75,
+        "total_fees": 0.05,
+        "exit_price": 99.2,
+        "exit_reason": "STOP_LOSS",
+    }
     report = build_structural_stop_comparison_report([watch, final])
 
     assert report["coverage"]["unique_positions_started"] == 1
@@ -263,6 +270,18 @@ def test_report_compares_only_paired_decisive_positions():
     assert progress["completed"] == 1
     assert progress["remaining"] == 49
     assert progress["valid_unique_decisive_pairs"] == 1
+    sample = progress["samples"][0]
+    assert sample["position_id"] == "POS-structural-1"
+    assert sample["source_capture_id"] == "entry-capture-structural-1"
+    assert sample["symbol"] == "OPUSDT"
+    assert sample["venue_mode"] == "MIXED"
+    assert sample["entry_capture_at_utc"] == _capture()["captured_at"]
+    assert sample["completed_at_utc"] == final["completed_at_utc"]
+    assert sample["actual_paper_status"] == "CLOSED"
+    assert sample["actual_paper_exit_price"] == 99.2
+    assert sample["actual_paper_exit_reason"] == "STOP_LOSS"
+    assert sample["actual_paper_net_pnl_after_fees"] == -0.75
+    assert sample["actual_paper_fees"] == 0.05
     assert report["mode"] == "PAPER_ONLY"
 
 
