@@ -3474,11 +3474,11 @@ def _build_linked_entry_outcome_forensics() -> dict[str, Any]:
             coverage = venues[venue].get("coverage", {})
             _legacy.logger.info(
                 "[PAPER-FORENSICS] %s source=VENUE_SCOPED_EVIDENCE "
-                "outcomes=%s referenced_position_ids=%s matched_captures=%s",
+                "outcomes=%s matched_captures=%s analyzed=%s",
                 venue,
                 coverage.get("outcome_records_read"),
-                coverage.get("outcome_records_read"),
-                coverage.get("entry_captures_read"),
+                coverage.get("matched_closed_trades"),
+                coverage.get("analyzed_closed_trades"),
             )
         except Exception as exc:
             _legacy.logger.exception("%s linked entry/outcome forensics failed", venue)
