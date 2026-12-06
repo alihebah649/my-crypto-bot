@@ -417,21 +417,6 @@ def test_completed_pair_does_not_finalize_when_actual_paper_position_is_missing(
     coordinator = PaperStructuralStopComparisonCoordinator()
     missing_position_id = "BYBIT-CLOSE-SNAPSHOT-MISSING"
     original_position = position(missing_position_id, "BYBIT")
-    watch = build_structural_stop_comparison_watch(
-        capture("capture-bybit", "BYBIT"),
-        original_position,
-        fee_rate=0.001,
-        venue="BYBIT",
-        venue_mode="BYBIT_HOSTED_PAPER_LAB",
-    )
-    watch["status"] = "COMPLETE"
-    watch["atr_path"]["status"] = "STOP_HIT"
-    watch["atr_path"]["net_return_percent_after_estimated_fees"] = -1.0
-    watch["structural_path"]["status"] = "STOP_HIT"
-    watch["structural_path"]["net_return_percent_after_estimated_fees"] = -0.5
-
-    store = FakeStore()
-    store.append(watch)
 
     class MutableRepository:
         def __init__(self):
@@ -443,22 +428,32 @@ def test_completed_pair_does_not_finalize_when_actual_paper_position_is_missing(
             return self.position
 
         def get_open_positions(self):
-            return []
+            return [self.position] if self.position is not None and self.position.get("status") == "OPEN" else []
 
         def get_all(self):
             return [self.position] if self.position is not None else []
 
     repository = MutableRepository()
+    store = FakeStore()
     coordinator.add_context(
         context_key="BYBIT",
         venue="BYBIT",
         venue_mode="BYBIT_HOSTED_PAPER_LAB",
         repository=repository,
-        stream=FakeStream([]),
+        stream=FakeStream([
+            bar(first_bar_open(), high=101.0, low=96.0, close=97.0)
+        ]),
         runtime=FakeRuntime(),
         evidence_store=store,
     )
+    assert coordinator.register_start(
+        "BYBIT",
+        original_position,
+        capture("capture-bybit", "BYBIT"),
+    ) is True
 
+    # Both shadow paths reach decisive stop outcomes while the owning Paper
+    # repository temporarily has no matching position snapshot.
     coordinator.advance()
 
     assert "BYBIT-CLOSE-SNAPSHOT-MISSING:FINAL" not in store.rows
