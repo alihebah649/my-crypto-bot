@@ -16,6 +16,7 @@ from flask import Flask, jsonify
 from core.postgres_evidence_store import database_url_from_env
 from core.paper_venue_forensic_report import build_venue_shadow_experiment_report
 from core.paper_structural_stop_comparison import build_structural_stop_comparison_report
+from core.paper_price_action_pattern_reporting import build_price_action_pattern_report
 from core.single_venue_bot import (
     SingleVenuePaperBotRuntime,
     apply_low_egress_defaults,
@@ -232,6 +233,30 @@ def _structural_stop_comparison_report_payload() -> dict:
     return payload
 
 
+def _price_action_pattern_report_payload() -> dict:
+    runtime = _runtime
+    if runtime is None:
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_BOT_NOT_READY",
+        }
+    if runtime.runner.monitor_only or runtime.pattern_runtime is None:
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_PRICE_ACTION_PATTERN_DISABLED_IN_MONITOR_ONLY_MODE",
+        }
+    records = runtime.pattern_runtime.read_all_records()
+    payload = build_price_action_pattern_report(records)
+    payload["current_service_venue"] = _venue
+    payload["runtime"] = runtime.pattern_runtime.snapshot()
+    payload["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
+    return payload
+
+
 def _emit_structural_stop_comparison_progress(payload: dict | None = None) -> None:
     """Log a bounded daily audit, including IDs of pending comparison watches."""
     try:
@@ -372,6 +397,33 @@ def paper_shadow_experiment_progress():
         return jsonify(payload), 503
     _emit_shadow_experiment_progress(payload)
     return jsonify(payload), 200
+
+
+@app.get("/paper/price-action-patterns")
+def paper_price_action_patterns():
+    """Read-only price-action pattern sample report for this standalone venue."""
+    try:
+        payload = _price_action_pattern_report_payload()
+        if not payload.get("available"):
+            return jsonify(payload), 503
+        logger.info(
+            "[PAPER-PRICE-ACTION-REPORT] venue=%s unique_events=%d completed=%d pending=%d cohorts=%d",
+            _venue,
+            int(payload.get("unique_pattern_events") or 0),
+            int(payload.get("completed_directional_samples") or 0),
+            int(payload.get("pending_watches") or 0),
+            len(payload.get("cohorts") or []),
+        )
+        return jsonify(payload), 200
+    except Exception as exc:
+        logger.exception("Standalone price-action pattern report failed venue=%s", _venue)
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_PRICE_ACTION_PATTERN_READ_FAILED",
+            "error": type(exc).__name__,
+        }), 503
 
 
 @app.get("/paper/structural-stop-comparison")
