@@ -13,9 +13,10 @@ def test_startup_healthy_baseline_does_not_send_notification():
     assert _notify("UNKNOWN", "MARKET DATA UP") is False
 
 
-def test_initially_detected_outage_is_reported_once():
-    assert _notify("UNKNOWN", "MARKET DATA DOWN") is True
-    assert _notify("MARKET DATA DOWN", "MARKET DATA DOWN") is False
+def test_startup_warmup_outage_does_not_send_notification_or_arm_alerts():
+    assert _notify("UNKNOWN", "MARKET DATA DOWN") is False
+    assert _notify("UNKNOWN", "MARKET DATA DEGRADED") is False
+    assert _notify("UNKNOWN", "MARKET DATA UP") is False
 
 
 def test_main_bot_does_not_send_hourly_healthy_heartbeat():
