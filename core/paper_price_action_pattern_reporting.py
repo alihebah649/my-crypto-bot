@@ -25,8 +25,11 @@ def _number(value: Any) -> float | None:
     return result if result == result and result not in (float("inf"), float("-inf")) else None
 
 
-def _event_key(row: Mapping[str, Any]) -> str:
-    return str(row.get("event_id") or row.get("record_id") or "").strip()
+def _event_key(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Scope event identity to its venue before deduplicating cross-venue rows."""
+    venue = str(row.get("venue") or "UNKNOWN").strip().upper() or "UNKNOWN"
+    event_id = str(row.get("event_id") or row.get("record_id") or "").strip()
+    return venue, event_id
 
 
 def build_price_action_pattern_report(
@@ -36,11 +39,11 @@ def build_price_action_pattern_report(
 ) -> dict[str, Any]:
     """Aggregate deduplicated events; only completed directional watches are samples."""
     source = [dict(row) for row in records if isinstance(row, Mapping)] if isinstance(records, (list, tuple)) else []
-    by_identity: dict[str, dict[str, Any]] = {}
+    by_identity: dict[tuple[str, str], dict[str, Any]] = {}
     for row in source:
         identity = _event_key(row)
-        if identity:
-            # A final upsert supersedes the original WATCH row for the same identity.
+        if identity[1]:
+            # A final upsert supersedes the WATCH row for this venue and event only.
             previous = by_identity.get(identity)
             if previous is None or (
                 str(row.get("record_type") or "").upper() == "FINAL"
