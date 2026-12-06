@@ -124,7 +124,7 @@ def test_breakout_retest_waits_for_a_return_to_the_level():
 
 def test_insufficient_closed_history_fails_closed():
     result = analyze_price_action_patterns(
-        [_c(100, 101, 99, 100)] * 20,
+        [_c(100, 101, 99, 100)] * 19,
         symbol="TESTUSDT",
         timeframe="4h",
     )
