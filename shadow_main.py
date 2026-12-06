@@ -2967,13 +2967,19 @@ def _market_health_notify(state: str, detail: str, *, force: bool = False) -> No
     global _MARKET_HEALTH_STATE
     with _MARKET_HEALTH_LOCK:
         previous_state = _MARKET_HEALTH_STATE
+        # Do not arm outage alerts until this process has seen healthy market
+        # data once. Startup WebSocket warm-up is not a real outage episode.
+        if (
+            previous_state == "UNKNOWN"
+            and str(state or "").strip().upper() != "MARKET DATA UP"
+            and not force
+        ):
+            return
         should_notify = _should_notify_market_health(
             previous_state=previous_state,
             state=state,
             force=force,
         )
-        # Keep the observed state current even when an alert is suppressed;
-        # recovery is measured against the latest state in the outage episode.
         _MARKET_HEALTH_STATE = state
         if not should_notify:
             return

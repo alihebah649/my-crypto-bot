@@ -332,7 +332,8 @@ def test_market_health_treats_expired_rate_limit_as_up_when_data_is_available(mo
 
 
 def test_market_health_reports_429_only_while_guard_is_active(monkeypatch):
-    shadow_main._MARKET_HEALTH_STATE = "UNKNOWN"
+    # A healthy baseline has already been established; this is a real outage.
+    shadow_main._MARKET_HEALTH_STATE = "MARKET DATA UP"
     sent = []
 
     monkeypatch.setattr(
@@ -358,3 +359,36 @@ def test_market_health_reports_429_only_while_guard_is_active(monkeypatch):
     assert len(sent) == 1
     assert "State: BINANCE RATE LIMIT 429" in sent[0]
     assert "Retry in: 17s" in sent[0]
+
+def test_market_health_suppresses_startup_warmup_until_healthy_baseline(monkeypatch):
+    shadow_main._MARKET_HEALTH_STATE = "UNKNOWN"
+    sent = []
+
+    monkeypatch.setattr(
+        shadow_main,
+        "_market_data_guard_snapshot",
+        lambda: {
+            "status_code": None,
+            "blocked": False,
+            "last_path": None,
+            "blocked_for_seconds": 0.0,
+            "kline_cache_entries": 0,
+        },
+    )
+    monkeypatch.setattr(
+        shadow_main,
+        "_selected_venue_websocket_snapshot",
+        lambda: ("BINANCE", {"available": False, "connected": False}),
+    )
+    monkeypatch.setattr(shadow_main._legacy, "latest_scores", {})
+    monkeypatch.setattr(
+        shadow_main._legacy,
+        "send_telegram_message",
+        lambda message: sent.append(message) or True,
+    )
+
+    shadow_main._observe_market_health()
+
+    assert sent == []
+    assert shadow_main._MARKET_HEALTH_STATE == "UNKNOWN"
+
