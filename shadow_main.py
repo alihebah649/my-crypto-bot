@@ -43,6 +43,7 @@ from core.entry_decision_attribution import build_entry_decision_chain
 from core.paper_outcome_evidence import build_paper_outcome_evidence
 from core.paper_outcome_analysis import build_paper_outcome_analysis
 from core.paper_entry_outcome_forensics import build_linked_entry_outcome_analysis
+from core.paper_venue_forensic_report import build_linked_venue_paper_report
 from core.paper_outcome_report import format_paper_outcome_report
 from core.hosted_paper_lab_report import format_hosted_lab_daily_report
 from core.paper_market_data_comparison import compare_paper_outcomes_by_market_data_source
@@ -3430,50 +3431,71 @@ def _build_linked_entry_outcome_forensics() -> dict[str, Any]:
     runner = globals().get("_hosted_paper_lab_runner")
     for venue in ("BYBIT", "OKX"):
         lab = runner.labs.get(venue) if runner is not None else None
-        if lab is None:
-            venues[venue] = {"available": False, "reason": "HOSTED_LAB_UNAVAILABLE"}
-            continue
+        temporary_stores: list[Any] = []
+        outcomes_store = getattr(lab, "outcomes", None) if lab is not None else None
+        capture_store = getattr(lab, "entry_captures", None) if lab is not None else None
+
+        # The hosted labs have moved to independent Render services. Their
+        # venue-scoped evidence types remain in the same Neon database, so the
+        # aggregate MAIN report must read those namespaces directly when the
+        # in-process runner is absent.
+        if (
+            outcomes_store is None
+            or not callable(getattr(outcomes_store, "read_time_range", None))
+            or capture_store is None
+            or not callable(getattr(capture_store, "read_by_payload_values", None))
+        ):
+            if not _evidence_database_url:
+                venues[venue] = {
+                    "available": False,
+                    "reason": "SHARED_PAPER_EVIDENCE_DATABASE_UNAVAILABLE",
+                }
+                continue
+            outcomes_store = PostgresEvidenceStore(
+                _evidence_database_url,
+                evidence_type=f"PAPER_OUTCOME_{venue}_HOSTED_LAB",
+                max_records=10_000,
+            )
+            capture_store = PostgresEvidenceStore(
+                _evidence_database_url,
+                evidence_type=f"ENTRY_V2_CAPTURE_{venue}_HOSTED_LAB",
+                max_records=2_000,
+            )
+            temporary_stores.extend((outcomes_store, capture_store))
+
         try:
-            outcomes = _read_forensic_evidence(
-                getattr(lab, "outcomes", None),
-                "closed_at_utc",
-                start,
-                end,
+            venues[venue] = build_linked_venue_paper_report(
+                venue,
+                outcomes_store,
+                capture_store,
+                start_utc=start,
+                end_utc=end,
             )
-            position_ids = {
-                str(outcome.get("position_id") or "").strip()
-                for outcome in outcomes
-                if isinstance(outcome, dict)
-                and str(outcome.get("position_id") or "").strip()
-            }
-            capture_store = getattr(lab, "entry_captures", None)
-            if capture_store is None or not callable(
-                getattr(capture_store, "read_by_payload_values", None)
-            ):
-                raise RuntimeError(f"{venue}_CAPTURE_SELECTIVE_READ_UNAVAILABLE")
-            captures = capture_store.read_by_payload_values("position_id", position_ids)
-            if getattr(capture_store, "last_error", None):
-                raise RuntimeError(f"{venue}_CAPTURE_SELECTIVE_READ_FAILED")
+            coverage = venues[venue].get("coverage", {})
             _legacy.logger.info(
-                "[PAPER-FORENSICS] %s outcomes=%d referenced_position_ids=%d matched_captures=%d",
+                "[PAPER-FORENSICS] %s source=VENUE_SCOPED_EVIDENCE "
+                "outcomes=%s matched_captures=%s analyzed=%s",
                 venue,
-                len(outcomes),
-                len(position_ids),
-                len(captures),
+                coverage.get("outcome_records_read"),
+                coverage.get("matched_closed_trades"),
+                coverage.get("analyzed_closed_trades"),
             )
-            venues[venue] = build_linked_entry_outcome_analysis(
-                venue,
-                outcomes,
-                captures,
-            )
-            del outcomes
-            del captures
         except Exception as exc:
             _legacy.logger.exception("%s linked entry/outcome forensics failed", venue)
             venues[venue] = {
                 "available": False,
                 "reason": str(exc).split(":", 1)[0],
             }
+        finally:
+            for store in temporary_stores:
+                try:
+                    store.close()
+                except Exception:
+                    _legacy.logger.warning(
+                        "Unable to close temporary forensic evidence store venue=%s",
+                        venue,
+                    )
+
 
     return {
         "available": all(
