@@ -15,6 +15,7 @@ from core.okx_market_stream import OKXMarketStream
 from core.paper_structural_stop_comparison_runtime import (
     PaperStructuralStopComparisonCoordinator,
 )
+from core.paper_price_action_pattern_runtime import PaperPriceActionPatternRuntime
 from core.postgres_evidence_store import PostgresEvidenceStore
 from core.venue_universe import TRADING_SYMBOLS
 
@@ -163,12 +164,18 @@ class SingleVenuePaperBotRuntime:
         self.lab = self.runner.labs[self.venue]
         self.coordinator: PaperStructuralStopComparisonCoordinator | None = None
         self._structural_store: PostgresEvidenceStore | None = None
+        self._pattern_store: PostgresEvidenceStore | None = None
+        self.pattern_runtime: PaperPriceActionPatternRuntime | None = None
         self._existing_positions_seeded = False
         self._last_cycle_at: float | None = None
         self._started = False
 
         if not monitor_only:
             self._attach_structural_stop_comparison(
+                database_url=database_url,
+                connect_factory=connect_factory,
+            )
+            self._attach_price_action_pattern_runtime(
                 database_url=database_url,
                 connect_factory=connect_factory,
             )
@@ -233,6 +240,29 @@ class SingleVenuePaperBotRuntime:
 
         self.lab._persist_candidate_capture = _persist_candidate_capture_with_stop_shadow
 
+    def _attach_price_action_pattern_runtime(
+        self,
+        *,
+        database_url: str,
+        connect_factory: Any = None,
+    ) -> None:
+        """Attach read-only pattern research to this venue's local candle cache."""
+        self._pattern_store = PostgresEvidenceStore(
+            database_url,
+            evidence_type=f"PAPER_PRICE_ACTION_PATTERNS_{self.venue}_HOSTED_LAB",
+            max_records=10_000,
+            connect_factory=connect_factory,
+        )
+        self.pattern_runtime = PaperPriceActionPatternRuntime(
+            venue=self.venue,
+            venue_mode=f"{self.venue}_HOSTED_PAPER_LAB",
+            stream=self.lab.stream,
+            symbols=self.symbols,
+            evidence_store=self._pattern_store,
+            fee_rate_per_side=float(getattr(self.lab.adapter, "fee_rate", 0.001) or 0.001),
+            logger=logger,
+        )
+
     def start(self) -> None:
         if self._started:
             return
@@ -252,6 +282,18 @@ class SingleVenuePaperBotRuntime:
         if not self._started:
             return
         self.runner.process_cycle()
+        if self.pattern_runtime is not None:
+            try:
+                pattern_result = self.pattern_runtime.process_cycle()
+                if pattern_result.get("detected") or pattern_result.get("completed"):
+                    logger.info(
+                        "[PAPER-PRICE-ACTION-CYCLE] venue=%s detected=%d completed=%d",
+                        self.venue,
+                        int(pattern_result.get("detected") or 0),
+                        int(pattern_result.get("completed") or 0),
+                    )
+            except Exception:
+                logger.exception("[PAPER-PRICE-ACTION] standalone observer failed venue=%s", self.venue)
         if (
             self.coordinator is not None
             and not self._existing_positions_seeded
@@ -284,6 +326,11 @@ class SingleVenuePaperBotRuntime:
                 "trading_logic_changed": False,
             }
         )
+        payload["price_action_patterns"] = (
+            self.pattern_runtime.snapshot()
+            if self.pattern_runtime is not None
+            else {"available": False, "mode": "MONITOR_ONLY", "trading_logic_changed": False}
+        )
         return payload
 
     def close(self) -> None:
@@ -293,6 +340,9 @@ class SingleVenuePaperBotRuntime:
             if self._structural_store is not None:
                 self._structural_store.close()
                 self._structural_store = None
+            if self._pattern_store is not None:
+                self._pattern_store.close()
+                self._pattern_store = None
 
 
 __all__ = [
