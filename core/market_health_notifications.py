@@ -1,18 +1,32 @@
-"""Venue-scoped policy for periodic Paper market-health Telegram notifications."""
+"""Transition-only policy for Paper market-health Telegram notifications."""
 from __future__ import annotations
 
 
 def should_notify_market_health(
     *,
-    venue_mode: str,
-    changed: bool,
-    heartbeat_due: bool,
+    previous_state: str,
+    state: str,
     force: bool = False,
 ) -> bool:
-    """Always report state transitions; only MIXED/main gets hourly heartbeats."""
-    if force or changed:
+    """Notify once when an outage starts and once when full health returns.
+
+    UNKNOWN -> UP is a normal startup baseline, not a recovery notification.
+    UNKNOWN -> non-UP is reported as an initial detected outage.
+    All non-UP states belong to the same outage episode, avoiding repeated
+    alerts when diagnostic labels change while the feed is still impaired.
+    """
+    if force:
         return True
-    return str(venue_mode or "UNKNOWN").strip().upper() == "MIXED" and heartbeat_due
+
+    previous = str(previous_state or "UNKNOWN").strip().upper()
+    current = str(state or "UNKNOWN").strip().upper()
+    if previous == current:
+        return False
+
+    if current == "MARKET DATA UP":
+        return previous not in {"UNKNOWN", "MARKET DATA UP"}
+
+    return previous in {"UNKNOWN", "MARKET DATA UP"}
 
 
 __all__ = ["should_notify_market_health"]
