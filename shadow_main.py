@@ -3112,8 +3112,8 @@ def _market_data_trace_endpoint():
 
 def _market_health_loop() -> None:
     # Give the engine time to complete its first cycle before declaring a data
-    # outage. Then sample once per minute; notifications remain transition/
-    # heartbeat based, so this does not create Telegram spam.
+    # outage. Then sample once per minute; Telegram alerts are transition-only,
+    # so polling does not create duplicate messages.
     time.sleep(30.0)
     while True:
         try:
