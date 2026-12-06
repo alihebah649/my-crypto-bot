@@ -15,6 +15,7 @@ from flask import Flask, jsonify
 
 from core.postgres_evidence_store import database_url_from_env
 from core.paper_venue_forensic_report import build_venue_shadow_experiment_report
+from core.paper_structural_stop_comparison import build_structural_stop_comparison_report
 from core.single_venue_bot import (
     SingleVenuePaperBotRuntime,
     apply_low_egress_defaults,
@@ -264,6 +265,68 @@ def paper_shadow_experiment_progress():
         return jsonify(payload), 503
     _emit_shadow_experiment_progress(payload)
     return jsonify(payload), 200
+
+
+@app.get("/paper/structural-stop-comparison")
+def paper_structural_stop_comparison():
+    """Read-only paired ATR/structural stop evidence for this standalone venue."""
+    runtime = _runtime
+    if runtime is None:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_BOT_NOT_READY",
+        }), 503
+    if runtime.runner.monitor_only or runtime.coordinator is None:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "STRUCTURAL_STOP_COMPARISON_DISABLED_IN_MONITOR_ONLY_MODE",
+        }), 503
+
+    try:
+        # The coordinator reads only this service's venue-scoped evidence store.
+        # It does not advance watches, mutate positions, or invoke execution.
+        records = runtime.coordinator.read_all_records()
+        payload = build_structural_stop_comparison_report(records)
+        payload["current_service_venue"] = _venue
+        payload["structural_stop_coordinator"] = runtime.coordinator.snapshot()
+        logger.warning(
+            "[PAPER-STRUCTURAL-STOP-SAMPLE-PROGRESS] %s",
+            json.dumps(
+                {
+                    "venue": _venue,
+                    "sample_progress_by_venue_and_trade_mode": {
+                        key: {
+                            field: value for field, value in cohort.items()
+                            if field != "samples"
+                        }
+                        for key, cohort in (
+                            payload.get("sample_progress_by_venue_and_trade_mode") or {}
+                        ).items()
+                    },
+                    "coverage": payload.get("coverage"),
+                    "comparison": payload.get("comparison"),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        )
+        return jsonify(payload), 200
+    except Exception as exc:
+        logger.exception(
+            "Standalone structural-stop comparison report failed venue=%s",
+            _venue,
+        )
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "STRUCTURAL_STOP_COMPARISON_READ_FAILED",
+            "error": type(exc).__name__,
+        }), 503
 
 
 def _shadow_experiment_progress_loop() -> None:
