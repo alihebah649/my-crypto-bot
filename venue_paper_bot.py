@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
 import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 from flask import Flask, jsonify
 
 from core.postgres_evidence_store import database_url_from_env
+from core.paper_venue_forensic_report import build_venue_shadow_experiment_report
 from core.single_venue_bot import (
     SingleVenuePaperBotRuntime,
     apply_low_egress_defaults,
@@ -29,6 +33,9 @@ _start_error: str | None = None
 _stop_event = threading.Event()
 _last_cycle_at: float | None = None
 _venue: str | None = None
+
+_shadow_progress_last_date: str | None = None
+_shadow_progress_last_attempt_at = 0.0
 
 
 def _bool_env(name: str, default: bool = False) -> bool:
@@ -174,6 +181,120 @@ def hosted_labs():
     return jsonify(_health_payload()), 200 if _runtime is not None else 503
 
 
+def _shadow_experiment_report_payload() -> dict:
+    if _runtime is None or _runtime.runner.monitor_only:
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_VENUE_EVIDENCE_UNAVAILABLE",
+        }
+    try:
+        return build_venue_shadow_experiment_report(
+            _venue or "",
+            _runtime.lab.outcomes,
+            _runtime.lab.entry_captures,
+            window_days=90,
+        )
+    except Exception as exc:
+        logger.exception("[PAPER-SHADOW-EXPERIMENT-REPORT] failed venue=%s", _venue)
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": str(exc).split(":", 1)[0],
+        }
+
+
+def _emit_shadow_experiment_progress(payload: dict) -> None:
+    venue_report = (payload.get("venues") or {}).get(_venue or "", {})
+    classification = venue_report.get("classification_shadow") or {}
+    for rule_name, rule in sorted((classification.get("rules") or {}).items()):
+        cohort = (rule.get("by_trade_mode") or {}).get("SCALP") or {}
+        logger.warning(
+            "[PAPER-CLASSIFICATION-SHADOW-PROGRESS] %s",
+            json.dumps(
+                {
+                    "venue": _venue,
+                    "rule": rule_name,
+                    "trade_mode": "SCALP",
+                    "completed": cohort.get("completed"),
+                    "remaining": cohort.get("remaining"),
+                    "sample_target": cohort.get("sample_target"),
+                    "valid_unique_closed_positions": cohort.get("valid_unique_closed_positions"),
+                    "excluded_positions": cohort.get("excluded_positions"),
+                    "exclusion_reasons": cohort.get("exclusion_reasons"),
+                    "by_classification": cohort.get("by_classification"),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        )
+
+    net_floor = venue_report.get("net_floor_sample_progress") or {}
+    for trade_mode, cohort in sorted((net_floor.get("cohorts") or {}).items()):
+        if trade_mode not in {"SCALP", "SWING"}:
+            continue
+        logger.warning(
+            "[PAPER-NET-FLOOR-SAMPLE-PROGRESS] %s",
+            json.dumps(
+                {
+                    "venue": _venue,
+                    "trade_mode": trade_mode,
+                    "completed": cohort.get("completed"),
+                    "remaining": cohort.get("remaining"),
+                    "sample_target": cohort.get("sample_target"),
+                    "valid_unique_closed_positions": cohort.get("valid_unique_closed_positions"),
+                    "excluded_positions": cohort.get("excluded_positions"),
+                    "exclusion_reasons": cohort.get("exclusion_reasons"),
+                    "by_status": cohort.get("by_status"),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        )
+
+
+@app.get("/paper/forensic-entry-outcomes")
+@app.get("/paper/shadow-experiment-progress")
+def paper_shadow_experiment_progress():
+    """Read-only linked outcomes and five-experiment progress for this venue."""
+    payload = _shadow_experiment_report_payload()
+    if not payload.get("available"):
+        return jsonify(payload), 503
+    _emit_shadow_experiment_progress(payload)
+    return jsonify(payload), 200
+
+
+def _shadow_experiment_progress_loop() -> None:
+    """Emit one bounded five-experiment progress snapshot per Asia/Aden day."""
+    global _shadow_progress_last_date, _shadow_progress_last_attempt_at
+    local_tz = ZoneInfo("Asia/Aden")
+    while not _stop_event.is_set():
+        try:
+            today = datetime.now(local_tz).date().isoformat()
+            now = time.time()
+            if (
+                today != _shadow_progress_last_date
+                and now - _shadow_progress_last_attempt_at >= 900.0
+            ):
+                _shadow_progress_last_attempt_at = now
+                payload = _shadow_experiment_report_payload()
+                if payload.get("available"):
+                    _emit_shadow_experiment_progress(payload)
+                    _shadow_progress_last_date = today
+                else:
+                    logger.warning(
+                        "[PAPER-SHADOW-EXPERIMENT-PROGRESS] unavailable venue=%s reason=%s",
+                        _venue,
+                        payload.get("reason", "UNKNOWN"),
+                    )
+        except Exception:
+            logger.exception("[PAPER-SHADOW-EXPERIMENT-PROGRESS] daily snapshot failed venue=%s", _venue)
+            _shadow_progress_last_attempt_at = time.time()
+        _stop_event.wait(60.0)
+
+
 def main() -> None:
     global _runtime, _start_error, _venue
     _venue = normalize_venue(os.getenv("PAPER_VENUE", ""))
@@ -201,6 +322,12 @@ def main() -> None:
             daemon=True,
             name=f"{_venue.lower()}-paper-market-cycle",
         ).start()
+        if not monitor_only:
+            threading.Thread(
+                target=_shadow_experiment_progress_loop,
+                daemon=True,
+                name=f"{_venue.lower()}-shadow-experiment-progress",
+            ).start()
         logger.info(
             "[SINGLE-VENUE-PAPER-BOT] HTTP service starting venue=%s monitor_only=%s "
             "ticker_transport=REST_POLL ticker_poll_interval_seconds=30",
