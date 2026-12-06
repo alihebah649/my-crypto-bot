@@ -279,8 +279,9 @@ def test_outer_ticker_cache_uses_active_ws_aware_provider_before_direct_rest():
 
 
 def test_market_health_treats_expired_rate_limit_as_up_when_data_is_available(monkeypatch):
-    shadow_main._MARKET_HEALTH_STATE = "UNKNOWN"
-    shadow_main._MARKET_HEALTH_LAST_ALERT_AT = 0.0
+    # A previously detected outage has recovered; an expired historical 429
+    # must produce the single healthy recovery notification.
+    shadow_main._MARKET_HEALTH_STATE = "MARKET DATA DOWN"
     sent = []
 
     monkeypatch.setattr(
@@ -332,7 +333,6 @@ def test_market_health_treats_expired_rate_limit_as_up_when_data_is_available(mo
 
 def test_market_health_reports_429_only_while_guard_is_active(monkeypatch):
     shadow_main._MARKET_HEALTH_STATE = "UNKNOWN"
-    shadow_main._MARKET_HEALTH_LAST_ALERT_AT = 0.0
     sent = []
 
     monkeypatch.setattr(
