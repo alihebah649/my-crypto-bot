@@ -43,7 +43,7 @@ def test_build_watch_uses_unique_event_identity_and_spot_safe_directional_caveat
     assert watch["record_type"] == "WATCH"
     assert watch["max_bars"] == 24
     assert watch["estimated_round_trip_cost_percent"] == 0.2
-    assert "no short trade" in watch["measurement_caveat"]
+    assert "no short trade" in watch["measurement_caveat"].lower()
 
 
 def test_forward_outcome_waits_for_24_new_closed_bars_and_deducts_fee_hurdle():
