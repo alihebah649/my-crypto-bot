@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import venue_paper_bot
@@ -105,3 +106,59 @@ def test_structural_stop_report_is_unavailable_before_runtime_is_ready(monkeypat
     payload = response.get_json()
     assert payload["available"] is False
     assert payload["reason"] == "PAPER_BOT_NOT_READY"
+
+
+def test_daily_structural_stop_audit_logs_pending_position_ids(monkeypatch, caplog):
+    coordinator = _ReadOnlyCoordinator()
+    runtime = SimpleNamespace(
+        runner=SimpleNamespace(monitor_only=False),
+        coordinator=coordinator,
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+    monkeypatch.setattr(venue_paper_bot, "_venue", "BYBIT")
+    monkeypatch.setattr(
+        venue_paper_bot,
+        "build_structural_stop_comparison_report",
+        lambda records: {
+            "available": True,
+            "mode": "PAPER_ONLY",
+            "trial_name": "PAPER_STRUCTURAL_STOP_COMPARISON",
+            "coverage": {
+                "unique_positions_started": 1,
+                "positions_completed": 0,
+                "positions_active": 1,
+            },
+            "comparison": {
+                "paired_decisive_positions": 0,
+                "structural_better": 0,
+                "structural_worse": 0,
+                "equal": 0,
+            },
+            "sample_progress_by_venue_and_trade_mode": {
+                "BYBIT|SWING": {
+                    "completed": 0,
+                    "remaining": 50,
+                    "samples": [],
+                }
+            },
+            "active_positions": [
+                {
+                    "position_id": "POS-76f89287180c",
+                    "symbol": "XLMUSDT",
+                    "venue": "BYBIT",
+                    "trade_mode": "SWING",
+                    "atr_status": "STOP_HIT",
+                    "structural_status": "STOP_HIT",
+                }
+            ],
+        },
+    )
+    caplog.set_level(logging.WARNING)
+
+    venue_paper_bot._emit_structural_stop_comparison_progress()
+
+    assert "[PAPER-STRUCTURAL-STOP-DAILY-AUDIT]" in caplog.text
+    assert "POS-76f89287180c" in caplog.text
+    assert "XLMUSDT" in caplog.text
+    assert coordinator.read_calls == 1
+    assert coordinator.snapshot_calls == 1

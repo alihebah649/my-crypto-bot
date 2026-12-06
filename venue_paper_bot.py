@@ -207,6 +207,77 @@ def _shadow_experiment_report_payload() -> dict:
         }
 
 
+def _structural_stop_comparison_report_payload() -> dict:
+    """Read the standalone venue's paired stop evidence without advancing it."""
+    runtime = _runtime
+    if runtime is None:
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_BOT_NOT_READY",
+        }
+    if runtime.runner.monitor_only or runtime.coordinator is None:
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "STRUCTURAL_STOP_COMPARISON_DISABLED_IN_MONITOR_ONLY_MODE",
+        }
+
+    records = runtime.coordinator.read_all_records()
+    payload = build_structural_stop_comparison_report(records)
+    payload["current_service_venue"] = _venue
+    payload["structural_stop_coordinator"] = runtime.coordinator.snapshot()
+    return payload
+
+
+def _emit_structural_stop_comparison_progress(payload: dict | None = None) -> None:
+    """Log a bounded daily audit, including IDs of pending comparison watches."""
+    try:
+        report = payload or _structural_stop_comparison_report_payload()
+        if not report.get("available"):
+            logger.warning(
+                "[PAPER-STRUCTURAL-STOP-DAILY-AUDIT] unavailable venue=%s reason=%s",
+                _venue,
+                report.get("reason", "UNKNOWN"),
+            )
+            return
+
+        progress = report.get("sample_progress_by_venue_and_trade_mode") or {}
+        compact_progress = {
+            key: {
+                field: value for field, value in cohort.items()
+                if field != "samples"
+            }
+            for key, cohort in progress.items()
+        }
+        # The response retains the full bounded list. Logs keep only the
+        # newest 20 active records so a once-daily audit stays small.
+        active = (report.get("active_positions") or [])[-20:]
+        logger.warning(
+            "[PAPER-STRUCTURAL-STOP-DAILY-AUDIT] %s",
+            json.dumps(
+                {
+                    "venue": _venue,
+                    "coverage": report.get("coverage"),
+                    "comparison": report.get("comparison"),
+                    "sample_progress_by_venue_and_trade_mode": compact_progress,
+                    "active_positions": active,
+                    "trading_logic_changed": False,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        )
+    except Exception as exc:
+        logger.exception(
+            "[PAPER-STRUCTURAL-STOP-DAILY-AUDIT] failed venue=%s error=%s",
+            _venue,
+            type(exc).__name__,
+        )
+
+
 def _emit_shadow_experiment_progress(payload: dict) -> None:
     venue_report = (payload.get("venues") or {}).get(_venue or "", {})
     classification = venue_report.get("classification_shadow") or {}
@@ -255,6 +326,8 @@ def _emit_shadow_experiment_progress(payload: dict) -> None:
             ),
         )
 
+    _emit_structural_stop_comparison_progress()
+
 
 @app.get("/paper/forensic-entry-outcomes")
 @app.get("/paper/shadow-experiment-progress")
@@ -270,50 +343,11 @@ def paper_shadow_experiment_progress():
 @app.get("/paper/structural-stop-comparison")
 def paper_structural_stop_comparison():
     """Read-only paired ATR/structural stop evidence for this standalone venue."""
-    runtime = _runtime
-    if runtime is None:
-        return jsonify({
-            "available": False,
-            "mode": "PAPER_ONLY",
-            "venue": _venue,
-            "reason": "PAPER_BOT_NOT_READY",
-        }), 503
-    if runtime.runner.monitor_only or runtime.coordinator is None:
-        return jsonify({
-            "available": False,
-            "mode": "PAPER_ONLY",
-            "venue": _venue,
-            "reason": "STRUCTURAL_STOP_COMPARISON_DISABLED_IN_MONITOR_ONLY_MODE",
-        }), 503
-
     try:
-        # The coordinator reads only this service's venue-scoped evidence store.
-        # It does not advance watches, mutate positions, or invoke execution.
-        records = runtime.coordinator.read_all_records()
-        payload = build_structural_stop_comparison_report(records)
-        payload["current_service_venue"] = _venue
-        payload["structural_stop_coordinator"] = runtime.coordinator.snapshot()
-        logger.warning(
-            "[PAPER-STRUCTURAL-STOP-SAMPLE-PROGRESS] %s",
-            json.dumps(
-                {
-                    "venue": _venue,
-                    "sample_progress_by_venue_and_trade_mode": {
-                        key: {
-                            field: value for field, value in cohort.items()
-                            if field != "samples"
-                        }
-                        for key, cohort in (
-                            payload.get("sample_progress_by_venue_and_trade_mode") or {}
-                        ).items()
-                    },
-                    "coverage": payload.get("coverage"),
-                    "comparison": payload.get("comparison"),
-                },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-        )
+        payload = _structural_stop_comparison_report_payload()
+        if not payload.get("available"):
+            return jsonify(payload), 503
+        _emit_structural_stop_comparison_progress(payload)
         return jsonify(payload), 200
     except Exception as exc:
         logger.exception(
@@ -327,7 +361,6 @@ def paper_structural_stop_comparison():
             "reason": "STRUCTURAL_STOP_COMPARISON_READ_FAILED",
             "error": type(exc).__name__,
         }), 503
-
 
 def _shadow_experiment_progress_loop() -> None:
     """Emit one bounded five-experiment progress snapshot per Asia/Aden day."""
