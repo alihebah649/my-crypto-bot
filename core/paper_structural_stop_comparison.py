@@ -600,15 +600,22 @@ def build_structural_stop_comparison_report(records: Any) -> dict[str, Any]:
             actual = actual if isinstance(actual, Mapping) else {}
             valid_samples.append({
                 "position_id": final.get("position_id"),
+                "source_capture_id": final.get("source_capture_id"),
                 "symbol": str(final.get("symbol") or "UNKNOWN").upper(),
                 "venue": venue_name,
+                "venue_mode": str(final.get("venue_mode") or "UNKNOWN").upper(),
                 "trade_mode": trade_mode,
+                "entry_capture_at_utc": final.get("entry_capture_at_utc"),
+                "completed_at_utc": final.get("completed_at_utc"),
                 "classification": final.get("structural_comparison"),
                 "atr_status": atr_status,
                 "structural_status": structural_status,
                 "atr_net_return_percent_after_estimated_fees": atr_net,
                 "structural_net_return_percent_after_estimated_fees": structural_net,
                 "structural_minus_atr_net_return_percent": round(structural_net - atr_net, 8),
+                "actual_paper_status": str(actual.get("status") or "UNKNOWN").upper(),
+                "actual_paper_exit_price": _number(actual.get("exit_price")),
+                "actual_paper_exit_reason": str(actual.get("exit_reason") or "").upper(),
                 "actual_paper_net_pnl_after_fees": _number(actual.get("realized_pnl")),
                 "actual_paper_fees": _number(actual.get("total_fees")),
             })

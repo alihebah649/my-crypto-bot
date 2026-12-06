@@ -245,10 +245,44 @@ def _emit_structural_stop_comparison_progress(payload: dict | None = None) -> No
             return
 
         progress = report.get("sample_progress_by_venue_and_trade_mode") or {}
+        sample_audit_fields = (
+            "position_id",
+            "source_capture_id",
+            "symbol",
+            "venue",
+            "venue_mode",
+            "trade_mode",
+            "entry_capture_at_utc",
+            "completed_at_utc",
+            "classification",
+            "atr_status",
+            "structural_status",
+            "atr_net_return_percent_after_estimated_fees",
+            "structural_net_return_percent_after_estimated_fees",
+            "structural_minus_atr_net_return_percent",
+            "actual_paper_status",
+            "actual_paper_exit_price",
+            "actual_paper_exit_reason",
+            "actual_paper_net_pnl_after_fees",
+            "actual_paper_fees",
+        )
         compact_progress = {
             key: {
-                field: value for field, value in cohort.items()
-                if field != "samples"
+                **{
+                    field: value for field, value in cohort.items()
+                    if field != "samples"
+                },
+                # A bounded list of the first 50 valid unique decisive pairs
+                # makes every counted sample auditable by position ID.
+                "completed_samples": [
+                    {
+                        field: sample.get(field)
+                        for field in sample_audit_fields
+                        if field in sample
+                    }
+                    for sample in (cohort.get("samples") or [])[:50]
+                    if isinstance(sample, dict)
+                ],
             }
             for key, cohort in progress.items()
         }

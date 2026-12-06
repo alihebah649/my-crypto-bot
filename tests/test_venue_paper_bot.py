@@ -136,9 +136,31 @@ def test_daily_structural_stop_audit_logs_pending_position_ids(monkeypatch, capl
             },
             "sample_progress_by_venue_and_trade_mode": {
                 "BYBIT|SWING": {
-                    "completed": 0,
-                    "remaining": 50,
-                    "samples": [],
+                    "completed": 1,
+                    "remaining": 49,
+                    "samples": [
+                        {
+                            "position_id": "POS-COMPLETED-1",
+                            "source_capture_id": "CAPTURE-1",
+                            "symbol": "XLMUSDT",
+                            "venue": "BYBIT",
+                            "venue_mode": "BYBIT_HOSTED_PAPER_LAB",
+                            "trade_mode": "SWING",
+                            "entry_capture_at_utc": "2026-12-01T07:31:34+00:00",
+                            "completed_at_utc": "2026-12-02T07:31:34+00:00",
+                            "classification": "STRUCTURAL_TIGHTER",
+                            "atr_status": "STOP_HIT",
+                            "structural_status": "TARGET_HIT",
+                            "atr_net_return_percent_after_estimated_fees": -0.99,
+                            "structural_net_return_percent_after_estimated_fees": 1.5,
+                            "structural_minus_atr_net_return_percent": 2.49,
+                            "actual_paper_status": "CLOSED",
+                            "actual_paper_exit_price": 0.1251,
+                            "actual_paper_exit_reason": "STOP_LOSS",
+                            "actual_paper_net_pnl_after_fees": 0.03,
+                            "actual_paper_fees": 0.02,
+                        }
+                    ],
                 }
             },
             "active_positions": [
@@ -160,5 +182,9 @@ def test_daily_structural_stop_audit_logs_pending_position_ids(monkeypatch, capl
     assert "[PAPER-STRUCTURAL-STOP-DAILY-AUDIT]" in caplog.text
     assert "POS-76f89287180c" in caplog.text
     assert "XLMUSDT" in caplog.text
+    assert "POS-COMPLETED-1" in caplog.text
+    assert "CAPTURE-1" in caplog.text
+    assert "STOP_LOSS" in caplog.text
+    assert "structural_minus_atr_net_return_percent" in caplog.text
     assert coordinator.read_calls == 1
     assert coordinator.snapshot_calls == 1
