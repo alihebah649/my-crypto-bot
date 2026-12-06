@@ -53,3 +53,34 @@ def test_fifty_samples_only_means_ready_for_review_never_automatic_approval():
     assert cohort["remaining_to_target"] == 0
     assert cohort["approval"] == "NOT_APPROVED_SHADOW_REVIEW_ONLY"
     assert result["interpretation"]["trading_logic_changed"] is False
+
+
+def test_report_scopes_deduplication_to_venue_and_keeps_same_venue_final_update():
+    records = [
+        _record("shared", kind="WATCH", venue="MAIN"),
+        _record("shared", kind="FINAL", venue="MAIN", value=0.4),
+        _record("shared", kind="WATCH", venue="BYBIT"),
+        _record("shared", kind="FINAL", venue="BYBIT", pattern="RISING_WEDGE", value=0.2),
+        _record("shared", kind="STRUCTURE", venue="OKX", mode="CONTEXT", timeframe="1h", pattern="RECTANGLE"),
+    ]
+
+    result = build_price_action_pattern_report(records)
+
+    # Same event ID on three venues means three separate events.
+    assert result["unique_pattern_events"] == 3
+    assert result["record_types"] == {"FINAL": 2, "STRUCTURE": 1}
+    assert result["pending_watches"] == 0
+    assert result["structure_only_events"] == 1
+
+    assert result["venues"]["MAIN"]["unique_events"] == 1
+    assert result["venues"]["MAIN"]["completed_directional_samples"] == 1
+    assert result["venues"]["BYBIT"]["unique_events"] == 1
+    assert result["venues"]["BYBIT"]["completed_directional_samples"] == 1
+    assert result["venues"]["OKX"]["unique_events"] == 1
+    assert result["venues"]["OKX"]["structure_only"] == 1
+
+    cohort_returns = {
+        row["venue"]: row["samples"][0]["directional_return_after_estimated_cost_percent"]
+        for row in result["cohorts"]
+    }
+    assert cohort_returns == {"BYBIT": 0.2, "MAIN": 0.4}
