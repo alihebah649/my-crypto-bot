@@ -58,8 +58,12 @@ def _consecutive_direction(candles: List[Candle]) -> Tuple[int, int]:
     return bulls, bears
 
 
-def analyze_multi_candle_context(candles: List[Candle]) -> Dict[str, object]:
-    """Analyze 3/4/5/7/8 closed-candle structure without issuing a BUY signal."""
+def analyze_multi_candle_context(
+    candles: List[Candle],
+    *,
+    _legacy_order_predicates: bool = False,
+) -> Dict[str, object]:
+    """Analyze closed-candle structure; the optional legacy flag is for historical audits only."""
     if len(candles) < 8:
         return {
             "available": False,
@@ -84,10 +88,20 @@ def analyze_multi_candle_context(candles: List[Candle]) -> Dict[str, object]:
     # 3-candle directional structure. Candles arrive oldest-to-newest, so an
     # advance has rising closes and a decline has falling closes.
     a, b, c = c3
-    if _bull(a) and _bull(b) and _bull(c) and float(a["close"]) < float(b["close"]) < float(c["close"]):
+    bullish_advance_order = (
+        float(a["close"]) > float(b["close"]) > float(c["close"])
+        if _legacy_order_predicates
+        else float(a["close"]) < float(b["close"]) < float(c["close"])
+    )
+    bearish_decline_order = (
+        float(a["close"]) < float(b["close"]) < float(c["close"])
+        if _legacy_order_predicates
+        else float(a["close"]) > float(b["close"]) > float(c["close"])
+    )
+    if _bull(a) and _bull(b) and _bull(c) and bullish_advance_order:
         patterns.append("THREE_BULLISH_ADVANCE")
         bull_score += 2
-    if _bear(a) and _bear(b) and _bear(c) and float(a["close"]) > float(b["close"]) > float(c["close"]):
+    if _bear(a) and _bear(b) and _bear(c) and bearish_decline_order:
         patterns.append("THREE_BEARISH_DECLINE")
         bear_score += 2
 
