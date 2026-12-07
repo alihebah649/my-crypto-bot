@@ -39,19 +39,26 @@ def legacy_result(**overrides):
     return result
 
 
-def facts(legacy):
+def facts(legacy, *, bearish_higher_timeframes=False):
     candles = base_candles()
+    higher_timeframes = (
+        [
+            candle(110 - index, 109 - index, 108.5 - index, 110.2 - index)
+            for index in range(9)
+        ]
+        if bearish_higher_timeframes
+        else list(candles)
+    )
     return EntryV2MarketFacts(
         legacy_result=legacy,
         candles_5m=candles,
-        candles_15m=list(candles),
-        candles_1h=list(candles),
-        candles_4h=list(candles),
+        candles_15m=list(higher_timeframes),
+        candles_1h=list(higher_timeframes),
+        candles_4h=list(higher_timeframes),
         stop_distance_percent=1.0,
         reward_risk=1.8,
         spread_percent=0.02,
     )
-
 
 def test_recovery_does_not_become_structural_reversal():
     scenario = build_entry_scenario(facts(legacy_result()))
@@ -62,7 +69,9 @@ def test_recovery_does_not_become_structural_reversal():
 
 
 def test_legacy_score_cannot_authorize_fake_recovery():
-    decision = evaluate_legacy_with_entry_v2(facts(legacy_result()))
+    decision = evaluate_legacy_with_entry_v2(
+        facts(legacy_result(), bearish_higher_timeframes=True)
+    )
     assert decision.approved is False
     assert decision.decision in {
         "REJECT_NO_SELLER_FAILURE",
