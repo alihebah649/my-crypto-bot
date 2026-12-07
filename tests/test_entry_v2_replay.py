@@ -23,18 +23,18 @@ def candles():
 
 
 def facts(legacy, *, bearish_higher_timeframes=False):
-    candles = candles()
+    candle_rows = candles()
     higher_timeframes = (
         [
             candle(110 - index, 109 - index, 108.5 - index, 110.2 - index)
             for index in range(9)
         ]
         if bearish_higher_timeframes
-        else list(candles)
+        else list(candle_rows)
     )
     return EntryV2MarketFacts(
         legacy_result=legacy,
-        candles_5m=candles,
+        candles_5m=candle_rows,
         candles_15m=list(higher_timeframes),
         candles_1h=list(higher_timeframes),
         candles_4h=list(higher_timeframes),
@@ -42,6 +42,7 @@ def facts(legacy, *, bearish_higher_timeframes=False):
         reward_risk=1.8,
         spread_percent=0.02,
     )
+
 
 def legacy_buy_recovery():
     return {
