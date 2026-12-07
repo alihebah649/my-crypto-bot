@@ -3698,6 +3698,24 @@ def _emit_linked_entry_outcome_forensics_logs(payload: Mapping[str, Any]) -> Non
             continue
         coverage = report.get("coverage")
         overall = report.get("overall")
+        multi_candle = report.get("multi_candle_ordering_differential")
+        if isinstance(multi_candle, dict):
+            multi_candle_summary = {
+                "venue": venue,
+                "coverage": multi_candle.get("coverage"),
+                "overall": multi_candle.get("overall"),
+                "by_trade_mode": multi_candle.get("by_trade_mode"),
+                "by_timeframe": multi_candle.get("by_timeframe"),
+            }
+            _legacy.logger.warning(
+                "[PAPER-MULTICANDLE-DIFFERENTIAL] %s %s",
+                venue,
+                json.dumps(
+                    multi_candle_summary,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
         if coverage is None:
             _legacy.logger.warning(
                 "[PAPER-FORENSICS-UNAVAILABLE] %s %s",
