@@ -81,12 +81,13 @@ def analyze_multi_candle_context(candles: List[Candle]) -> Dict[str, object]:
     bull_score = 0
     bear_score = 0
 
-    # 3-candle directional structure and classic advance/decline shapes.
+    # 3-candle directional structure. Candles arrive oldest-to-newest, so an
+    # advance has rising closes and a decline has falling closes.
     a, b, c = c3
-    if _bull(a) and _bull(b) and _bull(c) and float(a["close"]) > float(b["close"]) > float(c["close"]):
+    if _bull(a) and _bull(b) and _bull(c) and float(a["close"]) < float(b["close"]) < float(c["close"]):
         patterns.append("THREE_BULLISH_ADVANCE")
         bull_score += 2
-    if _bear(a) and _bear(b) and _bear(c) and float(a["close"]) < float(b["close"]) < float(c["close"]):
+    if _bear(a) and _bear(b) and _bear(c) and float(a["close"]) > float(b["close"]) > float(c["close"]):
         patterns.append("THREE_BEARISH_DECLINE")
         bear_score += 2
 
