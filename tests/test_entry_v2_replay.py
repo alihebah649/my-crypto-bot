@@ -107,7 +107,7 @@ def test_replay_many_keeps_symbol_identity():
 
 def test_replay_summary_measures_legacy_to_v2_transition():
     rows = replay_many({
-        "ADAUSDT": facts(legacy_buy_recovery()),
+        "ADAUSDT": facts(legacy_buy_recovery(), bearish_higher_timeframes=True),
         "LINKUSDT": facts(legacy_buy_reversal()),
     })
     summary = summarize_replay(rows)
