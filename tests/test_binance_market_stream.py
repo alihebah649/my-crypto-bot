@@ -556,3 +556,46 @@ def test_main_binance_only_relay_uses_websocket_for_all_symbols_without_rest_fal
         else:
             sys.modules["shadow_main_legacy"] = previous_legacy
 
+
+
+
+def test_kline_updates_replace_the_same_open_time_instead_of_duplicating_it():
+    import json
+
+    feed = BinanceMarketStream(["BTCUSDT"])
+
+    def send_kline(open_time, close_time, close, is_closed):
+        feed._consume_message(json.dumps({
+            "data": {
+                "e": "kline",
+                "E": close_time,
+                "s": "BTCUSDT",
+                "k": {
+                    "t": open_time,
+                    "T": close_time,
+                    "s": "BTCUSDT",
+                    "i": "5m",
+                    "o": "100.0",
+                    "c": str(close),
+                    "h": str(max(101.0, close)),
+                    "l": "99.0",
+                    "v": "10.0",
+                    "q": str(close * 10.0),
+                    "x": is_closed,
+                },
+            },
+        }))
+
+    send_kline(1_000, 300_000, 100.5, False)
+    send_kline(1_000, 300_000, 101.0, True)
+
+    after_close = feed.get_kline_history("BTCUSDT", "5m", 10)
+    assert [row["open_time"] for row in after_close] == [1_000]
+    assert after_close[0]["close"] == 101.0
+    assert after_close[0]["is_closed"] is True
+
+    # The following candle advances the history by one unique open_time.
+    send_kline(301_000, 600_000, 101.5, False)
+    after_next_open = feed.get_kline_history("BTCUSDT", "5m", 10)
+    assert [row["open_time"] for row in after_next_open] == [1_000, 301_000]
+    assert feed.get_latest_closed_kline("BTCUSDT", "5m")["open_time"] == 1_000
