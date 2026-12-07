@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import time
+
+import dual_mode_strategy
 from dual_mode_strategy import score_symbol
 
 
@@ -60,3 +63,72 @@ def test_confirmed_5m_reversal_is_blocked_by_full_bearish_context(monkeypatch):
     assert result["mtf_countertrend_veto"] is True
     assert result["scalp_gate"] is False
     assert result["scalp_signal"] == "HOLD"
+
+
+
+def test_mtf_receives_all_closed_candles_and_appends_new_close_once(monkeypatch):
+    captured_at = time.time()
+
+    def with_times(rows, interval_ms):
+        for index, row in enumerate(rows):
+            row["open_time"] = 1_000_000 + index * interval_ms
+            row["close_time"] = int((captured_at - 10.0) * 1000)
+        # The final row represents the currently forming candle.
+        rows[-1]["close_time"] = int((captured_at + interval_ms / 1000.0) * 1000)
+        return rows
+
+    candles = {
+        "5m": with_times(rising(30), 300_000),
+        "15m": with_times(rising(130), 900_000),
+        "1h": with_times(rising(30), 3_600_000),
+        "4h": with_times(rising(30), 14_400_000),
+    }
+    original_analyzer = dual_mode_strategy.analyze_multi_timeframe_context
+    observed = []
+
+    def capture_and_analyze(frames):
+        observed.append({
+            timeframe: [int(row["open_time"]) for row in frames[timeframe]]
+            for timeframe in ("5m", "15m", "1h", "4h")
+        })
+        return original_analyzer(frames)
+
+    monkeypatch.setattr(
+        dual_mode_strategy,
+        "analyze_multi_timeframe_context",
+        capture_and_analyze,
+    )
+
+    def score_current():
+        return score_symbol(
+            "TESTUSDT",
+            {"lastPrice": "106.5"},
+            candles["15m"],
+            candles["5m"],
+            candles["1h"],
+            candles["4h"],
+        )
+
+    score_current()
+    first = observed[-1]
+
+    for timeframe, rows in candles.items():
+        expected_closed = [int(row["open_time"]) for row in rows[:-1]]
+        assert first[timeframe] == expected_closed
+        assert int(rows[-1]["open_time"]) not in first[timeframe]
+
+    # Once the same final candle is confirmed closed, it is included exactly
+    # once; the prior last-closed candle remains present and is not double-skipped.
+    now_closed = int((time.time() - 10.0) * 1000)
+    for rows in candles.values():
+        rows[-1]["close_time"] = now_closed
+
+    score_current()
+    second = observed[-1]
+
+    for timeframe, rows in candles.items():
+        expected_all = [int(row["open_time"]) for row in rows]
+        assert second[timeframe] == expected_all
+        assert second[timeframe].count(expected_all[-1]) == 1
+        assert second[timeframe][-2] == first[timeframe][-1]
+        assert len(second[timeframe]) == len(first[timeframe]) + 1
