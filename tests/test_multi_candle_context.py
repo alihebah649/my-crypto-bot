@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from multi_candle_context import analyze_multi_candle_context
+from multi_candle_context import _closed_candle_windows, analyze_multi_candle_context
 
 
 def candle(o, h, l, c, v=100.0):
@@ -72,3 +72,83 @@ def test_does_not_claim_entry_or_change_existing_score():
     assert result["window_5"] == 5
     assert result["window_7"] == 7
     assert result["window_8"] == 8
+
+
+
+def _identified_candles(count):
+    rows = [
+        candle(100 + index, 102 + index, 99 + index, 101 + index)
+        for index in range(count)
+    ]
+    for index, row in enumerate(rows, start=1):
+        row["open_time"] = index
+    return rows
+
+
+def _window_ids(windows):
+    return {
+        size: [int(row["open_time"]) for row in rows]
+        for size, rows in windows.items()
+    }
+
+
+def test_closed_candle_windows_use_exact_chronological_suffixes():
+    candles = _identified_candles(8)
+
+    windows = _closed_candle_windows(candles)
+
+    assert _window_ids(windows) == {
+        3: [6, 7, 8],
+        4: [5, 6, 7, 8],
+        5: [4, 5, 6, 7, 8],
+        7: [2, 3, 4, 5, 6, 7, 8],
+        8: [1, 2, 3, 4, 5, 6, 7, 8],
+    }
+
+
+def test_each_window_rolls_forward_exactly_one_closed_candle():
+    before = _closed_candle_windows(_identified_candles(8))
+    after = _closed_candle_windows(_identified_candles(9))
+    before_ids = _window_ids(before)
+    after_ids = _window_ids(after)
+
+    for size in (3, 4, 5, 7, 8):
+        assert after_ids[size] == before_ids[size][1:] + [9]
+
+
+def test_three_bullish_advance_uses_oldest_to_newest_rising_closes():
+    candles = [
+        candle(100, 101, 99.5, 100.5),
+        candle(100.5, 102, 100, 101.5),
+        candle(101.5, 103, 101, 102.5),
+        candle(102.5, 104, 102, 103.5),
+        candle(103.5, 105, 103, 104.5),
+        candle(104.5, 106, 104, 105.5),
+        candle(105.5, 107, 105, 106.5),
+        candle(106.5, 108, 106, 107.5),
+    ]
+
+    result = analyze_multi_candle_context(candles)
+
+    assert "THREE_BULLISH_ADVANCE" in result["patterns"]
+    assert "THREE_BEARISH_DECLINE" not in result["patterns"]
+    assert result["bias"] == "BULLISH"
+
+
+def test_three_bearish_decline_uses_oldest_to_newest_falling_closes():
+    candles = [
+        candle(108, 108.5, 106.5, 107),
+        candle(107, 107.5, 105.5, 106),
+        candle(106, 106.5, 104.5, 105),
+        candle(105, 105.5, 103.5, 104),
+        candle(104, 104.5, 102.5, 103),
+        candle(103, 103.5, 101.5, 102),
+        candle(102, 102.5, 100.5, 101),
+        candle(101, 101.5, 99.5, 100),
+    ]
+
+    result = analyze_multi_candle_context(candles)
+
+    assert "THREE_BEARISH_DECLINE" in result["patterns"]
+    assert "THREE_BULLISH_ADVANCE" not in result["patterns"]
+    assert result["bias"] == "BEARISH"
