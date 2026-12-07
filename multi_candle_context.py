@@ -9,6 +9,17 @@ from __future__ import annotations
 from typing import Dict, List, Tuple
 
 Candle = Dict[str, float]
+WINDOW_SIZES = (3, 4, 5, 7, 8)
+
+
+def _closed_candle_windows(candles: List[Candle]) -> Dict[int, List[Candle]]:
+    """Return the exact chronological suffix used by each multi-candle check.
+
+    The caller must supply closed candles ordered from oldest to newest.
+    Keeping window construction in one place makes the rolling boundary
+    explicit: a new closed candle advances every window by exactly one bar.
+    """
+    return {size: candles[-size:] for size in WINDOW_SIZES}
 
 
 def _body(c: Candle) -> float:
@@ -59,11 +70,12 @@ def analyze_multi_candle_context(candles: List[Candle]) -> Dict[str, object]:
             "bearish_warning": False,
         }
 
-    c3 = candles[-3:]
-    c4 = candles[-4:]
-    c5 = candles[-5:]
-    c7 = candles[-7:]
-    c8 = candles[-8:]
+    windows = _closed_candle_windows(candles)
+    c3 = windows[3]
+    c4 = windows[4]
+    c5 = windows[5]
+    c7 = windows[7]
+    c8 = windows[8]
     patterns: List[str] = []
     reasons: List[str] = []
     bull_score = 0
