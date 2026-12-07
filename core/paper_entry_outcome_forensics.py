@@ -11,6 +11,7 @@ from math import isfinite
 from typing import Any
 
 from engine.adaptive_scalp_shadow import classify_adaptive_scalp
+from .multi_candle_ordering_differential import build_multi_candle_ordering_differential
 
 
 _ADAPTIVE_SCALP_CLASSIFICATIONS = frozenset({
@@ -1230,6 +1231,11 @@ def build_linked_entry_outcome_analysis(
     return {
         "schema_version": 2,
         "venue": venue_name,
+        "multi_candle_ordering_differential": build_multi_candle_ordering_differential(
+            venue_name,
+            outcome_rows,
+            capture_rows,
+        ),
         "coverage": {
             "outcome_records_read": len(outcome_rows),
             "entry_captures_read": len(capture_rows),

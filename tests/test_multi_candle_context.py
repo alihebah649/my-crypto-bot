@@ -152,3 +152,31 @@ def test_three_bearish_decline_uses_oldest_to_newest_falling_closes():
     assert "THREE_BEARISH_DECLINE" in result["patterns"]
     assert "THREE_BULLISH_ADVANCE" not in result["patterns"]
     assert result["bias"] == "BEARISH"
+
+
+
+def test_legacy_ordering_option_reproduces_the_two_reversed_predicates():
+    bullish_bodies_with_falling_closes = [
+        candle(108 - i, 109 - i, 107 - i, 108.5 - i)
+        for i in range(8)
+    ]
+    bearish_bodies_with_rising_closes = [
+        candle(100 + i, 101 + i, 98 + i, 99.5 + i)
+        for i in range(8)
+    ]
+
+    old_bullish = analyze_multi_candle_context(
+        bullish_bodies_with_falling_closes,
+        _legacy_order_predicates=True,
+    )
+    fixed_bullish = analyze_multi_candle_context(bullish_bodies_with_falling_closes)
+    old_bearish = analyze_multi_candle_context(
+        bearish_bodies_with_rising_closes,
+        _legacy_order_predicates=True,
+    )
+    fixed_bearish = analyze_multi_candle_context(bearish_bodies_with_rising_closes)
+
+    assert "THREE_BULLISH_ADVANCE" in old_bullish["patterns"]
+    assert "THREE_BULLISH_ADVANCE" not in fixed_bullish["patterns"]
+    assert "THREE_BEARISH_DECLINE" in old_bearish["patterns"]
+    assert "THREE_BEARISH_DECLINE" not in fixed_bearish["patterns"]
