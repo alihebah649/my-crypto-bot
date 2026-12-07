@@ -22,19 +22,26 @@ def candles():
     ]
 
 
-def facts(legacy):
-    c = candles()
+def facts(legacy, *, bearish_higher_timeframes=False):
+    candles = candles()
+    higher_timeframes = (
+        [
+            candle(110 - index, 109 - index, 108.5 - index, 110.2 - index)
+            for index in range(9)
+        ]
+        if bearish_higher_timeframes
+        else list(candles)
+    )
     return EntryV2MarketFacts(
         legacy_result=legacy,
-        candles_5m=c,
-        candles_15m=list(c),
-        candles_1h=list(c),
-        candles_4h=list(c),
+        candles_5m=candles,
+        candles_15m=list(higher_timeframes),
+        candles_1h=list(higher_timeframes),
+        candles_4h=list(higher_timeframes),
         stop_distance_percent=1.0,
         reward_risk=1.8,
         spread_percent=0.02,
     )
-
 
 def legacy_buy_recovery():
     return {
@@ -62,7 +69,10 @@ def legacy_buy_reversal():
 
 
 def test_replay_preserves_legacy_and_records_v2_rejection():
-    row = replay_one("ADAUSDT", facts(legacy_buy_recovery()))
+    row = replay_one(
+        "ADAUSDT",
+        facts(legacy_buy_recovery(), bearish_higher_timeframes=True),
+    )
     assert row.legacy_decision == "BUY"
     assert row.legacy_trade_mode == "SCALP"
     assert row.legacy_score == 82.0
@@ -88,7 +98,7 @@ def test_replay_carries_a_structural_reversal_as_v2_candidate():
 
 def test_replay_many_keeps_symbol_identity():
     rows = replay_many({
-        "ADAUSDT": facts(legacy_buy_recovery()),
+        "ADAUSDT": facts(legacy_buy_recovery(), bearish_higher_timeframes=True),
         "LINKUSDT": facts(legacy_buy_reversal()),
     })
     assert [row.symbol for row in rows] == ["ADAUSDT", "LINKUSDT"]
