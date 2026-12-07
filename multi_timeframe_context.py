@@ -27,6 +27,8 @@ def _bias(context: Mapping[str, object]) -> str:
 
 def analyze_multi_timeframe_context(
     candles_by_timeframe: Mapping[str, Iterable[dict]],
+    *,
+    _legacy_order_predicates: bool = False,
 ) -> Dict[str, object]:
     """Compare closed-candle 3/4/5/7/8 structures across 5m/15m/1h/4h."""
     frames: Dict[str, dict] = {}
@@ -36,7 +38,10 @@ def analyze_multi_timeframe_context(
 
     for timeframe in TIMEFRAME_WEIGHTS:
         candles = list(candles_by_timeframe.get(timeframe, []) or [])
-        context = analyze_multi_candle_context(candles)
+        context = analyze_multi_candle_context(
+            candles,
+            _legacy_order_predicates=_legacy_order_predicates,
+        )
         frames[timeframe] = context
         if not context.get("available"):
             continue
