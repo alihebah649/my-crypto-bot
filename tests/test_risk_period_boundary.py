@@ -68,6 +68,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from trade_manager.part6_risk import LossTracker
 from trade_manager.shadow_integration import _PaperLossPeriodLedger
+from trade_manager.models import PositionStatus
 
 
 def _closed_pnl(value: float, closed_at: datetime):
