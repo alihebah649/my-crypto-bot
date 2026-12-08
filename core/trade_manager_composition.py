@@ -71,7 +71,7 @@ class TradeManagerApplicationCoordinator:
         try:
             equity = float(self.account_provider.account_equity())
             free_balance = float(self.account_provider.free_balance())
-        except (TypeError, ValueError, OverflowError, Exception):
+        except Exception:
             return None
         if (
             not math.isfinite(equity) or not math.isfinite(free_balance)
