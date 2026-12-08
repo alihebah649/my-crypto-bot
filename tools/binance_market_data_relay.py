@@ -191,8 +191,14 @@ def build_snapshot(
     limits: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     limits = limits or DEFAULT_LIMITS
-    if not math.isfinite(float(now_ms)) or int(now_ms) <= 0:
+    try:
+        normalized_now_ms = int(now_ms)
+        finite_now_ms = float(now_ms)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RelayError("snapshot timestamp must be finite and positive") from exc
+    if not math.isfinite(finite_now_ms) or normalized_now_ms <= 0 or finite_now_ms != normalized_now_ms:
         raise RelayError("snapshot timestamp must be finite and positive")
+    now_ms = normalized_now_ms
     if not isinstance(ticker_rows, list):
         raise RelayError("ticker response must be a list")
     tickers: dict[str, dict[str, Any]] = {}
@@ -209,6 +215,16 @@ def build_snapshot(
     missing_tickers = [symbol for symbol in SYMBOLS if symbol not in tickers]
     if missing_tickers:
         raise RelayError(f"Ticker coverage incomplete: missing {','.join(missing_tickers)}")
+    unexpected_tickers = sorted(set(tickers) - set(SYMBOLS))
+    if unexpected_tickers:
+        raise RelayError(f"Unexpected ticker symbols: {','.join(unexpected_tickers)}")
+    for interval in INTERVALS:
+        try:
+            limit = int(limits[interval])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise RelayError(f"invalid snapshot history limit for {interval}") from exc
+        if limit <= 0 or limit != limits[interval]:
+            raise RelayError(f"snapshot history limit must be a positive integer for {interval}")
 
     symbols: dict[str, Any] = {}
     for symbol in SYMBOLS:
