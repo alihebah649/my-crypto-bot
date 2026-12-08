@@ -41,6 +41,8 @@ class CoreExecutionGateway(ExecutionGateway):
         self.execution_profile = execution_profile or ExecutionProfile.paper()
 
     def submit(self, request: ExecutionRequest) -> ExecutionOutcomeRecord:
+        normalized_price = None
+        normalized_stop_price = None
         try:
             quantity = float(request.quantity)
         except (TypeError, ValueError, OverflowError):
@@ -54,6 +56,7 @@ class CoreExecutionGateway(ExecutionGateway):
                 return self._failed(request, ExecutionOutcome.REJECTED, "price must be finite and positive")
             if not math.isfinite(price) or price <= 0:
                 return self._failed(request, ExecutionOutcome.REJECTED, "price must be finite and positive")
+            normalized_price = price
         if request.stop_price is not None:
             try:
                 stop_price = float(request.stop_price)
@@ -61,15 +64,16 @@ class CoreExecutionGateway(ExecutionGateway):
                 return self._failed(request, ExecutionOutcome.REJECTED, "stop price must be finite and positive")
             if not math.isfinite(stop_price) or stop_price <= 0:
                 return self._failed(request, ExecutionOutcome.REJECTED, "stop price must be finite and positive")
+            normalized_stop_price = stop_price
 
         try:
             core_request = CoreExecutionRequest(
                 symbol=request.symbol.upper(),
                 side=OrderSide(request.side.value),
                 order_type=OrderType(request.order_type.upper()),
-                price=request.price,
-                stop_price=request.stop_price,
-                quantity=request.quantity,
+                price=normalized_price,
+                stop_price=normalized_stop_price,
+                quantity=quantity,
                 client_order_id=request.client_order_id or f"TM-{uuid4().hex[:16]}",
                 request_id=f"TM-REQ-{uuid4().hex[:16]}",
                 context=ExecutionContext(
