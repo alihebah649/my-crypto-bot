@@ -13,6 +13,8 @@ from uuid import uuid4
 
 from core.execution_adapter import ExecutionAdapter
 from core.execution_profile import ExecutionProfile
+from core.account_connection import AccountConnection, ConnectionState
+from core.paper_execution_adapter import PaperExecutionAdapter
 from core.execution_models import (
     ExecutionContext,
     ExecutionRequest as CoreExecutionRequest,
@@ -34,11 +36,51 @@ from .integration_contracts import (
 class CoreExecutionGateway(ExecutionGateway):
     """Adapter from Trade Manager execution requests to the core adapter."""
 
-    def __init__(self, adapter: ExecutionAdapter, *, source: ExecutionSource | None = None,
-                 execution_profile: ExecutionProfile | None = None) -> None:
+    def __init__(
+        self,
+        adapter: ExecutionAdapter,
+        *,
+        source: ExecutionSource | None = None,
+        execution_profile: ExecutionProfile | None = None,
+        account_connection: AccountConnection | None = None,
+    ) -> None:
         self.adapter = adapter
-        self.source = source or ExecutionSource.PAPER
+        try:
+            self.source = ExecutionSource(source or ExecutionSource.PAPER)
+        except ValueError as exc:
+            raise ValueError("unsupported execution source") from exc
         self.execution_profile = execution_profile or ExecutionProfile.paper()
+        self.account_connection = account_connection
+
+        if self.source is ExecutionSource.PAPER:
+            if not self.execution_profile.is_paper or self.execution_profile.live_enabled:
+                raise ValueError("Paper execution requires a non-live Paper profile")
+            if type(adapter) is not PaperExecutionAdapter:
+                raise ValueError("Paper execution requires the concrete PaperExecutionAdapter")
+            if account_connection is not None and (
+                account_connection.profile != self.execution_profile
+                or account_connection.state is not ConnectionState.READY
+                or account_connection.credential is not None
+            ):
+                raise ValueError("Paper execution connection must be ready and credential-free")
+        elif self.source is ExecutionSource.LIVE:
+            if self.execution_profile.is_paper or not self.execution_profile.live_enabled:
+                raise ValueError("Live execution requires an explicitly live-enabled non-Paper profile")
+            if account_connection is None:
+                raise ValueError("Live execution requires an explicit AccountConnection")
+            if account_connection.profile != self.execution_profile:
+                raise ValueError("Live execution profile must match AccountConnection")
+            if account_connection.state is not ConnectionState.READY:
+                raise ValueError("Live execution requires an AccountConnection in READY state")
+            if account_connection.credential is None:
+                raise ValueError("Live execution requires an opaque credential reference")
+            adapter_exchange = str(getattr(adapter, "exchange_name", "")).upper()
+            if not adapter_exchange or adapter_exchange != self.execution_profile.exchange.upper():
+                raise ValueError("Live execution adapter exchange does not match the execution profile")
+            if isinstance(adapter, PaperExecutionAdapter):
+                raise ValueError("Live execution cannot use PaperExecutionAdapter")
+        else:
+            raise ValueError("CoreExecutionGateway does not support BACKTEST execution")
 
     def submit(self, request: ExecutionRequest) -> ExecutionOutcomeRecord:
         normalized_price = None
