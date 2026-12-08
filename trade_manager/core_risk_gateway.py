@@ -34,19 +34,28 @@ class CoreRiskGateway:
                 "estimated_fee": request.estimated_fee,
                 "maintenance_margin": request.maintenance_margin,
             }
+            normalized_request = {}
             for name, raw_value in request_values.items():
                 try:
                     value = float(raw_value)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return self._reject(f"INVALID_{name.upper()}")
                 if not math.isfinite(value):
                     return self._reject(f"INVALID_{name.upper()}")
                 if name in {"estimated_fee", "maintenance_margin"} and value < 0:
                     return self._reject(f"INVALID_{name.upper()}")
-            if float(request.leverage) != 1.0: return self._reject("LEVERAGE_NOT_ALLOWED_SPOT")
-            if request.account_equity <= 0 or request.free_balance <= 0: return self._reject("INVALID_ACCOUNT")
-            if request.entry_price <= 0 or request.stop_loss <= 0: return self._reject("INVALID_MARKET_DATA")
-            if request.entry_price == request.stop_loss: return self._reject("INVALID_STOP_DISTANCE")
+                normalized_request[name] = value
+            leverage = normalized_request["leverage"]
+            account_equity = normalized_request["account_equity"]
+            free_balance = normalized_request["free_balance"]
+            entry_price = normalized_request["entry_price"]
+            stop_loss = normalized_request["stop_loss"]
+            estimated_fee = normalized_request["estimated_fee"]
+            maintenance_margin = normalized_request["maintenance_margin"]
+            if leverage != 1.0: return self._reject("LEVERAGE_NOT_ALLOWED_SPOT")
+            if account_equity <= 0 or free_balance <= 0: return self._reject("INVALID_ACCOUNT")
+            if entry_price <= 0 or stop_loss <= 0: return self._reject("INVALID_MARKET_DATA")
+            if entry_price == stop_loss: return self._reject("INVALID_STOP_DISTANCE")
             portfolio = self.portfolio_provider.snapshot()
             market = self.market_provider.get_context(request.symbol)
             portfolio_values = (
@@ -57,11 +66,26 @@ class CoreRiskGateway:
             )
             if not all(math.isfinite(float(value)) for value in portfolio_values):
                 return self._reject("INVALID_ACCOUNT_SNAPSHOT")
+            if (
+                float(portfolio.account_equity) <= 0
+                or float(portfolio.account_balance) < 0
+                or float(portfolio.free_margin) < 0
+                or float(portfolio.used_margin) < 0
+                or int(getattr(portfolio, "open_positions", 0) or 0) < 0
+            ):
+                return self._reject("INVALID_ACCOUNT_SNAPSHOT")
             market_values = (
                 market.last_price, market.bid, market.ask, market.spread_percent,
                 market.atr, market.volume, market.volatility,
             )
             if not all(math.isfinite(float(value)) for value in market_values):
+                return self._reject("INVALID_MARKET_DATA")
+            if (
+                float(market.last_price) <= 0 or float(market.bid) <= 0
+                or float(market.ask) <= 0 or float(market.bid) > float(market.ask)
+                or float(market.spread_percent) < 0 or float(market.atr) < 0
+                or float(market.volume) < 0 or float(market.volatility) < 0
+            ):
                 return self._reject("INVALID_MARKET_DATA")
             exposure = self.exposure_provider.get_exposure(request.symbol) if self.exposure_provider is not None else None
             if exposure is not None:
@@ -113,9 +137,9 @@ class CoreRiskGateway:
 
             config = self.position_sizer.config.position_sizing
             sizing = self.position_sizer.calculate(
-                account_equity=request.account_equity,
-                entry_price=request.entry_price,
-                stop_loss=request.stop_loss,
+                account_equity=account_equity,
+                entry_price=entry_price,
+                stop_loss=stop_loss,
                 leverage=1.0,
                 target_position_value=config.target_position_value,
             )
@@ -137,7 +161,7 @@ class CoreRiskGateway:
                 return self._reject("INVALID_POSITION_SIZE")
             if not math.isfinite(quantity) or quantity <= 0:
                 return self._reject("INVALID_POSITION_SIZE")
-            position_value = quantity * float(request.entry_price)
+            position_value = quantity * entry_price
             if not math.isfinite(position_value) or position_value <= 0:
                 return self._reject("INVALID_POSITION_SIZE")
             if position_value < config.minimum_position_size: return self._reject("POSITION_TOO_SMALL")
@@ -166,15 +190,15 @@ class CoreRiskGateway:
                     **sizing_metadata,
                 })
             capital_required = position_value
-            total_required = capital_required + max(request.estimated_fee, 0.0) + max(request.maintenance_margin, 0.0)
+            total_required = capital_required + estimated_fee + maintenance_margin
             if not math.isfinite(total_required):
                 return self._reject("INVALID_CAPITAL_REQUIREMENT")
-            if total_required > request.free_balance:
+            if total_required > free_balance:
                 return self._reject("INSUFFICIENT_BALANCE", metadata={
                     "capital_required": capital_required,
-                    "estimated_fee": max(request.estimated_fee, 0.0),
-                    "maintenance_margin": max(request.maintenance_margin, 0.0),
-                    "free_balance": request.free_balance,
+                    "estimated_fee": estimated_fee,
+                    "maintenance_margin": maintenance_margin,
+                    "free_balance": free_balance,
                     **sizing_metadata,
                 })
             return RiskSizingApproval(
@@ -185,7 +209,7 @@ class CoreRiskGateway:
                     "target_position_value": config.target_position_value,
                     "risk_position_value": sizing.position_value,
                     "source": "TradeManager.Part6",
-                    "estimated_fee": max(request.estimated_fee, 0.0),
+                    "estimated_fee": estimated_fee,
                     "trade_mode": request.trade_mode,
                     "correlation_score": correlation_score,
                 },
