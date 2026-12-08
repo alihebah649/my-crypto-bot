@@ -113,6 +113,24 @@ def _validate_snapshot(
         payload = symbols.get(symbol)
         if not isinstance(payload, dict):
             raise BinanceSnapshotError(f"{symbol} payload is invalid")
+        ticker = payload.get("ticker")
+        if not isinstance(ticker, dict):
+            raise BinanceSnapshotError(f"{symbol} ticker is invalid")
+        try:
+            last_price = float(ticker.get("lastPrice", ticker.get("c")))
+        except (TypeError, ValueError) as exc:
+            raise BinanceSnapshotError(f"{symbol} ticker price is invalid") from exc
+        if not math.isfinite(last_price) or last_price <= 0:
+            raise BinanceSnapshotError(f"{symbol} ticker price must be finite and positive")
+        for field in ("bidPrice", "askPrice", "quoteVolume", "volume"):
+            if field not in ticker:
+                continue
+            try:
+                ticker_value = float(ticker[field])
+            except (TypeError, ValueError) as exc:
+                raise BinanceSnapshotError(f"{symbol} ticker {field} is invalid") from exc
+            if not math.isfinite(ticker_value) or ticker_value < 0:
+                raise BinanceSnapshotError(f"{symbol} ticker {field} must be finite and non-negative")
         klines = payload.get("klines")
         if not isinstance(klines, dict):
             raise BinanceSnapshotError(f"{symbol} klines container is invalid")
