@@ -4,10 +4,13 @@ import asyncio
 import json
 import time
 
+import pytest
+
 from market_data_relay.app import (
     CLIENT_HISTORY_LIMITS,
     RelayState,
     _snapshot_is_valid,
+    _env_seconds,
     authorized,
     compact_snapshot,
 )
@@ -549,3 +552,17 @@ def test_relay_snapshot_persistence_refuses_invalid_market_payload(tmp_path):
     else:
         raise AssertionError("invalid snapshot was persisted")
     assert not (tmp_path / "snapshot.json").exists()
+
+
+@pytest.mark.parametrize("bad_value", ["NaN", "Infinity", "-Infinity", "not-a-number"])
+def test_relay_timer_environment_rejects_non_finite_values(monkeypatch, bad_value):
+    monkeypatch.setenv("RELAY_TEST_INTERVAL", bad_value)
+    with pytest.raises(ValueError, match="finite"):
+        _env_seconds("RELAY_TEST_INTERVAL", 30.0, 1.0)
+
+
+def test_relay_timer_environment_preserves_existing_minimum_clamp(monkeypatch):
+    monkeypatch.setenv("RELAY_TEST_INTERVAL", "0.25")
+    assert _env_seconds("RELAY_TEST_INTERVAL", 30.0, 1.0) == 1.0
+    monkeypatch.setenv("RELAY_TEST_INTERVAL", "15.5")
+    assert _env_seconds("RELAY_TEST_INTERVAL", 30.0, 1.0) == 15.5
