@@ -62,9 +62,12 @@ class BrainContextBuilder:
             raise ValueError("Brain position context contains invalid numeric values") from exc
         if (
             not all(math.isfinite(value) for value in (entry, current, age))
-            or entry < 0 or current < 0 or age < 0
+            or entry < 0 or current < 0
         ):
             raise ValueError("Brain position context contains non-finite or negative values")
+        # Legacy lifecycle callers pass a negative age for unknown/clock-skewed
+        # positions; retain their established safe normalization to zero.
+        age = max(0.0, age)
         pnl = ((current - entry) / entry * 100.0) if entry > 0 else 0.0
         if not math.isfinite(pnl):
             raise ValueError("Brain position PnL calculation overflowed")
