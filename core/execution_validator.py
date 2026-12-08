@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Optional
 
 from core.execution_models import (
     ExecutionRequest,
+    OrderSide,
     OrderType,
 )
 
@@ -94,6 +96,8 @@ class ExecutionValidator:
 
         self._validate_symbol(request, report)
 
+        self._validate_side(request, report)
+
         self._validate_quantity(request, report)
 
         self._validate_price(request, report)
@@ -156,6 +160,14 @@ class ExecutionValidator:
             )
 
     # ======================================================
+    # Side
+    # ======================================================
+
+    def _validate_side(self, request: ExecutionRequest, report: ValidationReport) -> None:
+        if request.side not in (OrderSide.BUY, OrderSide.SELL):
+            report.add_error("Order side must be BUY or SELL.")
+
+    # ======================================================
     # Quantity
     # ======================================================
 
@@ -165,7 +177,14 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        qty = request.quantity
+        try:
+            qty = float(request.quantity)
+        except (TypeError, ValueError):
+            report.add_error("Quantity must be a finite number.")
+            return
+        if not isfinite(qty):
+            report.add_error("Quantity must be a finite number.")
+            return
 
         if qty <= 0:
             report.add_error(
@@ -188,6 +207,21 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
+        if request.price is None:
+            if request.order_type == OrderType.MARKET:
+                return
+            report.add_error("Price is required.")
+            return
+
+        try:
+            price = float(request.price)
+        except (TypeError, ValueError):
+            report.add_error("Price must be a finite number.")
+            return
+        if not isfinite(price):
+            report.add_error("Price must be a finite number.")
+            return
+
         if request.order_type == OrderType.MARKET:
             return
 
@@ -197,12 +231,12 @@ class ExecutionValidator:
             )
             return
 
-        if request.price <= self.min_price:
+        if price <= self.min_price:
             report.add_error(
                 "Price must be positive."
             )
 
-        if request.price > self.max_price:
+        if price > self.max_price:
             report.add_error(
                 f"Price exceeds maximum ({self.max_price})."
             )
@@ -220,12 +254,21 @@ class ExecutionValidator:
         if request.stop_price is None:
             return
 
-        if request.stop_price <= 0:
+        try:
+            stop_price = float(request.stop_price)
+        except (TypeError, ValueError):
+            report.add_error("Stop price must be a finite number.")
+            return
+        if not isfinite(stop_price):
+            report.add_error("Stop price must be a finite number.")
+            return
+
+        if stop_price <= 0:
             report.add_error(
                 "Stop price must be greater than zero."
             )
 
-        if request.stop_price > self.max_price:
+        if stop_price > self.max_price:
             report.add_error(
                 "Stop price exceeds maximum."
             )
@@ -240,12 +283,21 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        if request.max_slippage < 0:
+        try:
+            max_slippage = float(request.max_slippage)
+        except (TypeError, ValueError):
+            report.add_error("Maximum slippage must be a finite number.")
+            return
+        if not isfinite(max_slippage):
+            report.add_error("Maximum slippage must be a finite number.")
+            return
+
+        if max_slippage < 0:
             report.add_error(
                 "Negative slippage is invalid."
             )
 
-        if request.max_slippage > self.max_slippage:
+        if max_slippage > self.max_slippage:
             report.add_warning(
                 "Maximum slippage is unusually high."
             )
@@ -260,12 +312,21 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        if request.timeout_seconds <= 0:
+        try:
+            timeout_seconds = float(request.timeout_seconds)
+        except (TypeError, ValueError):
+            report.add_error("Timeout must be a finite number.")
+            return
+        if not isfinite(timeout_seconds):
+            report.add_error("Timeout must be a finite number.")
+            return
+
+        if timeout_seconds <= 0:
             report.add_error(
                 "Timeout must be greater than zero."
             )
 
-        elif request.timeout_seconds > 300:
+        elif timeout_seconds > 300:
             report.add_warning(
                 "Very large timeout."
             )
