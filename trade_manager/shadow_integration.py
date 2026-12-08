@@ -280,7 +280,7 @@ class ShadowTradeManagerRuntime:
             raise ValueError("ShadowTradeManagerRuntime is Paper-only")
         if not self.account_connection.profile.is_paper:
             raise ValueError("ShadowTradeManagerRuntime requires a Paper account connection")
-        if execution_adapter is not None and not isinstance(execution_adapter, PaperExecutionAdapter):
+        if execution_adapter is not None and type(execution_adapter) is not PaperExecutionAdapter:
             raise ValueError("ShadowTradeManagerRuntime accepts only PaperExecutionAdapter")
         self.last_entry_diagnostics: Dict[str, dict] = {}
         self.last_exit_watchdog: Dict[str, Any] = {}
