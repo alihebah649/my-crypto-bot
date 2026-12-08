@@ -47,4 +47,4 @@ def test_preflight_does_not_attempt_connection_without_database_url(monkeypatch)
     code, report = run_preflight()
     assert code == 3
     assert report["reason"] == "DATABASE_URL_NOT_CONFIGURED"
-    assert report["read_only"] is not True
+    assert report["read_only"] is True
