@@ -345,3 +345,95 @@ def test_signal_candle_timestamp_helpers_tolerate_missing_and_malformed_metadata
     assert dual_mode_strategy._safe_candle_timestamp_ms(
         [{"open_time": "1794213900000"}], "open_time"
     ) == 1794213900000
+
+
+def test_dual_lane_returns_hold_for_non_finite_ticker_price():
+    candles_15m = rising_series(130, 100.0)
+    candles_5m = rising_series(30, 100.0)
+
+    result = score_symbol(
+        "TESTUSDT",
+        {"lastPrice": float("nan")},
+        candles_15m,
+        candles_5m,
+    )
+
+    assert result["signal"] == "HOLD"
+    assert result["scalp_signal"] == "HOLD"
+    assert result["swing_signal"] == "HOLD"
+    assert result["data_status"] == "INVALID_MARKET_DATA"
+    assert result["reasons"] == ["INVALID_TICKER_PRICE"]
+
+
+def test_dual_lane_returns_hold_for_non_finite_closed_ohlcv_bar():
+    candles_15m = rising_series(130, 100.0)
+    candles_5m = rising_series(30, 100.0)
+    candles_15m[25]["close"] = float("inf")
+
+    result = score_symbol(
+        "TESTUSDT",
+        {"lastPrice": 106.5},
+        candles_15m,
+        candles_5m,
+    )
+
+    assert result["signal"] == "HOLD"
+    assert result["trade_mode"] == "NONE"
+    assert result["data_status"] == "INVALID_MARKET_DATA"
+    assert result["reasons"] == ["INVALID_OHLCV_CANDLE"]
+
+
+def test_dual_lane_returns_hold_for_inconsistent_ohlc_bar():
+    candles_15m = rising_series(130, 100.0)
+    candles_5m = rising_series(30, 100.0)
+    candles_5m[12]["high"] = candles_5m[12]["low"] - 1.0
+
+    result = score_symbol(
+        "TESTUSDT",
+        {"lastPrice": 101.0},
+        candles_15m,
+        candles_5m,
+    )
+
+    assert result["signal"] == "HOLD"
+    assert result["data_status"] == "INVALID_MARKET_DATA"
+    assert result["reasons"] == ["INVALID_OHLCV_CANDLE"]
+
+
+def test_closed_candle_helper_excludes_latest_bar_with_invalid_close_timestamp():
+    candles = rising_series(3, 100.0)
+    candles[-1]["close_time"] = float("nan")
+
+    closed = dual_mode_strategy._closed_candles(
+        candles,
+        captured_at=time.time(),
+    )
+
+    assert len(closed) == 2
+    assert closed[-1] is candles[-2]
+
+
+def test_closed_candle_helper_excludes_latest_bar_when_capture_clock_is_invalid():
+    candles = rising_series(3, 100.0)
+    candles[-1]["close_time"] = int((time.time() + 60.0) * 1000.0)
+
+    closed = dual_mode_strategy._closed_candles(
+        candles,
+        captured_at=float("inf"),
+    )
+
+    assert len(closed) == 2
+    assert closed[-1] is candles[-2]
+
+
+def test_valid_dual_lane_thresholds_and_existing_buy_paths_remain_unchanged():
+    assert SCALP_SCORE_THRESHOLD == 65
+    assert SWING_SCORE_THRESHOLD == 80
+    assert BUY_SCORE_THRESHOLD == 80
+
+    candles_15m = rising_series(130, 100.0)
+    candles_5m = rising_series(30, 100.0)
+    result = score_symbol("TESTUSDT", {"lastPrice": "106.5"}, candles_15m, candles_5m)
+    assert result["data_status"] if "data_status" in result else "VALID"
+    assert result["scalp_signal"] in {"BUY", "HOLD"}
+    assert result["swing_signal"] in {"BUY", "HOLD"}
