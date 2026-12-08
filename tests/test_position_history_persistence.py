@@ -80,3 +80,42 @@ def test_empty_local_position_history_cannot_certify_incomplete_durable_archive(
 
     assert store.seed_called is False
     assert repo.get_all_records() == []
+
+@pytest.mark.parametrize(
+    "field_path,bad_value",
+    [
+        (("realized_pnl",), float("nan")),
+        (("gross_pnl",), float("inf")),
+        (("metadata", "nested", "value"), float("-inf")),
+        (("entry_context", "factor"), float("nan")),
+    ],
+)
+def test_position_history_rejects_non_finite_values_before_persistence(
+    tmp_path, field_path, bad_value
+):
+    path = tmp_path / "position_history.json"
+    repository = PositionHistoryRepository(str(path))
+    payload = asdict(_record())
+    target = payload
+    for key in field_path[:-1]:
+        target = target.setdefault(key, {})
+    target[field_path[-1]] = bad_value
+
+    with pytest.raises(ValueError, match="finite"):
+        PositionHistoryRecord(**payload)
+
+    assert repository.get_all_records() == []
+    assert not path.exists()
+
+
+def test_mutated_position_history_record_is_revalidated_before_upsert(tmp_path):
+    path = tmp_path / "position_history.json"
+    repository = PositionHistoryRepository(str(path))
+    record = _record()
+    record.realized_pnl = float("nan")
+
+    with pytest.raises(ValueError, match="realized_pnl must be finite"):
+        repository.add_record(record)
+
+    assert repository.get_all_records() == []
+    assert not path.exists()
