@@ -171,9 +171,12 @@ class PositionManagementFacade:
         )
         position.entry_metadata["entry_time"] = time.time()
         position.entry_metadata["execution_source"] = outcome.metadata.get("source", "CORE_EXECUTION_GATEWAY")
+        # The exchange/Paper execution result is authoritative for the entry
+        # commission; later partial exits must not recompute it on the remainder.
         position.entry_metadata["risk_metadata"] = risk_metadata
         position.metadata["initial_stop_loss"] = stop_loss
         position.metadata["trade_mode"] = trade_mode
+        position.metadata["entry_fee_is_actual"] = True
         self.repository.add(position)
         self.last_entry_diagnostic["result"] = "POSITION_COMMITTED"
         self.last_entry_diagnostic["position_id"] = position.position_id
