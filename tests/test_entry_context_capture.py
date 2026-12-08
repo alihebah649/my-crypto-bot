@@ -9,9 +9,22 @@ from trade_manager.shadow_integration import ShadowTradeManagerRuntime
 class _Repo:
     def __init__(self):
         self.updated = []
+        self.positions = {}
 
     def update(self, position):
+        self.positions[position.position_id] = position
         self.updated.append(position)
+
+    def get_open_positions(self):
+        return [
+            position for position in self.positions.values()
+            if position.status in {
+                PositionStatus.OPEN,
+                PositionStatus.PARTIALLY_CLOSED,
+                PositionStatus.HOLD,
+                PositionStatus.REVIEW_REQUIRED,
+            }
+        ]
 
 
 class _Portfolio:
@@ -37,7 +50,7 @@ class _Facade:
     last_entry_diagnostic = {"result": "POSITION_COMMITTED", "execution_gateway": "PASS"}
 
     def open_position(self, **kwargs):
-        return Position(
+        position = Position(
             position_id="POS-entry-context",
             symbol=kwargs["symbol"],
             side=PositionSide.LONG,
@@ -49,6 +62,11 @@ class _Facade:
             take_profit=None,
             entry_metadata=dict(kwargs["entry_metadata"]),
         )
+        self.adapter.balance.assets[position.symbol] = (
+            self.adapter.balance.assets.get(position.symbol, 0.0) + position.quantity
+        )
+        self.repository.update(position)
+        return position
 
 
 def _runtime_for_capture():
@@ -60,8 +78,16 @@ def _runtime_for_capture():
     )
     runtime.portfolio_provider = _Portfolio()
     runtime.risk_gateway = _RiskGateway()
-    runtime.facade = _Facade()
     runtime.repository = _Repo()
+    runtime.execution_adapter = SimpleNamespace(balance=SimpleNamespace(assets={}))
+    runtime.facade = _Facade()
+    runtime.facade.repository = runtime.repository
+    runtime.facade.adapter = runtime.execution_adapter
+    runtime._paper_state_store_required = False
+    runtime._paper_state_persistence_ready = True
+    runtime._paper_state_persistence_error = None
+    runtime._paper_state_bootstrap_complete = True
+    runtime.paper_state_store = None
     return runtime
 
 
