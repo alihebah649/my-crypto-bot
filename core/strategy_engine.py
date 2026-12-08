@@ -540,26 +540,6 @@ class StrategyEngine:
         minimum_rr=2.0,
     ):
 
-        risk = (
-
-            entry_price
-
-            -
-
-            stop_loss
-
-        )
-
-        reward = (
-
-            take_profit
-
-            -
-
-            entry_price
-
-        )
-
         try:
             entry_price = float(entry_price)
             stop_loss = float(stop_loss)
