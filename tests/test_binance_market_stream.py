@@ -670,3 +670,42 @@ def test_binance_stream_rejects_present_nonfinite_ticker_and_kline_fields():
 
     assert feed.get_latest_ticker("BTCUSDT") is None
     assert feed.get_latest_kline("BTCUSDT", "5m") is None
+
+def test_binance_event_health_requires_valid_subscribed_market_data():
+    import time
+
+    feed = BinanceMarketStream(["BTCUSDT"])
+    feed._connected = True
+
+    feed._consume_message(json.dumps({
+        "data": {"e": "executionReport", "s": "BTCUSDT"}
+    }))
+    feed._consume_message(json.dumps({
+        "data": {
+            "e": "24hrTicker", "s": "ETHUSDT", "c": "100",
+            "b": "99", "a": "101", "q": "1000", "P": "1",
+        }
+    }))
+    feed._consume_message(json.dumps({
+        "data": {
+            "e": "24hrTicker", "s": "BTCUSDT", "c": "NaN",
+            "b": "99", "a": "101", "q": "1000", "P": "1",
+        }
+    }))
+
+    before = feed.snapshot()
+    assert before["events_total"] == 0
+    assert before["last_event_age_seconds"] is None
+    assert before["event_stream_healthy"] is False
+
+    feed._consume_message(json.dumps({
+        "data": {
+            "e": "24hrTicker", "s": "BTCUSDT", "c": "100",
+            "b": "99", "a": "101", "q": "1000", "P": "1",
+        }
+    }))
+    after = feed.snapshot(now=time.time() + 1.0)
+    assert after["events_total"] == 1
+    assert after["last_event_age_seconds"] is not None
+    assert after["event_stream_healthy"] is True
+
