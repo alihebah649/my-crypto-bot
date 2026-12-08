@@ -298,63 +298,138 @@ class PortfolioEngine:
     # ==========================================================
     # Partial Close
     # ==========================================================
+    def _accounting_state(self, position: Position) -> dict:
+        """Return validated cumulative accounting state for one open position."""
+        metadata = position.runtime.metadata
+        if not isinstance(metadata, dict):
+            metadata = {}
+            position.runtime.metadata = metadata
+
+        try:
+            current_quantity = float(position.runtime.remaining_quantity)
+            model_quantity = float(position.quantity)
+            if current_quantity <= EPSILON and model_quantity > EPSILON:
+                current_quantity = model_quantity
+                position.runtime.remaining_quantity = current_quantity
+            initial_quantity = float(metadata.get("initial_quantity", max(current_quantity, model_quantity)))
+            entry_fee_remaining = float(metadata.get("entry_fee_remaining", position.fees_paid))
+            realized_entry_fees = float(metadata.get("realized_entry_fees", 0.0))
+            realized_exit_fees = float(metadata.get("realized_exit_fees", 0.0))
+            realized_gross_profit = float(metadata.get("realized_gross_profit", 0.0))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError("Position accounting metadata is invalid.") from exc
+
+        values = (
+            current_quantity, model_quantity, initial_quantity, entry_fee_remaining,
+            realized_entry_fees, realized_exit_fees, realized_gross_profit,
+        )
+        if not all(math.isfinite(value) for value in values):
+            raise RuntimeError("Position accounting metadata contains a non-finite value.")
+        if (
+            current_quantity < 0 or model_quantity < 0 or initial_quantity <= 0
+            or entry_fee_remaining < 0 or realized_entry_fees < 0 or realized_exit_fees < 0
+        ):
+            raise RuntimeError("Position accounting metadata contains a negative or zero invariant.")
+
+        state = {
+            "initial_quantity": initial_quantity,
+            "entry_fee_remaining": entry_fee_remaining,
+            "realized_entry_fees": realized_entry_fees,
+            "realized_exit_fees": realized_exit_fees,
+            "realized_gross_profit": realized_gross_profit,
+        }
+        metadata.update({"accounting_version": 1, **state})
+        return state
+
+    # ==========================================================
+    # Partial Close
+    # ==========================================================
     def partial_close(self, symbol: str, quantity: float, exit_price: float):
         if not is_positive(quantity) or not is_positive(exit_price):
             return None
+        quantity = float(quantity)
+        exit_price = float(exit_price)
 
         with self._lock:
             position = self.positions.get(symbol)
             if position is None:
                 return None
 
-            total_quantity_before_sale = position.runtime.remaining_quantity
+            state = self._accounting_state(position)
+            total_quantity_before_sale = float(position.runtime.remaining_quantity)
             if not is_positive(total_quantity_before_sale):
                 return None
-
             if quantity > total_quantity_before_sale:
                 quantity = total_quantity_before_sale
+            if quantity >= total_quantity_before_sale - max(EPSILON, total_quantity_before_sale * 1e-9):
+                quantity = total_quantity_before_sale
 
-            # العمليات الحسابية هنا تتم بالدقة الرياضية الكاملة دون أي بتر (No safe_round inside)
-            entry_fee_share = position.fees_paid * quantity / total_quantity_before_sale
-            gross_profit = (exit_price - position.entry_price) * quantity
+            entry_fee_share = (
+                state["entry_fee_remaining"]
+                if quantity >= total_quantity_before_sale
+                else state["entry_fee_remaining"] * quantity / total_quantity_before_sale
+            )
+            gross_profit = (exit_price - float(position.entry_price)) * quantity
             exit_fees = exit_price * quantity * self.fee_rate
             net_profit = gross_profit - exit_fees - entry_fee_share
             returned_cash = exit_price * quantity
 
-            position.runtime.remaining_quantity = total_quantity_before_sale - quantity
-            if position.runtime.remaining_quantity < 0.0:
-                position.runtime.remaining_quantity = 0.0
+            new_remaining = total_quantity_before_sale - quantity
+            if new_remaining <= max(EPSILON, total_quantity_before_sale * 1e-9):
+                new_remaining = 0.0
+            new_entry_fee_remaining = max(0.0, state["entry_fee_remaining"] - entry_fee_share)
+            new_realized_entry_fees = state["realized_entry_fees"] + entry_fee_share
+            new_realized_exit_fees = state["realized_exit_fees"] + exit_fees
+            new_realized_gross = state["realized_gross_profit"] + gross_profit
+            new_balance = float(self.snapshot.balance) + returned_cash - exit_fees
+            new_realized_profit = new_realized_gross - new_realized_entry_fees - new_realized_exit_fees
+            if not all(math.isfinite(value) for value in (
+                entry_fee_share, gross_profit, exit_fees, net_profit, returned_cash,
+                new_remaining, new_entry_fee_remaining, new_realized_entry_fees,
+                new_realized_exit_fees, new_realized_gross, new_balance, new_realized_profit,
+            )):
+                raise RuntimeError("Partial-close accounting overflowed.")
+            if new_balance < -EPSILON:
+                raise RuntimeError("Partial-close accounting would create a negative cash balance.")
 
-            position.quantity = position.runtime.remaining_quantity
+            metadata = position.runtime.metadata
+            metadata.update({
+                "accounting_version": 1,
+                "initial_quantity": state["initial_quantity"],
+                "entry_fee_remaining": new_entry_fee_remaining,
+                "realized_entry_fees": new_realized_entry_fees,
+                "realized_exit_fees": new_realized_exit_fees,
+                "realized_gross_profit": new_realized_gross,
+            })
+            position.runtime.remaining_quantity = new_remaining
+            position.quantity = new_remaining
+            position.runtime.realized_profit = new_realized_profit
+            position.realized_profit = new_realized_profit
+            position.fees_paid = (
+                new_realized_entry_fees + new_entry_fee_remaining + new_realized_exit_fees
+            )
+            position.runtime.average_entry_price = (
+                position.entry_price if new_remaining > 0 else 0.0
+            )
 
-            if is_positive(position.quantity):
-                position.runtime.average_entry_price = position.entry_price
-
-            if hasattr(position.runtime, 'scalp_quantity'):
+            if hasattr(position.runtime, "scalp_quantity"):
                 position.runtime.scalp_quantity = max(0.0, position.runtime.scalp_quantity - quantity)
-            
-            if hasattr(position.runtime, 'swing_quantity'):
+            if hasattr(position.runtime, "swing_quantity"):
                 position.runtime.swing_quantity = max(0.0, position.runtime.swing_quantity - quantity)
 
-            position.runtime.realized_profit += net_profit
-            position.realized_profit += net_profit
-            position.fees_paid = (position.fees_paid - entry_fee_share) + exit_fees
-
             position.runtime.partial_exit_done = True
+            position.partial_exit_done = True
             position.runtime.last_partial_exit_price = exit_price
             position.runtime.last_partial_exit_time = datetime.now(timezone.utc)
-
-            # تعديل الرصيد الإجمالي ثم التحقق منه
-            self.snapshot.balance += (returned_cash - exit_fees)
-            self._validate_and_clean_balance()
-
-            self.snapshot.realized_profit += net_profit
-            self.update_snapshot_unlocked()
-
+            position.runtime.realized_profit = new_realized_profit
             position.last_update = datetime.now(timezone.utc)
             position.runtime.last_update = datetime.now(timezone.utc)
 
-            if is_zero(position.quantity):
+            self.snapshot.balance = new_balance
+            self.snapshot.realized_profit += net_profit
+            self._validate_and_clean_balance()
+
+            if new_remaining == 0.0:
                 return self._close_position_unlocked(
                     symbol=symbol,
                     exit_price=exit_price,
@@ -362,8 +437,10 @@ class PortfolioEngine:
                     exit_reason="FINAL_PARTIAL_EXIT",
                     strategy_version=position.strategy_version,
                     run_id=position.run_id,
+                    _already_fully_exited=True,
                 )
 
+            self.update_snapshot_unlocked()
             return position
 
     # ==========================================================
@@ -391,56 +468,105 @@ class PortfolioEngine:
         exit_reason: str = "MANUAL_CLOSE",
         strategy_version: str = "1.0",
         run_id: str = "default",
+        *,
+        _already_fully_exited: bool = False,
     ):
         if not is_positive(exit_price):
             return None
+        exit_price = float(exit_price)
+        position = self.positions.get(symbol)
+        if position is None:
+            return None
+
+        state = self._accounting_state(position)
+        remaining_quantity = float(position.runtime.remaining_quantity)
+        if _already_fully_exited:
+            if remaining_quantity > EPSILON:
+                raise RuntimeError("Cannot finalize a partially open position as fully exited.")
+            final_quantity = 0.0
+            final_entry_fee = 0.0
+            final_exit_fee = 0.0
+            final_gross_profit = 0.0
+            final_returned_cash = 0.0
+            tranche_net_profit = 0.0
+            new_balance = float(self.snapshot.balance)
+        else:
+            if not is_positive(remaining_quantity):
+                return None
+            final_quantity = remaining_quantity
+            final_entry_fee = state["entry_fee_remaining"]
+            if fees is None:
+                final_exit_fee = exit_price * final_quantity * self.fee_rate
+            else:
+                try:
+                    final_exit_fee = float(fees)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError("exit fees must be finite and non-negative") from exc
+            if not math.isfinite(final_exit_fee) or final_exit_fee < 0:
+                raise ValueError("exit fees must be finite and non-negative")
+            final_gross_profit = (exit_price - float(position.entry_price)) * final_quantity
+            final_returned_cash = exit_price * final_quantity
+            tranche_net_profit = final_gross_profit - final_entry_fee - final_exit_fee
+            new_balance = float(self.snapshot.balance) + final_returned_cash - final_exit_fee
+
+        total_gross_profit = state["realized_gross_profit"] + final_gross_profit
+        total_entry_fees = state["realized_entry_fees"] + final_entry_fee
+        total_exit_fees = state["realized_exit_fees"] + final_exit_fee
+        total_final_fees = total_entry_fees + total_exit_fees
+        total_net_profit = total_gross_profit - total_final_fees
+        if not all(math.isfinite(value) for value in (
+            final_quantity, final_entry_fee, final_exit_fee, final_gross_profit,
+            final_returned_cash, tranche_net_profit, new_balance, total_gross_profit,
+            total_entry_fees, total_exit_fees, total_final_fees, total_net_profit,
+        )):
+            raise RuntimeError("Final-close accounting overflowed.")
+        if new_balance < -EPSILON:
+            raise RuntimeError("Final close would create a negative cash balance.")
+
+        # Construct/validate the ledger record before removing the live position.
+        from core.models import ClosedTrade
+        closed_trade = ClosedTrade(
+            symbol=position.symbol,
+            entry_time=position.entry_time,
+            exit_time=datetime.now(timezone.utc),
+            entry_price=float(position.entry_price),
+            exit_price=exit_price,
+            quantity=state["initial_quantity"],
+            gross_profit=total_gross_profit,
+            fees=total_final_fees,
+            net_profit=total_net_profit,
+            exit_reason=exit_reason,
+            strategy_version=strategy_version,
+            run_id=run_id,
+        )
+
+        if not _already_fully_exited:
+            self.snapshot.balance = new_balance
+            self.snapshot.realized_profit += tranche_net_profit
+            self._validate_and_clean_balance()
 
         position = self._remove_position_unlocked(symbol)
         if position is None:
             return None
 
-        if fees is None:
-            fees = exit_price * position.quantity * self.fee_rate
-
-        position.highest_price = max(position.highest_price, exit_price)
-        position.runtime.highest_price_seen = position.highest_price
-
-        # حسابات الإغلاق بالكامل بدون تدخل safe_round لتجنب تشويه الربح النهائي
-        gross_profit = (exit_price - position.entry_price) * position.quantity
-        total_fees_incurred = position.fees_paid + fees
-        net_profit = gross_profit - total_fees_incurred
-        returned_cash = exit_price * position.quantity
-
-        self.snapshot.balance += (returned_cash - fees)
-        self._validate_and_clean_balance()
-
-        self.snapshot.realized_profit += net_profit
-
         position.status = PositionStatus.CLOSED
         if exit_reason in ["STOP_LOSS", "TRAILING_STOP", "BREAK_EVEN"]:
-            if hasattr(position, 'last_stop_time'):
-                position.last_stop_time = datetime.now(timezone.utc)
+            if hasattr(position, "last_stop_time"):
+                position.last_stop_time = datetime.now(timezone.utc).timestamp()
 
         position.is_open = False
         position.exit_reason = exit_reason
-        position.realized_profit = net_profit
-        total_final_fees = position.fees_paid + fees
-
-        # تمرير البيانات بالحساب الرياضي الكامل، ونقل مسؤولية الـ 8 decimals إلى TradeLedger
-        self.trade_ledger.add_trade(
-            symbol=position.symbol,
-            entry_time=position.entry_time,
-            exit_time=datetime.now(timezone.utc),
-            entry_price=position.entry_price,
-            exit_price=exit_price,
-            quantity=position.quantity,
-            gross_profit=gross_profit,
-            fees=total_final_fees,
-            net_profit=net_profit,
-            exit_reason=exit_reason,
-            strategy_version=strategy_version,
-            run_id=run_id,
-        )
+        position.quantity = state["initial_quantity"]
+        position.realized_profit = total_net_profit
+        position.fees_paid = total_final_fees
+        position.runtime.metadata.update({
+            "accounting_version": 1,
+            "initial_quantity": state["initial_quantity"],
+            "entry_fee_remaining": 0.0,
+            "realized_entry_fees": total_entry_fees,
+            "realized_exit_fees": total_exit_fees,
+            "realized_gross_profit": total_gross_profit,
+        })
 
         position.runtime.remaining_quantity = 0.0
         position.runtime.unrealized_profit = 0.0
@@ -453,29 +579,20 @@ class PortfolioEngine:
         position.runtime.average_entry_price = 0.0
         position.runtime.last_partial_exit_price = 0.0
         position.runtime.last_partial_exit_time = None
-        
-        # السطور التالية تم تعديلها: الإبقاء على النسب التاريخية للتقارير وعدم تصفيرها
-        # position.runtime.highest_profit_percent تظل كما هي
-        # position.runtime.lowest_profit_percent تظل كما هي
-
-        position.runtime.entry_completed = True  
+        position.runtime.entry_completed = True
         position.runtime.exit_completed = True
-
         position.recovery_mode = False
-        if hasattr(position, 'recovery_state'):
+        if hasattr(position, "recovery_state"):
             position.recovery_state = RecoveryState.FINISHED
-
-        if hasattr(position.runtime, 'scalp_quantity'):
+        if hasattr(position.runtime, "scalp_quantity"):
             position.runtime.scalp_quantity = 0.0
-        if hasattr(position.runtime, 'swing_quantity'):
+        if hasattr(position.runtime, "swing_quantity"):
             position.runtime.swing_quantity = 0.0
 
-        position.fees_paid = total_final_fees
-
+        self.trade_ledger.add_trade(closed_trade)
         self.update_snapshot_unlocked()
         position.last_update = datetime.now(timezone.utc)
         position.runtime.last_update = datetime.now(timezone.utc)
-
         return position
 
     # ==========================================================
