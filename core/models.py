@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import math
 from enum import Enum
 from typing import Any, Dict, Optional
 from uuid import uuid4
@@ -151,6 +152,10 @@ class ClosedTrade:
     strategy_version: str = ""
     run_id: str = ""
     trade_id: str = field(default_factory=lambda: uuid4().hex)
+    # One record per executed Paper close tranche. Complete records reconcile
+    # quantity, fees, gross/net PnL and the weighted average exit price.
+    fill_details: list[Dict[str, Any]] = field(default_factory=list)
+    fill_details_complete: bool = False
 
     def __post_init__(self) -> None:
         for name in ("entry_price", "exit_price", "quantity", "gross_profit", "fees", "net_profit"):
@@ -158,12 +163,77 @@ class ClosedTrade:
                 value = float(getattr(self, name))
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(f"{name} must be finite") from exc
-            import math
             if not math.isfinite(value):
                 raise ValueError(f"{name} must be finite")
             setattr(self, name, value)
         if self.entry_price <= 0 or self.exit_price <= 0 or self.quantity <= 0 or self.fees < 0:
             raise ValueError("closed trade prices/quantity must be positive and fees non-negative")
+
+        if not isinstance(self.fill_details, list):
+            raise ValueError("fill_details must be a list")
+        if not isinstance(self.fill_details_complete, bool):
+            raise ValueError("fill_details_complete must be a boolean")
+
+        normalized_fills: list[Dict[str, Any]] = []
+        for index, raw_fill in enumerate(self.fill_details):
+            if not isinstance(raw_fill, dict):
+                raise ValueError(f"fill_details[{index}] must be an object")
+            fill = dict(raw_fill)
+            normalized: dict[str, float] = {}
+            for name in ("quantity", "price", "gross_profit", "entry_fee", "exit_fee", "net_profit"):
+                try:
+                    value = float(fill[name])
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"fill_details[{index}].{name} must be finite") from exc
+                if not math.isfinite(value):
+                    raise ValueError(f"fill_details[{index}].{name} must be finite")
+                normalized[name] = value
+            if (
+                normalized["quantity"] <= 0 or normalized["price"] <= 0
+                or normalized["entry_fee"] < 0 or normalized["exit_fee"] < 0
+            ):
+                raise ValueError(f"fill_details[{index}] contains invalid quantity, price or fees")
+            expected_net = (
+                normalized["gross_profit"]
+                - normalized["entry_fee"]
+                - normalized["exit_fee"]
+            )
+            if not math.isclose(normalized["net_profit"], expected_net, rel_tol=1e-9, abs_tol=1e-8):
+                raise ValueError(f"fill_details[{index}] net PnL does not reconcile")
+            fill.update(normalized)
+            fill["filled_at"] = str(fill.get("filled_at", ""))
+            normalized_fills.append(fill)
+        self.fill_details = normalized_fills
+
+        if self.fill_details_complete:
+            if not normalized_fills:
+                raise ValueError("complete fill_details cannot be empty")
+            try:
+                filled_quantity = math.fsum(fill["quantity"] for fill in normalized_fills)
+                filled_gross = math.fsum(fill["gross_profit"] for fill in normalized_fills)
+                filled_fees = math.fsum(
+                    fill["entry_fee"] + fill["exit_fee"] for fill in normalized_fills
+                )
+                filled_net = math.fsum(fill["net_profit"] for fill in normalized_fills)
+                weighted_exit = (
+                    math.fsum(fill["quantity"] * fill["price"] for fill in normalized_fills)
+                    / filled_quantity
+                )
+            except (OverflowError, ValueError) as exc:
+                raise ValueError("fill_details aggregate overflowed") from exc
+            aggregates = (filled_quantity, filled_gross, filled_fees, filled_net, weighted_exit)
+            if not all(math.isfinite(value) for value in aggregates):
+                raise ValueError("fill_details aggregate must be finite")
+            if not math.isclose(filled_quantity, self.quantity, rel_tol=1e-9, abs_tol=1e-8):
+                raise ValueError("fill_details quantity does not reconcile with closed trade quantity")
+            if not math.isclose(filled_gross, self.gross_profit, rel_tol=1e-9, abs_tol=1e-8):
+                raise ValueError("fill_details gross PnL does not reconcile")
+            if not math.isclose(filled_fees, self.fees, rel_tol=1e-9, abs_tol=1e-8):
+                raise ValueError("fill_details fees do not reconcile")
+            if not math.isclose(filled_net, self.net_profit, rel_tol=1e-9, abs_tol=1e-8):
+                raise ValueError("fill_details net PnL does not reconcile")
+            if not math.isclose(weighted_exit, self.exit_price, rel_tol=1e-9, abs_tol=1e-8):
+                raise ValueError("closed trade exit_price must be the weighted average fill price")
 
 
 @dataclass
