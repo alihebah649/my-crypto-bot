@@ -351,7 +351,7 @@ def test_render_blocks_when_durable_position_history_and_local_archive_are_absen
 
     assert second._paper_state_bootstrap_complete is True
     assert second._paper_history_persistence_ready is False
-    assert "POSITION_HISTORY_ARCHIVE_ABSENT" in (
+    assert "DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE_OR_ABSENT" in (
         second._paper_history_persistence_error or ""
     )
     assert second.last_paper_state_reconciliation["ready_for_entry"] is False
@@ -373,13 +373,15 @@ def test_render_restart_backfills_recent_closed_position_missing_from_history_ta
     first.update_market("ETHUSDT", price=100.0, **MARKET)
 
     btc = first.open_position("BTCUSDT", 100.0, 96.0)
-    eth = first.open_position("ETHUSDT", 100.0, 96.0)
     assert btc is not None
-    assert eth is not None
-
     closed_btc = first.facade.close_position(btc.position_id, 110.0)
-    closed_eth = first.facade.close_position(eth.position_id, 110.0)
     assert closed_btc is not None
+
+    # Close the first position before opening the second; the recovery scenario
+    # needs two archived trades, not two simultaneous risk slots.
+    eth = first.open_position("ETHUSDT", 100.0, 96.0)
+    assert eth is not None
+    closed_eth = first.facade.close_position(eth.position_id, 110.0)
     assert closed_eth is not None
     assert len(store.history) == 2
 
