@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import pytest
+
 from core.venue_ticker_poller import VenueTickerPoller
 
 
@@ -66,6 +69,30 @@ def test_venue_ticker_poller_rejects_mismatched_or_empty_price():
     assert snapshot["errors"] == 1
     assert snapshot["errors_by_symbol"] == {"BTCUSDT": 1}
     assert snapshot["last_error_by_symbol"] == {"BTCUSDT": "ValueError"}
+
+
+def test_venue_ticker_poller_rejects_non_finite_ticker_values():
+    class InvalidTickerClient:
+        def fetch_ticker(self, symbol):
+            return {
+                "symbol": symbol,
+                "lastPrice": 100.0,
+                "bidPrice": float("nan"),
+                "askPrice": 100.1,
+            }
+
+    stream = FakeTickerStream()
+    poller = VenueTickerPoller(
+        venue="OKX", client=InvalidTickerClient(), stream=stream,
+        symbols=["BTCUSDT"], interval_seconds=5,
+    )
+    assert poller._poll_symbol("BTCUSDT") is False
+    assert stream.rows == []
+    with pytest.raises(ValueError, match="finite"):
+        VenueTickerPoller(
+            venue="BYBIT", client=FakeTickerClient(), stream=stream,
+            symbols=["BTCUSDT"], interval_seconds=float("inf"),
+        )
 
 
 def test_venue_ticker_poller_clamps_interval_to_conservative_bounds():
