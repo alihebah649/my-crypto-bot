@@ -180,6 +180,7 @@ class TradeLedger:
         self,
         filename: str,
     ):
+        trades = self._validated_trades()
         with open(
             filename,
             "w",
@@ -188,7 +189,7 @@ class TradeLedger:
             json.dump(
                 [
                     asdict(t)
-                    for t in self._validated_trades()
+                    for t in trades
                 ],
                 f,
                 indent=4,
