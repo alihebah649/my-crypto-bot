@@ -7,6 +7,7 @@ introduce a new threshold or strategy rule.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Callable, Iterable
 
 import pandas as pd
@@ -79,10 +80,7 @@ class KlineCorrelationProvider:
                 close = float(row.get("close"))
             except (AttributeError, TypeError, ValueError):
                 continue
-            if (
-                open_time <= 0 or not pd.notna(close)
-                or not float("-inf") < close < float("inf") or close <= 0
-            ):
+            if open_time <= 0 or not math.isfinite(close) or close <= 0:
                 continue
             points[open_time] = close
 
