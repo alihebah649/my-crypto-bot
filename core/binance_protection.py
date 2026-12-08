@@ -103,11 +103,22 @@ class BinanceSpotProtection:
         the source of truth for this check.
         """
         active = {"NEW", "PARTIALLY_FILLED", "PENDING_NEW"}
-        if quantity is not None and (not math.isfinite(float(quantity)) or float(quantity) <= 0):
+        try:
+            normalized_quantity = None if quantity is None else float(quantity)
+            normalized_stop_price = None if stop_price is None else float(stop_price)
+        except (TypeError, ValueError, OverflowError):
             return False
-        if stop_price is not None and (not math.isfinite(float(stop_price)) or float(stop_price) <= 0):
+        if normalized_quantity is not None and (
+            not math.isfinite(normalized_quantity) or normalized_quantity <= 0
+        ):
+            return False
+        if normalized_stop_price is not None and (
+            not math.isfinite(normalized_stop_price) or normalized_stop_price <= 0
+        ):
             return False
         for order in orders:
+            if not isinstance(order, dict):
+                continue
             if str(order.get("side", "")).upper() != "SELL":
                 continue
             if str(order.get("status", "")).upper() not in active:
@@ -120,14 +131,14 @@ class BinanceSpotProtection:
                     candidate = float(order.get("origQty", 0.0) or 0.0)
                 except (TypeError, ValueError, OverflowError):
                     continue
-                if not math.isfinite(candidate) or candidate <= 0 or abs(candidate - quantity) > max(abs(quantity) * 1e-8, 1e-12):
+                if not math.isfinite(candidate) or candidate <= 0 or abs(candidate - normalized_quantity) > max(abs(normalized_quantity) * 1e-8, 1e-12):
                     continue
             if stop_price is not None:
                 try:
                     candidate = float(order.get("stopPrice", 0.0) or 0.0)
                 except (TypeError, ValueError, OverflowError):
                     continue
-                if not math.isfinite(candidate) or candidate <= 0 or abs(candidate - stop_price) > max(abs(stop_price) * 1e-8, 1e-12):
+                if not math.isfinite(candidate) or candidate <= 0 or abs(candidate - normalized_stop_price) > max(abs(normalized_stop_price) * 1e-8, 1e-12):
                     continue
             return True
         return False
