@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
+import math
 import pandas as pd
 
 
@@ -26,14 +27,30 @@ class RecoveryEngine:
         break_even_buffer: float = 0.004,
         emergency_loss_pct: float = 0.08,
     ):
-        self.max_recovery_days = max_recovery_days
+        try:
+            max_days = float(max_recovery_days)
+            break_even_buffer = float(break_even_buffer)
+            emergency_loss_pct = float(emergency_loss_pct)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("recovery configuration must be finite") from exc
+        if (
+            not math.isfinite(max_days) or max_days <= 0
+            or not math.isfinite(break_even_buffer) or break_even_buffer < 0
+            or not math.isfinite(emergency_loss_pct) or emergency_loss_pct <= 0
+        ):
+            raise ValueError("recovery configuration must be finite and within safe ranges")
+        self.max_recovery_days = max_days
         self.break_even_buffer = break_even_buffer
         self.emergency_loss_pct = emergency_loss_pct
 
     # ---------------------------------------------------------
 
     def should_start_recovery(self, pnl_percent: float) -> bool:
-        return pnl_percent <= -0.015
+        try:
+            value = float(pnl_percent)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return math.isfinite(value) and value <= -0.015
 
     # ---------------------------------------------------------
 
@@ -50,12 +67,15 @@ class RecoveryEngine:
     # ---------------------------------------------------------
 
     def days_in_recovery(self, position, current_timestamp: Optional[float] = None) -> float:
-        start_time = getattr(position, 'recovery_start_time', 0.0)
-        if not start_time or start_time == 0.0:
+        try:
+            start_time = float(getattr(position, "recovery_start_time", 0.0) or 0.0)
+            now = float(current_timestamp) if current_timestamp is not None else datetime.now(timezone.utc).timestamp()
+        except (TypeError, ValueError, OverflowError):
             return 0.0
-
-        now = current_timestamp or datetime.now(timezone.utc).timestamp()
-        return (now - start_time) / 86400
+        if not math.isfinite(start_time) or not math.isfinite(now) or start_time <= 0:
+            return 0.0
+        elapsed = (now - start_time) / 86400.0
+        return max(0.0, elapsed) if math.isfinite(elapsed) else 0.0
 
     # ---------------------------------------------------------
 
@@ -100,13 +120,18 @@ class RecoveryEngine:
         current_timestamp: Optional[float] = None
     ) -> RecoveryDecision:
 
-        if current_price <= 0:
+        try:
+            current_price = float(current_price)
+            entry_price = float(getattr(position, "entry_price", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            return RecoveryDecision(action="HOLD", reason="INVALID_PRICE")
+        if not math.isfinite(current_price) or current_price <= 0:
             return RecoveryDecision(
                 action="HOLD",
                 reason="INVALID_PRICE",
             )
 
-        if getattr(position, "entry_price", 0) <= 0:
+        if not math.isfinite(entry_price) or entry_price <= 0:
             return RecoveryDecision(
                 action="HOLD",
                 reason="INVALID_ENTRY_PRICE",
@@ -118,7 +143,9 @@ class RecoveryEngine:
                 reason="Recovery غير مفعل",
             )
 
-        loss_pct = (position.entry_price - current_price) / position.entry_price
+        loss_pct = (entry_price - current_price) / entry_price
+        if not math.isfinite(loss_pct):
+            return RecoveryDecision(action="HOLD", reason="INVALID_POSITION_METRICS")
         
         # الملاحظة 2: تصفير الـ Recovery قبل الخروج (SELL أو HOLD - Completed)
         if loss_pct >= self.emergency_loss_pct:
@@ -129,7 +156,9 @@ class RecoveryEngine:
             )
 
         recovery = self.recovery_score(indicators)
-        break_even_price = position.entry_price * (1 + self.break_even_buffer)
+        break_even_price = entry_price * (1 + self.break_even_buffer)
+        if not math.isfinite(break_even_price):
+            return RecoveryDecision(action="HOLD", reason="INVALID_POSITION_METRICS")
         
         if current_price >= break_even_price:
             if recovery >= 5:
