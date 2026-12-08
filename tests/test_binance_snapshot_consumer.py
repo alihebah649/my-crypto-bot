@@ -208,3 +208,28 @@ def test_rejects_unclosed_candle(monkeypatch, tmp_path: Path) -> None:
             SYMBOLS,
             now=now,
         )
+
+
+def test_rejects_snapshot_with_crossed_ticker_book(monkeypatch, tmp_path: Path) -> None:
+    now = time.time()
+    snapshot = _snapshot(int(now * 1000))
+    snapshot["symbols"]["BTCUSDT"]["ticker"].update({
+        "bidPrice": "101.0",
+        "askPrice": "99.0",
+    })
+    monkeypatch.setattr(
+        "core.binance_snapshot_consumer._fetch_json",
+        lambda url, timeout: snapshot,
+    )
+    manager = MarketDataManager(
+        PersistentMarketDataCache(tmp_path / "cache.json"),
+        ticker_symbols=SYMBOLS,
+    )
+
+    with pytest.raises(BinanceSnapshotError, match="bid exceeds ask"):
+        hydrate_market_data_manager(
+            manager,
+            "https://example.invalid/latest.json",
+            SYMBOLS,
+            now=now,
+        )
