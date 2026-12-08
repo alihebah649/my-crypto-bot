@@ -11,6 +11,7 @@ identifies higher-risk bearish recoveries.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
 
@@ -25,8 +26,9 @@ NEUTRAL_LOW_SCORE_MAX = 69.0
 
 def _float(value: Any, default: float = 0.0) -> float:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
