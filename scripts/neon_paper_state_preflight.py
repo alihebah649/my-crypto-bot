@@ -67,14 +67,14 @@ def run_preflight() -> tuple[int, dict[str, Any]]:
     ).strip()
     key = _state_key()
     if not dsn:
-        return 3, {"status": "BLOCKED", "reason": "DATABASE_URL_NOT_CONFIGURED"}
+        return 3, {"status": "BLOCKED", "reason": "DATABASE_URL_NOT_CONFIGURED", "read_only": True}
     if not key:
-        return 3, {"status": "BLOCKED", "reason": "PAPER_RUNTIME_STATE_KEY_EMPTY"}
+        return 3, {"status": "BLOCKED", "reason": "PAPER_RUNTIME_STATE_KEY_EMPTY", "read_only": True}
 
     try:
         import psycopg
     except ImportError:
-        return 3, {"status": "BLOCKED", "reason": "PSYCOPG_NOT_INSTALLED"}
+        return 3, {"status": "BLOCKED", "reason": "PSYCOPG_NOT_INSTALLED", "read_only": True}
 
     try:
         with psycopg.connect(dsn, connect_timeout=5) as conn:
