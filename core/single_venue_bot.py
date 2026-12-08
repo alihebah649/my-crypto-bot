@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from typing import Any, Callable, Mapping
@@ -98,7 +99,7 @@ def _float_env(name: str, default: float) -> float:
         value = float(os.getenv(name, str(default)))
     except (TypeError, ValueError):
         return float(default)
-    return value if value > 0 else float(default)
+    return value if math.isfinite(value) and value > 0 else float(default)
 
 
 def _int_env(name: str, default: int, minimum: int, maximum: int) -> int:
