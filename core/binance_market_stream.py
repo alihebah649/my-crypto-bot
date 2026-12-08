@@ -255,9 +255,6 @@ class BinanceMarketStream:
                 return
             event_type = str(payload.get("e") or "")
             now = time.time()
-            with self._lock:
-                self._events_total += 1
-                self._last_event_at = now
             if event_type == "24hrTicker":
                 self._consume_ticker(payload, now)
             elif event_type == "kline":
@@ -373,6 +370,8 @@ class BinanceMarketStream:
         with self._lock:
             self._ticker_events += 1
             self._latest_ticker[symbol] = ticker
+            self._events_total += 1
+            self._last_event_at = now
 
     def _consume_kline(self, payload: Mapping[str, Any], now: float) -> None:
         symbol = str(payload.get("s") or "").upper()
@@ -393,6 +392,8 @@ class BinanceMarketStream:
             if is_closed:
                 self._closed_kline_events += 1
                 self._latest_closed_kline[(symbol, interval)] = candle
+            self._events_total += 1
+            self._last_event_at = now
         if is_closed:
             self._persist_runtime_kline_to_manager_cache(symbol, interval)
 
