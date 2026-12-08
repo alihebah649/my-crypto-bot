@@ -98,6 +98,15 @@ class PositionHistoryRecord:
                 raise ValueError("closed_at must be finite")
             self.closed_at = closed_at
 
+        if self.take_profit is not None:
+            try:
+                take_profit = float(self.take_profit)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("take_profit must be finite and positive") from exc
+            if not math.isfinite(take_profit) or take_profit <= 0:
+                raise ValueError("take_profit must be finite and positive")
+            self.take_profit = take_profit
+
         if (
             not str(self.position_id or "").strip()
             or not str(self.symbol or "").strip()
