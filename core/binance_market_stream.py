@@ -315,8 +315,9 @@ class BinanceMarketStream:
                     "market_data_source": "BINANCE",
                     "market_data_transport": "RELAY_BOOTSTRAP",
                 }
-                with self._lock:
-                    self._latest_ticker[symbol] = ticker
+                if _valid_ticker(ticker):
+                    with self._lock:
+                        self._latest_ticker[symbol] = ticker
 
             raw_klines = item.get("klines")
             if not isinstance(raw_klines, Mapping):
@@ -367,6 +368,8 @@ class BinanceMarketStream:
         if last_price <= 0:
             return
         ticker = {"symbol": symbol, "lastPrice": last_price, "bidPrice": _float(payload.get("b")), "askPrice": _float(payload.get("a")), "quoteVolume": _float(payload.get("q")), "priceChangePercent": _float(payload.get("P")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
+        if not _valid_ticker(ticker):
+            return
         with self._lock:
             self._ticker_events += 1
             self._latest_ticker[symbol] = ticker
@@ -867,6 +870,22 @@ class BinanceMarketStream:
                     "kline_history_rows": history_rows,
                 },
             }
+
+
+def _valid_ticker(ticker: Mapping[str, Any]) -> bool:
+    try:
+        last = float(ticker.get("lastPrice"))
+        bid = float(ticker.get("bidPrice", 0.0) or 0.0)
+        ask = float(ticker.get("askPrice", 0.0) or 0.0)
+        quote_volume = float(ticker.get("quoteVolume", 0.0) or 0.0)
+        change = float(ticker.get("priceChangePercent", 0.0) or 0.0)
+        if not all(math.isfinite(value) for value in (last, bid, ask, quote_volume, change)):
+            return False
+        if last <= 0 or bid < 0 or ask < 0 or quote_volume < 0:
+            return False
+        return not (bid > 0 and ask > 0 and bid > ask)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
