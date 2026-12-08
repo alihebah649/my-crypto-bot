@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import math
 from typing import Protocol
 
 from core.account_registry import RegisteredAccount
@@ -39,12 +40,19 @@ class AccountExecutionSnapshot:
     estimated_fee: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.account_equity < 0.0:
-            raise ValueError("account_equity must not be negative")
-        if self.free_balance < 0.0:
-            raise ValueError("free_balance must not be negative")
-        if self.estimated_fee < 0.0:
-            raise ValueError("estimated_fee must not be negative")
+        for name, raw_value in (
+            ("account_equity", self.account_equity),
+            ("free_balance", self.free_balance),
+            ("estimated_fee", self.estimated_fee),
+        ):
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            if value < 0:
+                raise ValueError(f"{name} must not be negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,8 +109,15 @@ class AccountLevelRiskGate:
                 },
             )
 
-        target = float(instruction.target_quote_value)
-        if target <= 0.0:
+        try:
+            target = float(instruction.target_quote_value)
+        except (TypeError, ValueError, OverflowError):
+            return self._reject(
+                AccountRiskReason.INVALID_TARGET_VALUE,
+                0.0,
+                snapshot.free_balance,
+            )
+        if not math.isfinite(target) or target <= 0.0:
             return self._reject(
                 AccountRiskReason.INVALID_TARGET_VALUE,
                 target,
@@ -119,6 +134,12 @@ class AccountLevelRiskGate:
             )
 
         available_after_fee = snapshot.free_balance - snapshot.estimated_fee
+        if not math.isfinite(available_after_fee):
+            return self._reject(
+                AccountRiskReason.INSUFFICIENT_FREE_BALANCE,
+                target,
+                0.0,
+            )
         if target > available_after_fee + 1e-12:
             return self._reject(
                 AccountRiskReason.INSUFFICIENT_FREE_BALANCE,
