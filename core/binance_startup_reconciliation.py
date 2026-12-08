@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Iterable, Protocol
 
 from core.binance_protection import BinanceSpotProtection
@@ -59,14 +60,29 @@ class BinanceStartupReconciliation:
             if symbol.endswith("USDT")
         }
         assets: list[ExchangeAsset] = []
-        for row in account.get("balances", []) or []:
+        balances = account.get("balances", []) or []
+        if not isinstance(balances, (list, tuple)):
+            raise ValueError("Binance account balances payload must be a list")
+        for row in balances:
+            if not isinstance(row, dict):
+                raise ValueError("Binance account balance row must be an object")
             asset = str(row.get("asset", "")).upper()
             symbol = assets_by_base.get(asset)
             if not symbol:
                 continue
-            free = float(row.get("free", 0.0) or 0.0)
-            locked = float(row.get("locked", 0.0) or 0.0)
-            quantity = max(0.0, free + locked)
+            try:
+                free = float(row.get("free", 0.0) or 0.0)
+                locked = float(row.get("locked", 0.0) or 0.0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"invalid Binance {asset} balance quantity") from exc
+            if (
+                not math.isfinite(free) or not math.isfinite(locked)
+                or free < 0.0 or locked < 0.0
+            ):
+                raise ValueError(f"Binance {asset} balances must be finite and non-negative")
+            quantity = free + locked
+            if not math.isfinite(quantity):
+                raise ValueError(f"Binance {asset} total balance overflowed")
             if quantity > 0.0:
                 assets.append(ExchangeAsset(symbol=symbol, quantity=quantity))
         return tuple(assets)
