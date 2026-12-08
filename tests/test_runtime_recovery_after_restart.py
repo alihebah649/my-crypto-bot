@@ -209,3 +209,52 @@ def test_neon_write_failure_blocks_new_paper_entries(tmp_path: Path):
     trace = runtime.last_entry_diagnostics["BTCUSDT"]
     assert trace["result"] == "REJECTED_PAPER_STATE_DURABILITY"
     assert trace["risk_reason"] == "PAPER_STATE_DURABILITY_UNAVAILABLE"
+
+
+
+def test_neon_restore_rebuilds_realized_loss_periods_before_new_entries(tmp_path: Path):
+    store = _MemoryPaperStateStore()
+    runtime1 = build_runtime(tmp_path / "first-instance", paper_state_store=store)
+    position = runtime1.open_position("BTCUSDT", 100.0, 96.0)
+    assert position is not None
+
+    closed = runtime1.facade.close_position(position.position_id, 90.0)
+    assert closed is not None
+    assert closed.status is PositionStatus.CLOSED
+    assert closed.realized_pnl < 0.0
+    assert store.payload is not None
+
+    runtime2 = build_runtime(tmp_path / "second-instance", paper_state_store=store)
+    restored_loss = runtime2.loss_tracker.snapshot()
+
+    assert restored_loss.daily_pnl == pytest.approx(closed.realized_pnl)
+    assert restored_loss.weekly_pnl == pytest.approx(closed.realized_pnl)
+    assert restored_loss.monthly_pnl == pytest.approx(closed.realized_pnl)
+    assert runtime2.last_paper_state_reconciliation["ready_for_entry"] is True
+
+
+def test_render_refuses_silent_empty_neon_bootstrap_without_local_state_files(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.setenv("RENDER_SERVICE_ID", "srv-paper-state-test")
+    monkeypatch.delenv("PAPER_RUNTIME_STATE_ALLOW_EMPTY_BOOTSTRAP", raising=False)
+    store = _MemoryPaperStateStore()
+
+    runtime = build_runtime(tmp_path / "fresh-render-instance", paper_state_store=store)
+
+    assert runtime._paper_state_store_required is True
+    assert runtime._paper_state_persistence_ready is False
+    assert "LOCAL_PAPER_FILES_ABSENT" in (
+        runtime._paper_state_persistence_error or ""
+    )
+    assert store.payload is None
+
+    orders_before = len(runtime.execution_adapter.orders)
+    result = runtime.open_position("BTCUSDT", 100.0, 96.0)
+
+    assert result is None
+    assert len(runtime.execution_adapter.orders) == orders_before
+    trace = runtime.last_entry_diagnostics["BTCUSDT"]
+    assert trace["result"] == "REJECTED_PAPER_STATE_DURABILITY"
+    assert trace["risk_reason"] == "PAPER_STATE_DURABILITY_UNAVAILABLE"
