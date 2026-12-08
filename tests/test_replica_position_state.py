@@ -306,3 +306,11 @@ def test_register_rejects_duplicate_idempotency_key():
     with pytest.raises(ValueError, match="idempotency key"):
         store.register(_position(position_id="RP-2"))
 
+def test_restore_rejects_snapshot_missing_positions_field(tmp_path):
+    import json
+
+    path = tmp_path / "incomplete-replica-state.json"
+    path.write_text('{"version":2}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="missing positions"):
+        ReplicaPositionStateStore(str(path))
+\n
