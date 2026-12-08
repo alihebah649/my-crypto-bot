@@ -531,7 +531,17 @@ class RelayState:
                 new_item = fresh["symbols"][symbol]
                 old_ticker = old_item.get("ticker", {}) if isinstance(old_item, Mapping) else {}
                 if isinstance(old_ticker, Mapping) and old_ticker.get("_relay_transport") == "WEBSOCKET":
-                    new_item["ticker"] = dict(old_ticker)
+                    event_time_ms = _int(old_ticker.get("_relay_event_time_ms"), -1)
+                    event_age_ms = now_ms - event_time_ms
+                    # Preserve a live observation only while its source event
+                    # is inside the relay freshness window. After a disconnect,
+                    # an old WEBSOCKET label must not override a newer REST
+                    # ticker simply because the transport once was live.
+                    if (
+                        event_time_ms > 0
+                        and -30_000 <= event_age_ms <= EVENT_STALE_AFTER_SECONDS * 1000.0
+                    ):
+                        new_item["ticker"] = dict(old_ticker)
                 old_klines = old_item.get("klines", {}) if isinstance(old_item, Mapping) else {}
                 for interval in INTERVALS:
                     old_rows = old_klines.get(interval, []) if isinstance(old_klines, Mapping) else []
