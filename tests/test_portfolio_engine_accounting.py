@@ -76,6 +76,11 @@ def test_three_partial_closes_accumulate_entry_fees_exit_fees_and_pnl_once():
     assert trade.gross_profit == pytest.approx(-25.0)
     assert trade.fees == pytest.approx(1.975)
     assert trade.net_profit == pytest.approx(-26.975)
+    assert trade.exit_price == pytest.approx(97.5)
+    assert trade.fill_details_complete is True
+    assert [fill["quantity"] for fill in trade.fill_details] == pytest.approx([4.0, 3.0, 3.0])
+    assert [fill["price"] for fill in trade.fill_details] == pytest.approx([90.0, 95.0, 110.0])
+    assert math.fsum(fill["net_profit"] for fill in trade.fill_details) == pytest.approx(trade.net_profit)
     assert engine.trade_ledger.total_trades() == 1
 
 
@@ -99,6 +104,10 @@ def test_partial_close_then_final_close_records_full_trade_once():
     assert trade.gross_profit == pytest.approx(-70.0)
     assert trade.fees == pytest.approx(1.93)
     assert trade.net_profit == pytest.approx(-71.93)
+    assert trade.exit_price == pytest.approx(93.0)
+    assert trade.fill_details_complete is True
+    assert [fill["quantity"] for fill in trade.fill_details] == pytest.approx([4.0, 6.0])
+    assert [fill["price"] for fill in trade.fill_details] == pytest.approx([90.0, 95.0])
 
 
 def test_close_rejects_non_finite_exit_price_without_removing_position():
@@ -131,3 +140,59 @@ def test_trade_ledger_keyword_add_trade_builds_closed_trade():
     assert trade is not None
     assert trade.symbol == "BTCUSDT"
     assert trade.quantity == pytest.approx(10.0)
+
+
+
+def test_legacy_position_with_partial_exit_is_not_silently_reconciled_as_a_new_trade():
+    engine = PortfolioEngine(2000.0)
+    position = _position()
+    engine.open_position(position)
+
+    # Emulate a position restored from the pre-accounting-version runtime.
+    position.runtime.metadata.pop("accounting_version")
+    position.runtime.metadata.pop("fill_details")
+    position.runtime.metadata.pop("fill_details_complete")
+    position.quantity = 6.0
+    position.runtime.remaining_quantity = 6.0
+    position.runtime.partial_exit_done = True
+    position.runtime.last_partial_exit_price = 90.0
+    position.runtime.realized_profit = -40.76
+    position.realized_profit = -40.76
+    position.fees_paid = 0.96
+
+    assert engine.close_position("BTCUSDT", 95.0, exit_reason="STOP_LOSS") is None
+    assert engine.partial_close("BTCUSDT", 1.0, 94.0) is None
+    assert engine.get_position("BTCUSDT") is position
+    assert position.runtime.metadata["accounting_reconciliation_required"] == "LEGACY_PARTIAL_HISTORY_MISSING"
+    assert engine.trade_ledger.total_trades() == 0
+
+
+def test_closed_trade_rejects_inconsistent_fill_aggregate():
+    from core.models import ClosedTrade
+    from datetime import datetime, timezone
+
+    with pytest.raises(ValueError, match="weighted average fill price"):
+        ClosedTrade(
+            symbol="BTCUSDT",
+            entry_time=datetime.now(timezone.utc),
+            exit_time=datetime.now(timezone.utc),
+            entry_price=100.0,
+            exit_price=110.0,
+            quantity=2.0,
+            gross_profit=20.0,
+            fees=0.4,
+            net_profit=19.6,
+            fill_details=[
+                {
+                    "quantity": 1.0, "price": 90.0, "gross_profit": -10.0,
+                    "entry_fee": 0.1, "exit_fee": 0.09, "net_profit": -10.19,
+                    "filled_at": "2026-12-08T00:00:00+00:00",
+                },
+                {
+                    "quantity": 1.0, "price": 130.0, "gross_profit": 30.0,
+                    "entry_fee": 0.1, "exit_fee": 0.13, "net_profit": 29.77,
+                    "filled_at": "2026-12-08T00:00:01+00:00",
+                },
+            ],
+            fill_details_complete=True,
+        )
