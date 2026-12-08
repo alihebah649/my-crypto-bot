@@ -17,6 +17,8 @@ from core.execution_validator import (
 from core.execution_adapter import (
     ExecutionAdapter,
 )
+from core.account_connection import AccountConnection, ConnectionState
+from core.execution_profile import ExecutionProfile
 
 from core.execution_exceptions import (
     ExecutionError,
@@ -53,7 +55,27 @@ class ExecutionEngine:
         validator: Optional[
             ExecutionValidator
         ] = None,
+        *,
+        execution_profile: ExecutionProfile | None = None,
+        account_connection: AccountConnection | None = None,
     ) -> None:
+
+        # This low-level engine bypasses CoreExecutionGateway, so every
+        # non-Paper adapter must carry the same explicit live authorization.
+        adapter_exchange = str(getattr(adapter, "exchange_name", "")).upper()
+        if adapter_exchange != "PAPER":
+            if execution_profile is None or account_connection is None:
+                raise ValueError("Non-Paper ExecutionEngine requires an explicit live profile and AccountConnection")
+            if execution_profile.is_paper or not execution_profile.live_enabled:
+                raise ValueError("Non-Paper ExecutionEngine requires a live-enabled profile")
+            if execution_profile.exchange.upper() != adapter_exchange:
+                raise ValueError("ExecutionEngine adapter exchange must match the profile")
+            if account_connection.profile != execution_profile:
+                raise ValueError("ExecutionEngine profile must match AccountConnection")
+            if account_connection.state is not ConnectionState.READY or account_connection.credential is None:
+                raise ValueError("Live ExecutionEngine requires a READY AccountConnection with credential reference")
+            if getattr(adapter, "live_orders_enabled", False) is not True:
+                raise ValueError("ExecutionEngine adapter must explicitly enable live order mutations")
 
         self._adapter = adapter
 
