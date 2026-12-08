@@ -123,10 +123,18 @@ class QuantIndicators:
     @staticmethod
     def calculate_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
         """حساب ATR الحقيقي لتحديد المسافات الديناميكية للـ TP و SL بناءً على تقلب السوق الحالي"""
-        high = df["high"]
-        low = df["low"]
-        close = df["close"]
-        
+        period = QuantIndicators._validate_period(period)
+        missing = {"high", "low", "close"}.difference(df.columns)
+        if missing:
+            raise ValueError(f"ATR data is missing columns: {sorted(missing)}")
+        high = QuantIndicators._finite_series(df["high"], "ATR high")
+        low = QuantIndicators._finite_series(df["low"], "ATR low")
+        close = QuantIndicators._finite_series(df["close"], "ATR close")
+        if (high <= 0).any() or (low <= 0).any() or (close <= 0).any():
+            raise ValueError("ATR OHLC inputs must be positive")
+        if (high < pd.concat([low, close], axis=1).max(axis=1)).any() or (low > pd.concat([high, close], axis=1).min(axis=1)).any():
+            raise ValueError("ATR OHLC inputs are inconsistent")
+
         tr1 = high - low
         tr2 = (high - close.shift(1)).abs()
         tr3 = (low - close.shift(1)).abs()
