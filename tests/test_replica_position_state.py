@@ -192,3 +192,39 @@ def test_idempotency_lookup_survives_restart(tmp_path):
 
     assert position is not None
     assert position.position_id == "RP-1"
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("quantity", float("nan")),
+        ("quantity", float("inf")),
+        ("remaining_quantity", float("nan")),
+        ("entry_price", float("inf")),
+        ("stop_loss_price", float("nan")),
+        ("opened_at", float("inf")),
+        ("updated_at", float("nan")),
+        ("closed_at", float("inf")),
+    ],
+)
+def test_replica_position_record_rejects_non_finite_fields(field, bad_value):
+    with pytest.raises(ValueError, match="finite"):
+        _position(**{field: bad_value})
+
+
+@pytest.mark.parametrize("bad_fraction", [float("nan"), float("inf"), -float("inf")])
+def test_replica_close_fraction_rejects_non_finite_values(bad_fraction):
+    with pytest.raises(ValueError, match="finite"):
+        _position().close_quantity(bad_fraction)
+
+
+@pytest.mark.parametrize("bad_quantity", [float("nan"), float("inf"), -float("inf")])
+def test_replica_apply_close_rejects_non_finite_fill_without_mutation(bad_quantity):
+    store = ReplicaPositionStateStore()
+    original = _position()
+    store.register(original)
+
+    with pytest.raises(ValueError, match="finite"):
+        store.apply_close(position_id="RP-1", executed_quantity=bad_quantity)
+
+    assert store.get("RP-1") == original
