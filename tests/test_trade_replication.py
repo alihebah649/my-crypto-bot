@@ -1,3 +1,4 @@
+import pytest
 from core.execution_models import OrderSide
 from core.trade_replication import (
     FollowerAccount,
@@ -86,3 +87,79 @@ def test_planner_does_not_need_market_data_or_exchange_adapter():
     assert len(plans) == 1
     assert plans[0].symbol == "BNBUSDT"
     assert plans[0].reference_entry_price == 100.0
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("reference_capital", float("nan")),
+        ("reference_capital", float("inf")),
+        ("target_position_value", float("nan")),
+        ("reference_entry_price", float("inf")),
+        ("stop_loss_price", float("nan")),
+    ],
+)
+def test_master_open_intent_rejects_non_finite_financial_fields(field, bad_value):
+    values = {
+        "symbol": "BTCUSDT",
+        "side": OrderSide.BUY,
+        "reference_capital": 1000.0,
+        "target_position_value": 50.0,
+        "reference_entry_price": 100.0,
+        "stop_loss_price": 98.0,
+    }
+    values[field] = bad_value
+    with pytest.raises(ValueError, match="finite"):
+        MasterTradeIntent.open(**values)
+
+
+@pytest.mark.parametrize("capital", [float("nan"), float("inf"), -float("inf")])
+def test_follower_account_rejects_non_finite_capital_basis(capital):
+    with pytest.raises(ValueError, match="finite"):
+        FollowerAccount("user-30", capital)
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("target_quote_value", float("nan")),
+        ("target_quote_value", float("inf")),
+        ("reference_entry_price", float("nan")),
+        ("stop_loss_price", float("inf")),
+    ],
+)
+def test_replica_instruction_rejects_non_finite_open_fields(field, bad_value):
+    from core.trade_replication import ReplicaInstruction
+
+    values = {
+        "intent_id": "INTENT-1",
+        "connection_id": "user-30",
+        "symbol": "BTCUSDT",
+        "side": OrderSide.BUY,
+        "action": ReplicationAction.OPEN,
+        "target_quote_value": 50.0,
+        "reference_entry_price": 100.0,
+        "stop_loss_price": 98.0,
+    }
+    values[field] = bad_value
+    with pytest.raises(ValueError, match="finite"):
+        ReplicaInstruction(**values)
+
+
+@pytest.mark.parametrize("fraction", [float("nan"), float("inf"), -float("inf")])
+def test_close_intent_rejects_non_finite_fraction(fraction):
+    with pytest.raises(ValueError, match="finite"):
+        MasterTradeIntent.close(symbol="BTCUSDT", close_fraction=fraction)
+
+
+def test_replication_planner_rejects_overflowed_follower_target_before_execution():
+    intent = MasterTradeIntent.open(
+        symbol="BTCUSDT",
+        side=OrderSide.BUY,
+        reference_capital=1.0,
+        target_position_value=1.0,
+        reference_entry_price=100.0,
+    )
+    follower = FollowerAccount("user-large", 1e308)
+    with pytest.raises(ValueError, match="finite"):
+        TradeReplicationPlanner.plan(intent, [follower])
