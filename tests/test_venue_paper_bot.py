@@ -188,3 +188,16 @@ def test_daily_structural_stop_audit_logs_pending_position_ids(monkeypatch, capl
     assert "structural_minus_atr_net_return_percent" in caplog.text
     assert coordinator.read_calls == 1
     assert coordinator.snapshot_calls == 1
+
+
+def test_standalone_paper_loop_interval_falls_back_for_non_finite_config(monkeypatch):
+    for value in ("NaN", "Infinity", "-Infinity", "not-a-number"):
+        monkeypatch.setenv("PAPER_LOOP_SECONDS", value)
+        assert venue_paper_bot._paper_loop_interval_seconds() == 30.0
+
+
+def test_standalone_paper_loop_interval_preserves_existing_minimum(monkeypatch):
+    monkeypatch.setenv("PAPER_LOOP_SECONDS", "1")
+    assert venue_paper_bot._paper_loop_interval_seconds() == 5.0
+    monkeypatch.setenv("PAPER_LOOP_SECONDS", "42.5")
+    assert venue_paper_bot._paper_loop_interval_seconds() == 42.5
