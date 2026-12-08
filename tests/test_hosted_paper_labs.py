@@ -1506,3 +1506,81 @@ def test_hosted_lab_part6_sees_main_lane_caps_per_independent_account():
         )
     finally:
         runner.close()
+
+def test_main_hosted_venue_ticker_poller_defaults_to_low_egress_interval(monkeypatch):
+    from core.hosted_paper_labs import _VenueLab
+
+    monkeypatch.delenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", raising=False)
+    monkeypatch.setenv("PAPER_HOSTED_LAB_TICKER_TRANSPORT", "REST_POLL")
+
+    class TickerStream(FakeStream):
+        def __init__(self):
+            super().__init__("BYBIT", ["BTCUSDT"])
+            self.websocket_ticker_enabled = None
+
+        def set_ticker_websocket_enabled(self, enabled):
+            self.websocket_ticker_enabled = bool(enabled)
+
+        def publish_ticker(self, ticker, *, transport):
+            return True
+
+    class TickerClient:
+        def fetch_ticker(self, symbol):
+            return {"symbol": symbol, "lastPrice": 100.0}
+
+    stream = TickerStream()
+    lab = _VenueLab(
+        venue="BYBIT",
+        stream=stream,
+        symbols=["BTCUSDT"],
+        database_url=None,
+        owns_stream=False,
+        initial_cash=1000.0,
+        fee_rate=0.001,
+        warmup_client=TickerClient(),
+        monitor_only=True,
+    )
+    try:
+        assert lab.ticker_transport == "REST_POLL"
+        assert lab._ticker_poller is not None
+        assert lab._ticker_poller.interval_seconds == 30.0
+        assert stream.websocket_ticker_enabled is False
+        assert lab._ticker_poller.snapshot()["requests"] == 0
+    finally:
+        lab.close()
+
+
+def test_main_hosted_venue_ticker_poller_preserves_explicit_interval_override(monkeypatch):
+    from core.hosted_paper_labs import _VenueLab
+
+    monkeypatch.setenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", "15")
+    monkeypatch.setenv("PAPER_HOSTED_LAB_TICKER_TRANSPORT", "REST_POLL")
+
+    class TickerStream(FakeStream):
+        def set_ticker_websocket_enabled(self, enabled):
+            self.websocket_ticker_enabled = bool(enabled)
+
+        def publish_ticker(self, ticker, *, transport):
+            return True
+
+    class TickerClient:
+        def fetch_ticker(self, symbol):
+            return {"symbol": symbol, "lastPrice": 100.0}
+
+    lab = _VenueLab(
+        venue="OKX",
+        stream=TickerStream("OKX", ["BTCUSDT"]),
+        symbols=["BTCUSDT"],
+        database_url=None,
+        owns_stream=False,
+        initial_cash=1000.0,
+        fee_rate=0.001,
+        warmup_client=TickerClient(),
+        monitor_only=True,
+    )
+    try:
+        assert lab._ticker_poller is not None
+        assert lab._ticker_poller.interval_seconds == 15.0
+    finally:
+        lab.close()
+
