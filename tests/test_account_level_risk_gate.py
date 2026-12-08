@@ -116,8 +116,14 @@ from trade_manager.part6_risk import MarketContext, PortfolioSnapshot, RiskConfi
 
 
 class _CorrelationPortfolio:
+    def __init__(self, open_positions=0):
+        self.open_positions = open_positions
+
     def snapshot(self):
-        return PortfolioSnapshot(1000.0, 1000.0, 0.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 0)
+        return PortfolioSnapshot(
+            1000.0, 1000.0, 0.0, 1000.0, 0.0, 0.0, 0.0, 0.0,
+            self.open_positions,
+        )
 
 
 class _CorrelationMarket:
@@ -217,3 +223,59 @@ def test_close_is_approved_without_open_allocation_check():
 
     assert result.decision is AccountRiskDecision.APPROVED
     assert result.reason is AccountRiskReason.APPROVED
+
+
+def test_part6_gateway_rejects_when_correlation_provider_is_missing_with_open_positions():
+    config = RiskConfig()
+    gateway = CoreRiskGateway(
+        controller=RiskController(config),
+        position_sizer=PositionSizeCalculator(config),
+        portfolio_provider=_CorrelationPortfolio(open_positions=1),
+        market_provider=_CorrelationMarket(),
+        exposure_provider=_CorrelationExposure(),
+        correlation_provider=None,
+    )
+
+    approval = gateway.approve(
+        RiskSizingRequest("ETHUSDT", 100.0, 98.0, 1000.0, 1000.0, trade_mode="SCALP")
+    )
+
+    assert approval.approved is False
+    assert approval.reason == "CORRELATION_DATA_UNAVAILABLE"
+
+
+def test_part6_gateway_still_allows_first_position_without_correlation_provider():
+    config = RiskConfig()
+    gateway = CoreRiskGateway(
+        controller=RiskController(config),
+        position_sizer=PositionSizeCalculator(config),
+        portfolio_provider=_CorrelationPortfolio(open_positions=0),
+        market_provider=_CorrelationMarket(),
+        exposure_provider=_CorrelationExposure(),
+        correlation_provider=None,
+    )
+
+    approval = gateway.approve(
+        RiskSizingRequest("BTCUSDT", 100.0, 98.0, 1000.0, 1000.0, trade_mode="SCALP")
+    )
+
+    assert approval.approved is True
+
+
+def test_part6_gateway_rejects_missing_correlation_sample_when_positions_are_open():
+    config = RiskConfig()
+    gateway = CoreRiskGateway(
+        controller=RiskController(config),
+        position_sizer=PositionSizeCalculator(config),
+        portfolio_provider=_CorrelationPortfolio(open_positions=1),
+        market_provider=_CorrelationMarket(),
+        exposure_provider=_CorrelationExposure(),
+        correlation_provider=_CorrelationScore(None),
+    )
+
+    approval = gateway.approve(
+        RiskSizingRequest("ETHUSDT", 100.0, 98.0, 1000.0, 1000.0, trade_mode="SCALP")
+    )
+
+    assert approval.approved is False
+    assert approval.reason == "CORRELATION_DATA_UNAVAILABLE"
