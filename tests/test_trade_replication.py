@@ -157,7 +157,7 @@ def test_replication_planner_rejects_overflowed_follower_target_before_execution
         symbol="BTCUSDT",
         side=OrderSide.BUY,
         reference_capital=1.0,
-        target_position_value=1.0,
+        target_position_value=2.0,
         reference_entry_price=100.0,
     )
     follower = FollowerAccount("user-large", 1e308)
