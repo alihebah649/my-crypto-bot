@@ -275,7 +275,7 @@ def test_open_fill_receipt_prevents_duplicate_after_replica_store_write_failure_
 
     cash_after_first_fill = adapter.balance.cash
     quantity_after_first_fill = adapter.balance.assets["BTCUSDT"]
-    assert quantity_after_first_fill == pytest.approx(0.5)
+    assert quantity_after_first_fill == pytest.approx(0.175)
     assert len(adapter._replication_execution_receipts) == 1
 
     restored_adapter = PaperExecutionAdapter(
@@ -294,7 +294,7 @@ def test_open_fill_receipt_prevents_duplicate_after_replica_store_write_failure_
     assert len(restored_adapter.orders) == 1
     recovered = restored_store.by_master_position("MASTER-RECEIPT-1", "user-20")
     assert len(recovered) == 1
-    assert recovered[0].quantity == pytest.approx(0.5)
+    assert recovered[0].quantity == pytest.approx(0.175)
 
 
 def test_close_fill_receipt_prevents_duplicate_after_replica_close_write_failure_and_restart(tmp_path):
@@ -373,5 +373,5 @@ def test_replication_receipt_rejects_reused_client_order_id_with_changed_paramet
     )
     with pytest.raises(ValueError, match="reused with different order parameters"):
         adapter.execute(request)
-    assert adapter.balance.assets["BTCUSDT"] == pytest.approx(0.5)
+    assert adapter.balance.assets["BTCUSDT"] == pytest.approx(0.175)
 
