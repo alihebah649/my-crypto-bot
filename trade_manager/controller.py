@@ -129,7 +129,9 @@ class PositionController:
             if executed_qty < current_quantity:
                 entry_fee = position.entry_fee
                 if not position.metadata.get("entry_fee_is_actual"):
-                    entry_fee = original_total_qty * position.entry_price * calculator.entry_fee_rate
+                    fee_rate = getattr(calculator, "entry_fee_rate", None)
+                    if fee_rate is not None:
+                        entry_fee = original_total_qty * position.entry_price * float(fee_rate)
                 partial_gross = (exit_price - position.entry_price) * executed_qty
                 partial_exit_fee = (
                     commission
@@ -184,7 +186,11 @@ class PositionController:
             result = calculator.calculate(position, exit_price)
             entry_fee = position.entry_fee
             if not position.metadata.get("entry_fee_is_actual"):
-                entry_fee = original_total_qty * position.entry_price * calculator.entry_fee_rate
+                fee_rate = getattr(calculator, "entry_fee_rate", None)
+                if fee_rate is not None:
+                    entry_fee = original_total_qty * position.entry_price * float(fee_rate)
+                else:
+                    entry_fee = float(getattr(result, "entry_fee", position.entry_fee))
             final_exit_fee = commission if commission > 0 else result.exit_fee
             gross_total = position.gross_pnl + result.gross_pnl
             exit_fee_total = position.exit_fee + final_exit_fee
