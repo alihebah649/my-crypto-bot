@@ -101,7 +101,9 @@ class PositionController:
                 or not math.isfinite(exit_price) or exit_price <= 0
             ):
                 return None
-            commission_estimated = not math.isfinite(commission) or commission <= 0
+            if not math.isfinite(commission) or commission < 0:
+                return None
+            commission_estimated = commission <= 0
             if commission_estimated:
                 commission = 0.0
             current_quantity = float(position.quantity)
