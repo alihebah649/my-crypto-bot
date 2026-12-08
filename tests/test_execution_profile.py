@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from core.account_connection import AccountConnection, ConnectionState, CredentialReference
 from core.execution_adapter import ExecutionAdapter
 from core.execution_models import ExecutionResult, ExecutionSource, OrderFees, OrderSide, OrderStatus, OrderType, SlippageInfo
 from core.execution_profile import AccountScope, ExecutionProfile
@@ -67,12 +68,19 @@ def test_gateway_carries_non_secret_account_scope_metadata():
         exchange="BINANCE",
         account_scope=AccountScope.BINANCE_LEAD_SPOT,
         account_ref="lead-portfolio-001",
-        live_enabled=False,
+        live_enabled=True,
+    )
+    connection = AccountConnection(
+        connection_id="lead-spot-main",
+        profile=profile,
+        credential=CredentialReference("vault://binance/lead-spot-main"),
+        state=ConnectionState.READY,
     )
     gateway = CoreExecutionGateway(
         adapter,
         source=ExecutionSource.LIVE,
         execution_profile=profile,
+        account_connection=connection,
     )
     result = gateway.submit(
         ExecutionRequest(
@@ -89,7 +97,7 @@ def test_gateway_carries_non_secret_account_scope_metadata():
     assert metadata["execution_profile_id"] == "lead-spot-main"
     assert metadata["account_scope"] == "BINANCE_LEAD_SPOT"
     assert metadata["account_ref"] == "lead-portfolio-001"
-    assert metadata["live_enabled"] is False
+    assert metadata["live_enabled"] is True
 
 
 def test_paper_profile_is_still_the_runtime_default():
@@ -99,3 +107,55 @@ def test_paper_profile_is_still_the_runtime_default():
     assert profile.account_scope is AccountScope.PAPER
     assert profile.exchange == "PAPER"
     assert profile.live_enabled is False
+
+
+
+def test_live_gateway_requires_explicit_live_profile_and_ready_account_connection():
+    adapter = CaptureAdapter()
+    disabled_profile = ExecutionProfile(
+        profile_id="lead-disabled",
+        exchange="BINANCE",
+        account_scope=AccountScope.BINANCE_LEAD_SPOT,
+        account_ref="lead-portfolio-001",
+        live_enabled=False,
+    )
+    with pytest.raises(ValueError, match="live-enabled"):
+        CoreExecutionGateway(
+            adapter, source=ExecutionSource.LIVE,
+            execution_profile=disabled_profile,
+        )
+
+    enabled_profile = ExecutionProfile(
+        profile_id="lead-enabled",
+        exchange="BINANCE",
+        account_scope=AccountScope.BINANCE_LEAD_SPOT,
+        account_ref="lead-portfolio-001",
+        live_enabled=True,
+    )
+    with pytest.raises(ValueError, match="AccountConnection"):
+        CoreExecutionGateway(
+            adapter, source=ExecutionSource.LIVE,
+            execution_profile=enabled_profile,
+        )
+
+
+def test_live_gateway_rejects_account_connection_not_ready():
+    adapter = CaptureAdapter()
+    profile = ExecutionProfile(
+        profile_id="lead-not-ready",
+        exchange="BINANCE",
+        account_scope=AccountScope.BINANCE_LEAD_SPOT,
+        account_ref="lead-portfolio-001",
+        live_enabled=True,
+    )
+    connection = AccountConnection(
+        connection_id="lead-not-ready",
+        profile=profile,
+        credential=CredentialReference("vault://binance/lead-not-ready"),
+        state=ConnectionState.DISCONNECTED,
+    )
+    with pytest.raises(ValueError, match="READY"):
+        CoreExecutionGateway(
+            adapter, source=ExecutionSource.LIVE,
+            execution_profile=profile, account_connection=connection,
+        )
