@@ -237,26 +237,93 @@ class CoreExecutionGateway(ExecutionGateway):
         else:
             outcome = ExecutionOutcome.FAILED
 
-        fees = getattr(getattr(result, "fees", None), "total", 0.0)
+        exchange_order_id = getattr(result, "exchange_order_id", None)
+        client_order_id = getattr(result, "client_order_id", None)
+        try:
+            executed_quantity = float(getattr(result, "executed_quantity", 0.0) or 0.0)
+            average_price = float(getattr(result, "average_price", 0.0) or 0.0)
+            fees = float(getattr(getattr(result, "fees", None), "total", 0.0) or 0.0)
+            requested_quantity = float(request.quantity)
+        except (TypeError, ValueError, OverflowError):
+            executed_quantity = average_price = fees = 0.0
+            requested_quantity = float(request.quantity)
+
+        numeric_valid = all(math.isfinite(value) for value in (
+            executed_quantity, average_price, fees, requested_quantity
+        ))
+        fill_valid = (
+            numeric_valid
+            and executed_quantity >= 0
+            and average_price >= 0
+            and fees >= 0
+            and executed_quantity <= requested_quantity + max(1e-12, requested_quantity * 1e-9)
+            and (
+                executed_quantity == 0
+                or average_price > 0
+            )
+        )
+        if not fill_valid:
+            return ExecutionOutcomeRecord(
+                success=False,
+                outcome=ExecutionOutcome.FAILED,
+                symbol=str(getattr(result, "symbol", request.symbol)).upper(),
+                side=request.side,
+                requested_quantity=requested_quantity,
+                executed_quantity=0.0,
+                average_price=0.0,
+                exchange_order_id=exchange_order_id,
+                client_order_id=client_order_id,
+                message="Execution response contained invalid fill quantity, price or commission; reconciliation required",
+                metadata={
+                    "core_status": status_value,
+                    "requires_reconciliation": True,
+                    "invalid_execution_response": True,
+                },
+            )
+
         metadata = {"core_status": status_value}
         raw_response = getattr(result, "raw_response", None)
         if isinstance(raw_response, dict):
             if "paper_cash_after" in raw_response:
-                metadata["paper_cash_after"] = float(raw_response["paper_cash_after"])
+                try:
+                    cash_after = float(raw_response["paper_cash_after"])
+                except (TypeError, ValueError, OverflowError):
+                    cash_after = float("nan")
+                if not math.isfinite(cash_after):
+                    return ExecutionOutcomeRecord(
+                        success=False,
+                        outcome=ExecutionOutcome.FAILED,
+                        symbol=str(getattr(result, "symbol", request.symbol)).upper(),
+                        side=request.side,
+                        requested_quantity=requested_quantity,
+                        executed_quantity=0.0,
+                        average_price=0.0,
+                        exchange_order_id=exchange_order_id,
+                        client_order_id=client_order_id,
+                        message="Paper execution response contained invalid cash balance",
+                        metadata={"core_status": status_value, "requires_reconciliation": True},
+                    )
+                metadata["paper_cash_after"] = cash_after
             if "source" in raw_response:
                 metadata["source"] = raw_response["source"]
 
+        if executed_quantity > 0 and outcome not in (ExecutionOutcome.SUCCESS, ExecutionOutcome.PARTIAL):
+            outcome = ExecutionOutcome.PARTIAL
+
         return ExecutionOutcomeRecord(
-            success=outcome in (ExecutionOutcome.SUCCESS, ExecutionOutcome.PARTIAL),
+            success=(
+                outcome in (ExecutionOutcome.SUCCESS, ExecutionOutcome.PARTIAL)
+                and executed_quantity > 0 and average_price > 0
+            ),
             outcome=outcome,
-            symbol=getattr(result, "symbol", request.symbol).upper(),
+            symbol=str(getattr(result, "symbol", request.symbol)).upper(),
             side=request.side,
-            requested_quantity=request.quantity,
-            executed_quantity=float(getattr(result, "executed_quantity", 0.0)),
-            average_price=float(getattr(result, "average_price", 0.0)),
-            exchange_order_id=getattr(result, "exchange_order_id", None),
-            client_order_id=getattr(result, "client_order_id", None),
-            commission=float(fees),
+            requested_quantity=requested_quantity,
+            executed_quantity=executed_quantity,
+            average_price=average_price,
+            exchange_order_id=exchange_order_id,
+            client_order_id=client_order_id,
+            commission=fees,
             message=str(getattr(result, "message", "")),
             metadata=metadata,
         )
