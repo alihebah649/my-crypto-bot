@@ -112,11 +112,32 @@ class _PortfolioProvider:
         cash = float(getattr(balance, "cash", 0.0)); assets = dict(getattr(balance, "assets", {}))
         asset_value = sum(quantity * self.market.price.get(symbol, 0.0) for symbol, quantity in assets.items())
         equity = cash + asset_value
-        cost_basis = sum(p.entry_price * p.quantity for p in self.repository.get_open_positions())
-        return PortfolioSnapshot(account_balance=equity, account_equity=equity, used_margin=asset_value,
-                                 free_margin=cash, floating_pnl=asset_value - cost_basis, daily_pnl=0.0,
-                                 weekly_pnl=0.0, monthly_pnl=0.0,
-                                 open_positions=len(self.repository.get_open_positions()))
+        positions = self.repository.get_open_positions()
+        cost_basis = sum(p.entry_price * p.quantity for p in positions)
+        scalp_open_positions = 0
+        swing_open_positions = 0
+        for position in positions:
+            metadata = position.entry_metadata if isinstance(position.entry_metadata, dict) else {}
+            mode = str(metadata.get("trade_mode", "SWING") or "SWING").upper()
+            # Unknown/legacy modes follow the runtime's existing SWING fallback;
+            # never let an unrecognized label bypass either lane's position cap.
+            if mode in {"SCALP", "SCALPING"}:
+                scalp_open_positions += 1
+            else:
+                swing_open_positions += 1
+        return PortfolioSnapshot(
+            account_balance=equity,
+            account_equity=equity,
+            used_margin=asset_value,
+            free_margin=cash,
+            floating_pnl=asset_value - cost_basis,
+            daily_pnl=0.0,
+            weekly_pnl=0.0,
+            monthly_pnl=0.0,
+            open_positions=len(positions),
+            scalp_open_positions=scalp_open_positions,
+            swing_open_positions=swing_open_positions,
+        )
 
 
 class _MarketProvider:
