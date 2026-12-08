@@ -586,6 +586,36 @@ class ShadowTradeManagerRuntime:
                 local_state = self.reconcile_paper_state()
                 if not local_state.get("state_consistent", False):
                     raise RuntimeError("LOCAL_PAPER_STATE_MISMATCH_CANNOT_SEED_NEON")
+
+                render_service_id = str(os.getenv("RENDER_SERVICE_ID", "") or "").strip()
+                allow_empty_bootstrap = str(
+                    os.getenv("PAPER_RUNTIME_STATE_ALLOW_EMPTY_BOOTSTRAP", "0")
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                repository_path = str(
+                    getattr(self.repository, "persistence_path", "") or ""
+                ).strip()
+                account_path = str(
+                    getattr(self.execution_adapter, "state_path", "") or ""
+                ).strip()
+                local_state_files_present = bool(
+                    repository_path
+                    and account_path
+                    and os.path.isfile(repository_path)
+                    and os.path.isfile(account_path)
+                )
+                if (
+                    render_service_id
+                    and not local_state_files_present
+                    and not allow_empty_bootstrap
+                ):
+                    raise RuntimeError(
+                        "NEON_STATE_MISSING_AND_LOCAL_PAPER_FILES_ABSENT; "
+                        "REFUSING_SILENT_EMPTY_BOOTSTRAP"
+                    )
+
+            # Closed positions within the retained 40-day window rebuild the
+            # authoritative daily/weekly/monthly loss totals after a DB restore.
+            self.loss_ledger.sync(self.repository.get_closed_positions())
             self._paper_state_bootstrap_complete = True
             self._install_durable_repository_hooks()
             # Seed an empty Neon row or normalize a restored state. This also
