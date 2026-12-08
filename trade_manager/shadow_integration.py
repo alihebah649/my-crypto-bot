@@ -361,6 +361,8 @@ class ShadowTradeManagerRuntime:
         self._paper_state_persistence_ready = True
         self._paper_state_bootstrap_complete = not self._paper_state_store_enabled
         self._paper_state_persistence_error: Optional[str] = None
+        self._paper_history_persistence_ready = True
+        self._paper_history_persistence_error: Optional[str] = None
         self._paper_state_fingerprint_value: Optional[str] = None
         self._paper_state_last_save_at = 0.0
         self._paper_state_transient_dirty = False
@@ -381,13 +383,31 @@ class ShadowTradeManagerRuntime:
         original_close_position = self.facade.close_position
         original_execute_decision = self.facade.execute_decision
 
+        def mark_history_write_failure(exc: Exception) -> None:
+            message = str(exc)
+            if "DURABLE_POSITION_HISTORY_WRITE_FAILED" not in message:
+                return
+            self._paper_history_persistence_ready = False
+            self._paper_history_persistence_error = message
+            self._paper_state_persistence_ready = False
+            self._paper_state_persistence_error = message
+            self.reconcile_paper_state()
+
         def close_position_and_sync(*args: Any, **kwargs: Any) -> Optional[Position]:
-            result = original_close_position(*args, **kwargs)
+            try:
+                result = original_close_position(*args, **kwargs)
+            except Exception as exc:
+                mark_history_write_failure(exc)
+                raise
             self.loss_ledger.sync(self.repository.get_closed_positions())
             return result
 
         def execute_decision_and_sync(*args: Any, **kwargs: Any) -> Optional[Position]:
-            result = original_execute_decision(*args, **kwargs)
+            try:
+                result = original_execute_decision(*args, **kwargs)
+            except Exception as exc:
+                mark_history_write_failure(exc)
+                raise
             self.loss_ledger.sync(self.repository.get_closed_positions())
             return result
 
@@ -397,6 +417,7 @@ class ShadowTradeManagerRuntime:
         if hasattr(self.execution_adapter, "connect"): self.execution_adapter.connect()
         self.loss_ledger.sync(self.repository.get_closed_positions())
         self._initialize_paper_state_store()
+        self._initialize_paper_history_store()
 
     def update_market(self, symbol: str, **kwargs: Any) -> None:
         self.market.update(symbol, **kwargs)
@@ -457,6 +478,14 @@ class ShadowTradeManagerRuntime:
     def _persist_durable_paper_state(self) -> bool:
         if not self._paper_state_store_required:
             return True
+        if not self._paper_history_persistence_ready:
+            self._paper_state_persistence_ready = False
+            self._paper_state_persistence_error = (
+                self._paper_history_persistence_error
+                or "DURABLE_POSITION_HISTORY_UNAVAILABLE"
+            )
+            self.reconcile_paper_state()
+            return False
         store = self.paper_state_store
         if store is None or not self._paper_state_bootstrap_complete:
             self._paper_state_persistence_ready = False
@@ -753,6 +782,41 @@ class ShadowTradeManagerRuntime:
             self._paper_state_persistence_error = f"{type(exc).__name__}: {exc}"
             self.reconcile_paper_state()
 
+    def _initialize_paper_history_store(self) -> None:
+        """Restore and attach the full closed-position archive after account restore."""
+        if not self._paper_state_store_required or not self._paper_state_bootstrap_complete:
+            return
+        repository = getattr(self.facade.history_service, "repository", None)
+        attach = getattr(repository, "attach_durable_store", None)
+        if not callable(attach) or self.paper_state_store is None:
+            self._paper_history_persistence_ready = False
+            self._paper_history_persistence_error = "DURABLE_POSITION_HISTORY_STORE_UNAVAILABLE"
+        else:
+            render_service_id = str(os.getenv("RENDER_SERVICE_ID", "") or "").strip()
+            try:
+                attach(
+                    self.paper_state_store,
+                    # Empty archives may be initialized in local development.
+                    # On Render, an absent local archive + empty DB is ambiguous
+                    # and must block entries rather than erase all-time history.
+                    allow_empty_bootstrap=not bool(render_service_id),
+                )
+                self._paper_history_persistence_ready = True
+                self._paper_history_persistence_error = None
+            except Exception as exc:
+                self._paper_history_persistence_ready = False
+                self._paper_history_persistence_error = (
+                    f"{type(exc).__name__}: {exc}"
+                )
+
+        if not self._paper_history_persistence_ready:
+            self._paper_state_persistence_ready = False
+            self._paper_state_persistence_error = (
+                self._paper_history_persistence_error
+                or "DURABLE_POSITION_HISTORY_UNAVAILABLE"
+            )
+        self.reconcile_paper_state()
+
     def reconcile_paper_state(self) -> Dict[str, Any]:
         """Compare persisted Paper-owned assets with active Trade Manager positions.
 
@@ -831,6 +895,7 @@ class ShadowTradeManagerRuntime:
         state_consistent = not issues
         durable_state_ready = (
             self._paper_state_persistence_ready
+            and self._paper_history_persistence_ready
             if self._paper_state_store_required
             else True
         )
@@ -855,7 +920,10 @@ class ShadowTradeManagerRuntime:
                 else ("UNAVAILABLE" if self._paper_state_store_required else "LOCAL_FILES_ONLY")
             ),
             "durable_state_ready": durable_state_ready,
-            "durable_state_error": self._paper_state_persistence_error,
+            "durable_state_error": (
+                self._paper_state_persistence_error
+                or self._paper_history_persistence_error
+            ),
             "active_position_count": len(positions),
             "position_symbols": len(expected_by_symbol),
             "paper_asset_symbols": len(actual_by_symbol),
