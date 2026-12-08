@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from core.market_data_manager import CachePolicy, MarketDataManager, PersistentMarketDataCache
 
@@ -169,16 +170,18 @@ def test_cache_payload_isolated_from_mutation_by_caller(tmp_path: Path):
 
 def test_future_dated_cache_is_not_analysis_or_entry_safe(tmp_path: Path):
     cache = PersistentMarketDataCache(tmp_path / "market_cache.json")
-    cache.put("ticker:BTCUSDT", {"lastPrice": 100.0}, fetched_at=2000.0)
+    now = time.time()
+    fetched_at = now + 100.0
+    cache.put("ticker:BTCUSDT", {"lastPrice": 100.0}, fetched_at=fetched_at)
     manager = MarketDataManager(
         cache,
         ticker_symbols=["BTCUSDT"],
         policies={"ticker": CachePolicy(75.0, 300.0)},
     )
 
-    assert manager.get_for_analysis("ticker", "ticker:BTCUSDT", now=1900.0) is None
-    assert manager.entry_data_is_fresh("ticker", "ticker:BTCUSDT", now=1900.0) is False
-    assert manager.should_refresh("ticker", "ticker:BTCUSDT", now=1900.0) is True
+    assert manager.get_for_analysis("ticker", "ticker:BTCUSDT", now=now) is None
+    assert manager.entry_data_is_fresh("ticker", "ticker:BTCUSDT", now=now) is False
+    assert manager.should_refresh("ticker", "ticker:BTCUSDT", now=now) is True
     report = manager.freshness_report()["ticker"]["entries"][0]
     assert report["future_timestamp"] is True
     assert report["analysis_available"] is False
