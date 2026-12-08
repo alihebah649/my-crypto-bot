@@ -7,6 +7,7 @@ The existing Binance WebSocket remains responsible for live updates.
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -44,7 +45,7 @@ def _fetch_json(url: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> dict[s
 
 def _normalise_candle(row: dict[str, Any]) -> dict[str, Any]:
     try:
-        return {
+        candle = {
             "open_time": int(row["open_time"]),
             "open": float(row["open"]),
             "high": float(row["high"]),
@@ -55,6 +56,19 @@ def _normalise_candle(row: dict[str, Any]) -> dict[str, Any]:
         }
     except (KeyError, TypeError, ValueError) as exc:
         raise BinanceSnapshotError("invalid kline row in snapshot") from exc
+
+    prices = (candle["open"], candle["high"], candle["low"], candle["close"])
+    if (
+        candle["open_time"] <= 0
+        or candle["close_time"] < candle["open_time"]
+        or not all(math.isfinite(value) and value > 0 for value in prices)
+        or not math.isfinite(candle["volume"])
+        or candle["volume"] < 0
+        or candle["high"] < max(candle["open"], candle["close"], candle["low"])
+        or candle["low"] > min(candle["open"], candle["close"], candle["high"])
+    ):
+        raise BinanceSnapshotError("non-finite or inconsistent kline row in snapshot")
+    return candle
 
 
 def _validate_snapshot(
