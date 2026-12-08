@@ -35,7 +35,7 @@ def request() -> ProtectionRequest:
 
 def test_sell_protection_uses_exchange_oco():
     client = FakeClient()
-    result = BinanceSpotProtection(client).place_sell_protection(request())
+    result = BinanceSpotProtection(client, live_orders_enabled=True).place_sell_protection(request())
 
     assert result["orderListId"] == 123
     name, params = client.calls[0]
@@ -54,7 +54,7 @@ def test_invalid_protection_prices_are_rejected_before_exchange_call():
     bad = ProtectionRequest("ADAUSDT", 10, 0.215, 0.2161, 0.2158)
 
     with pytest.raises(ValueError, match="above stop_price"):
-        BinanceSpotProtection(client).place_sell_protection(bad)
+        BinanceSpotProtection(client, live_orders_enabled=True).place_sell_protection(bad)
 
     assert client.calls == []
 
