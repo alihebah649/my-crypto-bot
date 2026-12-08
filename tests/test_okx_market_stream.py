@@ -157,3 +157,24 @@ def test_okx_rest_ticker_mode_skips_public_ticker_socket_and_keeps_candle_health
         "askPrice": 60001,
     }, transport="REST_POLL") is True
     assert stream.snapshot()["ticker_rest_updates"] == 1
+
+def test_okx_stream_and_rest_publisher_reject_crossed_tickers():
+    stream = OKXMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._consume_ticker(
+        [{
+            "last": "100", "bidPx": "101", "askPx": "99",
+            "vol24h": "10", "volCcy24h": "1000",
+            "open24h": "99", "high24h": "102", "low24h": "98",
+        }],
+        "BTCUSDT", 1_700_000_000.0, "1",
+    )
+    assert stream.get_latest_ticker("BTCUSDT") is None
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT", "lastPrice": 100,
+        "bidPrice": 101, "askPrice": 99,
+    }) is False
+
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT", "lastPrice": 100,
+        "bidPrice": 99, "askPrice": 101,
+    }, received_at=1_700_000_001.0) is True
