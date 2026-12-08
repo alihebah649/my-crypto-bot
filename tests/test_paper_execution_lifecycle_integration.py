@@ -173,3 +173,43 @@ def test_inconsistent_partial_close_metadata_is_rejected_before_paper_sell():
     assert stored is not None
     assert stored.status is PositionStatus.OPEN
     assert runtime.execution_adapter.balance.assets["BTCUSDT"] == pytest.approx(quantity_before)
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("entry_price", float("nan")),
+        ("entry_fee", float("nan")),
+        ("exit_fee", float("inf")),
+        ("gross_pnl", float("nan")),
+        ("realized_pnl", float("-inf")),
+        ("total_fees", float("nan")),
+        ("metadata", None),
+    ],
+)
+def test_corrupt_mutable_position_accounting_blocks_sell_before_execution(
+    field, bad_value
+):
+    runtime = build_runtime()
+    position = runtime.open_position("BTCUSDT", 100.0, 96.0)
+    assert position is not None
+    owned_quantity = runtime.execution_adapter.balance.assets["BTCUSDT"]
+    sell_calls = []
+    original_execute = runtime.execution_adapter.execute
+
+    setattr(position, field, bad_value)
+
+    def tracked_execute(request):
+        if request.side.value == "SELL":
+            sell_calls.append(request)
+        return original_execute(request)
+
+    runtime.execution_adapter.execute = tracked_execute
+    result = runtime.facade.close_position(position.position_id, 90.0)
+
+    assert result is None
+    assert sell_calls == []
+    assert runtime.execution_adapter.balance.assets["BTCUSDT"] == pytest.approx(
+        owned_quantity
+    )
+    assert position.status is PositionStatus.OPEN
+
