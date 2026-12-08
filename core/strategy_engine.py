@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 from typing import Optional
 
 from core.models import (
@@ -52,6 +53,31 @@ class StrategyEngine:
 
         self.btc_bear_threshold = (
             btc_bear_threshold
+        )
+
+    @staticmethod
+    def _latest_finite(indicators, columns) -> bool:
+        try:
+            if indicators is None or len(indicators) == 0:
+                return False
+            for column in columns:
+                value = float(indicators[column].iloc[-1])
+                if not math.isfinite(value):
+                    return False
+            return True
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError, AttributeError):
+            return False
+
+    @staticmethod
+    def _hold_invalid_data() -> StrategyDecision:
+        return StrategyDecision(
+            signal=TradeSignal.HOLD,
+            trade_type=None,
+            confidence=0.0,
+            score=0,
+            stop_loss=0.0,
+            take_profit=0.0,
+            reason="INVALID_MARKET_OR_INDICATOR_DATA",
         )
 
     # ==========================================================
@@ -347,27 +373,14 @@ class StrategyEngine:
     # CONFIDENCE
     # ==========================================================
 
-    def confidence(
-
-        self,
-
-        score,
-
-    ):
-
-        confidence = min(
-
-            100,
-
-            score,
-
-        )
-
-        return float(
-
-            confidence
-
-        )
+    def confidence(self, score):
+        try:
+            score = float(score)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not math.isfinite(score):
+            return 0.0
+        return float(min(100.0, score))
 
     # ==========================================================
     # MARKET REGIME FILTER
@@ -403,10 +416,20 @@ class StrategyEngine:
 
         close = indicators["ema20"].iloc[-1]
 
-        if close <= 0:
+        try:
+            atr = float(atr)
+            close = float(close)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if (
+            not math.isfinite(atr) or not math.isfinite(close)
+            or atr <= 0 or close <= 0
+        ):
             return False
 
         volatility = atr / close
+        if not math.isfinite(volatility):
+            return False
 
         return (
 
@@ -431,11 +454,11 @@ class StrategyEngine:
         indicators,
     ):
 
-        volume = indicators[
-            "relative_volume"
-        ].iloc[-1]
-
-        return volume >= 1.10
+        try:
+            volume = float(indicators["relative_volume"].iloc[-1])
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError, AttributeError):
+            return False
+        return math.isfinite(volume) and volume >= 1.10
 
     # ==========================================================
     # TREND QUALITY FILTER
@@ -454,6 +477,15 @@ class StrategyEngine:
 
         adx = indicators["adx"].iloc[-1]
 
+        try:
+            ema20 = float(ema20)
+            ema50 = float(ema50)
+            ema200 = float(ema200)
+            adx = float(adx)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not all(math.isfinite(value) for value in (ema20, ema50, ema200, adx)):
+            return False
         if adx < 20:
             return False
 
@@ -484,19 +516,17 @@ class StrategyEngine:
         indicators,
     ):
 
-        return (
-
-            indicators["macd_hist"].iloc[-1] > 0
-
-            and
-
-            indicators["roc"].iloc[-1] > 0
-
-            and
-
-            indicators["rsi"].iloc[-1] > 55
-
-        )
+        try:
+            values = (
+                float(indicators["macd_hist"].iloc[-1]),
+                float(indicators["roc"].iloc[-1]),
+                float(indicators["rsi"].iloc[-1]),
+            )
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError, AttributeError):
+            return False
+        if not all(math.isfinite(value) for value in values):
+            return False
+        return values[0] > 0 and values[1] > 0 and values[2] > 55
 
     # ==========================================================
     # RISK / REWARD FILTER
@@ -530,36 +560,40 @@ class StrategyEngine:
 
         )
 
-        if risk <= 0:
+        try:
+            entry_price = float(entry_price)
+            stop_loss = float(stop_loss)
+            take_profit = float(take_profit)
+            minimum_rr = float(minimum_rr)
+        except (TypeError, ValueError, OverflowError):
             return False
-
+        if not all(math.isfinite(value) for value in (
+            entry_price, stop_loss, take_profit, minimum_rr
+        )):
+            return False
+        risk = entry_price - stop_loss
+        reward = take_profit - entry_price
+        if risk <= 0 or reward <= 0 or minimum_rr < 0:
+            return False
         rr = reward / risk
-
-        return rr >= minimum_rr
+        return math.isfinite(rr) and rr >= minimum_rr
 
     # ==========================================================
     # STOP LOSS
     # ==========================================================
 
-    def calculate_stop_loss(
-
-        self,
-
-        entry_price,
-
-        atr,
-
-    ):
-
-        return (
-
-            entry_price
-
-            -
-
-            atr * 2
-
-        )
+    def calculate_stop_loss(self, entry_price, atr):
+        try:
+            entry_price = float(entry_price)
+            atr = float(atr)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("entry price and ATR must be finite and positive") from exc
+        if not math.isfinite(entry_price) or entry_price <= 0 or not math.isfinite(atr) or atr <= 0:
+            raise ValueError("entry price and ATR must be finite and positive")
+        stop_loss = entry_price - atr * 2.0
+        if not math.isfinite(stop_loss):
+            raise ValueError("stop loss calculation is not finite")
+        return stop_loss
 
     # ==========================================================
     # TAKE PROFIT
@@ -593,15 +627,17 @@ class StrategyEngine:
 
             rr = 2.5
 
-        return (
-
-            entry_price
-
-            +
-
-            atr * rr * 2
-
-        )
+        try:
+            entry_price = float(entry_price)
+            atr = float(atr)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("entry price and ATR must be finite and positive") from exc
+        if not math.isfinite(entry_price) or entry_price <= 0 or not math.isfinite(atr) or atr <= 0:
+            raise ValueError("entry price and ATR must be finite and positive")
+        take_profit = entry_price + atr * rr * 2.0
+        if not math.isfinite(take_profit):
+            raise ValueError("take-profit calculation is not finite")
+        return take_profit
 
     # ==========================================================
     # FINAL DECISION
@@ -623,11 +659,33 @@ class StrategyEngine:
 
     ):
 
-        # -------------------------------
-        # التعديل الرئيسي: استخراج القيم الفردية مرة واحدة في البداية
-        # -------------------------------
-        trend_strength = int(indicators["trend_strength"].iloc[-1])
-        momentum_score = int(indicators["momentum_score"].iloc[-1])
+        # Fail closed before any int conversion or signal comparison.
+        if not self._latest_finite(
+            indicators,
+            ("trend_strength", "momentum_score", "atr", "ema20", "ema50", "ema200",
+             "adx", "relative_volume", "roc", "macd_hist", "rsi"),
+        ):
+            return self._hold_invalid_data()
+        if not self._latest_finite(
+            btc_indicators, ("ema50", "ema200", "adx", "rsi")
+        ) or not self._latest_finite(
+            fast_tf, ("ema20", "ema50")
+        ) or not self._latest_finite(
+            slow_tf, ("ema20", "ema50")
+        ):
+            return self._hold_invalid_data()
+        try:
+            entry_price = float(entry_price)
+            trend_strength_value = float(indicators["trend_strength"].iloc[-1])
+            momentum_score_value = float(indicators["momentum_score"].iloc[-1])
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError, AttributeError):
+            return self._hold_invalid_data()
+        if not math.isfinite(entry_price) or entry_price <= 0:
+            return self._hold_invalid_data()
+        if not trend_strength_value.is_integer() or not momentum_score_value.is_integer():
+            return self._hold_invalid_data()
+        trend_strength = int(trend_strength_value)
+        momentum_score = int(momentum_score_value)
 
         # -------------------------------
         # BTC FILTER
