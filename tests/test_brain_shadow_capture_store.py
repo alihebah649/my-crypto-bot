@@ -68,8 +68,8 @@ def test_append_many_rejects_non_finite_nested_metrics_without_crashing(tmp_path
 def test_shadow_store_skips_legacy_jsonl_rows_with_non_finite_metrics(tmp_path):
     path = tmp_path / "brain-captures.jsonl"
     path.write_text(
-        '{"capture_id":"GOOD","context":{"score":80}}\\n'
-        '{"capture_id":"BAD","context":{"score":NaN}}\\n',
+        '{"capture_id":"GOOD","context":{"score":80}}\n'
+        '{"capture_id":"BAD","context":{"score":NaN}}\n',
         encoding="utf-8",
     )
     store = BrainShadowCaptureStore(path)
