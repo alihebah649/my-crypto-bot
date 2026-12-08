@@ -203,8 +203,8 @@ class BybitMarketStream:
             row = {
                 "symbol": symbol,
                 "lastPrice": _float(item.get("lastPrice")),
-                "bidPrice": _float(item.get("bid1Price")),
-                "askPrice": _float(item.get("ask1Price")),
+                "bidPrice": _float(item.get("bid1Price"), math.nan) if item.get("bid1Price") not in (None, "") else 0.0,
+                "askPrice": _float(item.get("ask1Price"), math.nan) if item.get("ask1Price") not in (None, "") else 0.0,
                 "quoteVolume": _float(item.get("turnover24h")),
                 "volume": _float(item.get("volume24h")),
                 "priceChangePercent": _float(item.get("price24hPcnt")) * 100.0,
@@ -215,7 +215,7 @@ class BybitMarketStream:
                 "market_data_source": "BYBIT",
                 "market_data_transport": "WEBSOCKET",
             }
-            if row["lastPrice"] <= 0:
+            if not _valid_ticker(row):
                 continue
             with self._lock:
                 self._ticker_events += 1
@@ -334,11 +334,24 @@ class BybitMarketStream:
     ) -> bool:
         """Publish a normalized public ticker into the venue-local cache."""
         symbol = str(ticker.get("symbol") or "").upper()
-        if symbol not in self.symbols or _float(ticker.get("lastPrice")) <= 0.0:
+        if symbol not in self.symbols:
             return False
         row = dict(ticker)
         row["symbol"] = symbol
-        row["received_at"] = time.time() if received_at is None else float(received_at)
+        row["lastPrice"] = _float(ticker.get("lastPrice"), math.nan)
+        row["bidPrice"] = _float(ticker.get("bidPrice"), math.nan) if ticker.get("bidPrice") not in (None, "") else 0.0
+        row["askPrice"] = _float(ticker.get("askPrice"), math.nan) if ticker.get("askPrice") not in (None, "") else 0.0
+        row["quoteVolume"] = _float(ticker.get("quoteVolume"), math.nan) if ticker.get("quoteVolume") not in (None, "") else 0.0
+        row["volume"] = _float(ticker.get("volume"), math.nan) if ticker.get("volume") not in (None, "") else 0.0
+        row["priceChangePercent"] = _float(ticker.get("priceChangePercent"), math.nan) if ticker.get("priceChangePercent") not in (None, "") else 0.0
+        if not _valid_ticker(row):
+            return False
+        try:
+            row["received_at"] = time.time() if received_at is None else float(received_at)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(row["received_at"]):
+            return False
         row["market_data_source"] = "BYBIT"
         row["market_data_transport"] = str(transport).upper()
         with self._lock:
@@ -397,6 +410,23 @@ class BybitMarketStream:
                 "kline_history_keys": key_count,
                 "kline_history_rows": row_count,
             }
+
+
+def _valid_ticker(ticker: Mapping[str, Any]) -> bool:
+    try:
+        last = float(ticker.get("lastPrice"))
+        bid = float(ticker.get("bidPrice", 0.0) or 0.0)
+        ask = float(ticker.get("askPrice", 0.0) or 0.0)
+        volume = float(ticker.get("volume", 0.0) or 0.0)
+        quote_volume = float(ticker.get("quoteVolume", 0.0) or 0.0)
+        change = float(ticker.get("priceChangePercent", 0.0) or 0.0)
+        if not all(math.isfinite(value) for value in (last, bid, ask, volume, quote_volume, change)):
+            return False
+        if last <= 0 or bid < 0 or ask < 0 or volume < 0 or quote_volume < 0:
+            return False
+        return not (bid > 0 and ask > 0 and bid > ask)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
