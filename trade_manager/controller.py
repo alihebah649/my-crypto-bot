@@ -87,9 +87,39 @@ class PositionController:
             # would leave owned quantity and lifecycle state out of sync.
             try:
                 current_quantity = float(position.quantity)
+                entry_price = float(position.entry_price)
+                entry_fee = float(position.entry_fee)
+                exit_fee = float(position.exit_fee)
+                gross_pnl = float(position.gross_pnl)
+                realized_pnl = float(position.realized_pnl)
+                total_fees = float(position.total_fees)
+                requested_exit_price = float(requested_exit_price)
             except (TypeError, ValueError, OverflowError):
                 return None
-            if not math.isfinite(current_quantity) or current_quantity <= 0:
+            if (
+                not all(math.isfinite(value) for value in (
+                    current_quantity,
+                    entry_price,
+                    entry_fee,
+                    exit_fee,
+                    gross_pnl,
+                    realized_pnl,
+                    total_fees,
+                    requested_exit_price,
+                ))
+                or current_quantity <= 0
+                or entry_price <= 0
+                or entry_fee < 0
+                or exit_fee < 0
+                or total_fees < 0
+                or requested_exit_price <= 0
+            ):
+                return None
+            # Position is mutable and may have been restored from legacy or
+            # external state. Validate every container used after a successful
+            # SELL before submitting it, so malformed metadata cannot leave an
+            # exchange fill without a corresponding lifecycle update.
+            if not isinstance(position.metadata, dict):
                 return None
             if not isinstance(position.exit_metadata, dict):
                 return None
