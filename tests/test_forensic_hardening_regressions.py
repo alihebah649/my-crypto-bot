@@ -9,6 +9,7 @@ from core.binance_market_stream import BinanceMarketStream
 from core.binance_snapshot_consumer import BinanceSnapshotError, _normalise_candle
 from core.bybit_market_stream import BybitMarketStream
 from core.execution_adapter import BinanceExecutionAdapter
+from core.execution_engine import ExecutionEngine
 from core.execution_exceptions import ExchangeError
 from core.execution_models import ExecutionRequest, OrderSide
 from core.execution_validator import ExecutionValidator
