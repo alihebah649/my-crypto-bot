@@ -368,6 +368,11 @@ def test_monitor_only_scores_candidates_without_opening_positions_or_writing_evi
     )
     lab = runner.labs["BYBIT"]
     try:
+        # MAIN owns the new RENDER_SERVICE_ID state key. Hosted labs retain
+        # their existing venue-scoped PostgresPaperLabState and must not share it.
+        assert lab.runtime._paper_state_store_enabled is False
+        assert lab.runtime.paper_state_store is None
+        assert lab.runtime.last_paper_state_reconciliation["durable_state_required"] is False
         lab.symbols = ("BTCUSDT",)
         lab.universe_ready = True
         frames = {"5m": [{}], "15m": [{}], "1h": [{}], "4h": [{}]}
