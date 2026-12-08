@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import math
 
 from core.account_connection import AccountConnection, ConnectionState
 from core.settlement_trading_policy import SettlementState, SettlementTradingPolicy
@@ -32,8 +33,12 @@ class RegisteredAccount:
     settlement_policy: SettlementTradingPolicy = SettlementTradingPolicy(SettlementState.CURRENT)
 
     def __post_init__(self) -> None:
-        if self.capital_basis <= 0.0:
-            raise ValueError("capital_basis must be positive")
+        try:
+            capital_basis = float(self.capital_basis)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("capital_basis must be finite and positive") from exc
+        if not math.isfinite(capital_basis) or capital_basis <= 0.0:
+            raise ValueError("capital_basis must be finite and positive")
 
     @property
     def eligible_follower(self) -> bool:
