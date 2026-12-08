@@ -8,6 +8,7 @@ execution is delegated to the existing core execution adapter through
 from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import math
 import os
 import sys
 import threading
@@ -50,18 +51,41 @@ class ShadowMarketState:
     def update(self, symbol: str, *, price: float, bid: Optional[float] = None, ask: Optional[float] = None,
                spread_percent: float = 0.0, atr: float = 0.0, volume_usdt: float = 0.0,
                volatility: float = 0.0, ema100: float = 0.0) -> None:
-        symbol = symbol.upper()
-        if price <= 0:
-            raise ValueError("market price must be positive")
+        symbol = str(symbol).upper().strip()
+        if not symbol:
+            raise ValueError("market symbol must not be empty")
+        values = {
+            "price": price,
+            "bid": price if bid is None else bid,
+            "ask": price if ask is None else ask,
+            "spread_percent": spread_percent,
+            "atr": atr,
+            "volume_usdt": volume_usdt,
+            "volatility": volatility,
+            "ema100": ema100,
+        }
+        normalized: dict[str, float] = {}
+        for name, raw_value in values.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a finite number") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number")
+            normalized[name] = value
+        if normalized["price"] <= 0 or normalized["bid"] <= 0 or normalized["ask"] <= 0:
+            raise ValueError("market price, bid and ask must be positive")
+        if normalized["spread_percent"] < 0 or normalized["atr"] < 0 or normalized["volume_usdt"] < 0:
+            raise ValueError("spread, ATR and volume must be non-negative")
         with self._lock:
-            self.price[symbol] = float(price)
-            self.bid[symbol] = float(bid if bid is not None else price)
-            self.ask[symbol] = float(ask if ask is not None else price)
-            self.spread_percent[symbol] = float(spread_percent)
-            self.atr[symbol] = float(atr)
-            self.volume_usdt[symbol] = float(volume_usdt)
-            self.volatility[symbol] = float(volatility)
-            self.ema100[symbol] = float(ema100)
+            self.price[symbol] = normalized["price"]
+            self.bid[symbol] = normalized["bid"]
+            self.ask[symbol] = normalized["ask"]
+            self.spread_percent[symbol] = normalized["spread_percent"]
+            self.atr[symbol] = normalized["atr"]
+            self.volume_usdt[symbol] = normalized["volume_usdt"]
+            self.volatility[symbol] = normalized["volatility"]
+            self.ema100[symbol] = normalized["ema100"]
 
     def get(self, symbol: str) -> MarketContext:
         symbol = symbol.upper()
@@ -247,12 +271,17 @@ class ShadowTradeManagerRuntime:
                 raise ValueError("execution_profile must match account_connection.profile")
         else:
             self.execution_profile = execution_profile or ExecutionProfile.paper()
-            if not self.execution_profile.is_paper:
-                raise ValueError("Non-Paper runtime requires an explicit account connection")
             self.account_connection = AccountConnection.paper_default()
 
-        if execution_adapter is None and not self.execution_profile.is_paper:
-            raise ValueError("A non-Paper execution profile requires an explicit execution adapter")
+        # This runtime is the deployed Shadow/Paper application boundary. A
+        # future live account must use a distinct, explicitly reviewed runtime;
+        # never allow an arbitrary adapter to replace the Paper adapter here.
+        if not self.execution_profile.is_paper or self.execution_profile.live_enabled:
+            raise ValueError("ShadowTradeManagerRuntime is Paper-only")
+        if not self.account_connection.profile.is_paper:
+            raise ValueError("ShadowTradeManagerRuntime requires a Paper account connection")
+        if execution_adapter is not None and not isinstance(execution_adapter, PaperExecutionAdapter):
+            raise ValueError("ShadowTradeManagerRuntime accepts only PaperExecutionAdapter")
         self.last_entry_diagnostics: Dict[str, dict] = {}
         self.last_exit_watchdog: Dict[str, Any] = {}
         self.correlation_provider = correlation_provider
@@ -270,7 +299,8 @@ class ShadowTradeManagerRuntime:
         self.portfolio_provider = _PortfolioProvider(self.execution_adapter, self.repository, self.market)
         self.risk_gateway = CoreRiskGateway(controller=self.risk_controller, position_sizer=self.position_sizer,
                                             portfolio_provider=self.portfolio_provider, market_provider=_MarketProvider(self.market),
-                                            exposure_provider=_ExposureProvider(self.repository, self.market, self.portfolio_provider), quantity_normalizer=None)
+                                            exposure_provider=_ExposureProvider(self.repository, self.market, self.portfolio_provider),
+                                            correlation_provider=self.correlation_provider, quantity_normalizer=None)
         self.execution_gateway = CoreExecutionGateway(
             self.execution_adapter,
             source=ExecutionSource.PAPER if self.execution_profile.is_paper else ExecutionSource.LIVE,
