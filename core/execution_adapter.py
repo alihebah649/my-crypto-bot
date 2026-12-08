@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import math
 from typing import Any
 
 from binance.client import Client
@@ -193,11 +194,13 @@ class BinanceExecutionAdapter(ExecutionAdapter):
             return 0.0
 
         try:
-            return float(value)
+            result = float(value)
+            return result if math.isfinite(result) else 0.0
 
         except (
             TypeError,
             ValueError,
+            OverflowError,
         ):
             return 0.0
 
@@ -266,6 +269,27 @@ class BinanceExecutionAdapter(ExecutionAdapter):
                 "Binance live order submission is disabled; explicit authorization required."
             )
 
+        try:
+            quantity = float(request.quantity)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ExchangeError("Binance order quantity must be finite and positive") from exc
+        if not math.isfinite(quantity) or quantity <= 0:
+            raise ExchangeError("Binance order quantity must be finite and positive")
+        if request.price is not None:
+            try:
+                price = float(request.price)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ExchangeError("Binance order price must be finite and positive") from exc
+            if not math.isfinite(price) or price <= 0:
+                raise ExchangeError("Binance order price must be finite and positive")
+        if request.stop_price is not None:
+            try:
+                stop_price = float(request.stop_price)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ExchangeError("Binance stop price must be finite and positive") from exc
+            if not math.isfinite(stop_price) or stop_price <= 0:
+                raise ExchangeError("Binance stop price must be finite and positive")
+
         client = self._require_client()
 
         params: dict[str, Any] = {
@@ -276,8 +300,7 @@ class BinanceExecutionAdapter(ExecutionAdapter):
             ),
         }
 
-        if request.quantity > 0:
-            params["quantity"] = request.quantity
+        params["quantity"] = quantity
 
         elif request.quote_quantity is not None:
             params["quoteOrderQty"] = (
