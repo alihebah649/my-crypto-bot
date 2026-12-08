@@ -1,3 +1,5 @@
+import math
+
 import pandas as pd
 import numpy as np
 from analytics.indicators import QuantIndicators
@@ -9,18 +11,64 @@ class QuantBacktestEngine:
     واستخراج المقاييس الإحصائية المتقدمة للسلة بالكامل.
     """
     def __init__(self, fee_rate=0.001, slippage_rate=0.0005):
-        self.fee_rate = fee_rate          # 0.1% رسوم المنصة لكل عملية (دخول + خروج)
-        self.slippage_rate = slippage_rate  # 0.05% معدل الانزلاق السعري المتوقع عند التنفيذ الفوري
+        try:
+            fee = float(fee_rate)
+            slippage = float(slippage_rate)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("fee_rate and slippage_rate must be finite") from exc
+        if (
+            not math.isfinite(fee) or not 0.0 <= fee < 1.0
+            or not math.isfinite(slippage) or not 0.0 <= slippage < 1.0
+        ):
+            raise ValueError("fee_rate and slippage_rate must be finite and in [0, 1)")
+        self.fee_rate = fee
+        self.slippage_rate = slippage
 
     def simulate_asset_trades(self, df: pd.DataFrame, params: dict) -> list:
         """
         محاكاة الصفقات لعملة واحدة بسرعة فائقة عبر تحويل البيانات إلى مصفوفات NumPy
         الاستراتيجية الافتراضية للتجربة: Trend Filter (EMA) + Momentum Pullback (RSI)
         """
+        if not isinstance(df, pd.DataFrame) or df.empty:
+            return []
+        if not isinstance(params, dict):
+            raise TypeError("params must be a dictionary")
+        required_columns = {"timestamp", "close", "high", "low"}
+        missing = required_columns.difference(df.columns)
+        if missing:
+            raise ValueError(f"Backtest data is missing columns: {sorted(missing)}")
+        try:
+            ema_period = float(params["ema_period"])
+            rsi_period = float(params["rsi_period"])
+            rsi_lower = float(params["rsi_lower"])
+            tp_pct = float(params["tp_pct"])
+            sl_pct = float(params["sl_pct"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Backtest parameters must be finite numeric values") from exc
+        if (
+            not math.isfinite(ema_period) or not ema_period.is_integer() or ema_period < 1
+            or not math.isfinite(rsi_period) or not rsi_period.is_integer() or rsi_period < 1
+            or not math.isfinite(rsi_lower) or not 0.0 <= rsi_lower <= 100.0
+            or not math.isfinite(tp_pct) or not 0.0 < tp_pct < 100.0
+            or not math.isfinite(sl_pct) or not 0.0 < sl_pct < 100.0
+        ):
+            raise ValueError("Backtest parameters are outside valid finite ranges")
         df = df.copy()
+        for column in ("close", "high", "low"):
+            df[column] = pd.to_numeric(df[column], errors="coerce")
+        ohlc = df[["close", "high", "low"]].to_numpy(dtype=float)
+        if not np.isfinite(ohlc).all() or (ohlc <= 0).any():
+            raise ValueError("Backtest OHLC data must be finite and positive")
+        if (
+            (df["high"] < df[["close", "low"]].max(axis=1)).any()
+            or (df["low"] > df[["close", "high"]].min(axis=1)).any()
+        ):
+            raise ValueError("Backtest OHLC data is inconsistent")
+        if df["timestamp"].isna().any():
+            raise ValueError("Backtest timestamps must not be missing")
         # 1. توليد المؤشرات الفيكتورية
-        df["ema"] = QuantIndicators.calculate_ema(df["close"], params["ema_period"])
-        df["rsi"] = QuantIndicators.calculate_rsi(df["close"], params["rsi_period"])
+        df["ema"] = QuantIndicators.calculate_ema(df["close"], int(ema_period))
+        df["rsi"] = QuantIndicators.calculate_rsi(df["close"], int(rsi_period))
         
         # 2. تحويل الأعمدة إلى مصفوفات نيمباي لتسريع المعالجة 100 ضعف
         close = df["close"].to_numpy()
@@ -33,9 +81,8 @@ class QuantBacktestEngine:
         n = len(df)
         trades = []
         
-        rsi_lower = params["rsi_lower"]
-        tp_pct = params["tp_pct"] / 100.0
-        sl_pct = params["sl_pct"] / 100.0
+        tp_pct = tp_pct / 100.0
+        sl_pct = sl_pct / 100.0
         
         i = 1
         while i < n:
@@ -95,8 +142,18 @@ class QuantBacktestEngine:
         if not trades:
             return {"status": "REJECTED_NO_TRADES", "score": 0.0}
             
-        returns = np.array([t["return"] for t in trades])
-        durations = np.array([t["duration"] for t in trades])
+        try:
+            returns = np.asarray([float(t["return"]) for t in trades], dtype=float)
+            durations = np.asarray([float(t["duration"]) for t in trades], dtype=float)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {"status": "REJECTED_INVALID_TRADE_DATA", "score": 0.0}
+        if (
+            not np.isfinite(returns).all()
+            or not np.isfinite(durations).all()
+            or (returns <= -1.0).any()
+            or (durations < 0.0).any()
+        ):
+            return {"status": "REJECTED_INVALID_TRADE_DATA", "score": 0.0}
         
         total_trades = len(trades)
         win_trades = returns[returns > 0]
@@ -120,7 +177,15 @@ class QuantBacktestEngine:
         # حساب السحب الرأسمالي الأقصى (Max Drawdown) بدقة على منحنى رأس المال
         equity = np.cumprod(1.0 + returns)
         cum_max = np.maximum.accumulate(equity)
+        if (
+            not np.isfinite(equity).all()
+            or not np.isfinite(cum_max).all()
+            or (cum_max <= 0.0).any()
+        ):
+            return {"status": "REJECTED_INVALID_EQUITY_CURVE", "score": 0.0}
         drawdowns = (equity - cum_max) / cum_max
+        if not np.isfinite(drawdowns).all():
+            return {"status": "REJECTED_INVALID_EQUITY_CURVE", "score": 0.0}
         max_dd = abs(drawdowns.min()) * 100.0 if len(drawdowns) > 0 else 0.0
         
         # حساب Sharpe & Sortino Ratios (Trade-based)
@@ -131,6 +196,13 @@ class QuantBacktestEngine:
         downside_std = downside_returns.std(ddof=1) if len(downside_returns) > 1 else std_dev
         sortino_ratio = (avg_trade / downside_std * np.sqrt(total_trades)) if downside_std > 0 else 0.0
         
+        final_metrics = (
+            win_rate, profit_factor, expectancy, max_dd, sharpe_ratio,
+            sortino_ratio, avg_trade, avg_duration,
+        )
+        if not all(math.isfinite(float(value)) for value in final_metrics):
+            return {"status": "REJECTED_INVALID_METRICS", "score": 0.0}
+
         return {
             "status": "SUCCESS",
             "total_trades": total_trades,
