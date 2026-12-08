@@ -803,6 +803,9 @@ class ShadowTradeManagerRuntime:
                 )
                 self._paper_history_persistence_ready = True
                 self._paper_history_persistence_error = None
+                # Metrics are constructed before the durable archive is
+                # attached; refresh them from the now-restored full history.
+                self.facade.metrics.refresh()
             except Exception as exc:
                 self._paper_history_persistence_ready = False
                 self._paper_history_persistence_error = (
@@ -923,6 +926,14 @@ class ShadowTradeManagerRuntime:
             "durable_state_error": (
                 self._paper_state_persistence_error
                 or self._paper_history_persistence_error
+            ),
+            "position_history_archive_ready": (
+                self._paper_history_persistence_ready
+                if self._paper_state_store_required
+                else None
+            ),
+            "position_history_record_count": len(
+                self.facade.history_service.repository.get_all_records()
             ),
             "active_position_count": len(positions),
             "position_symbols": len(expected_by_symbol),
