@@ -9,16 +9,21 @@ from core import render_egress_metrics
 
 
 class _Result:
-    def __init__(self, row=None):
+    def __init__(self, row=None, rows=None):
         self._row = row
+        self._rows = list(rows or [])
 
     def fetchone(self):
         return self._row
+
+    def fetchall(self):
+        return list(self._rows)
 
 
 class _Database:
     def __init__(self):
         self.row = None
+        self.history = {}
         self.schema_created = False
         self.commits = 0
 
@@ -41,6 +46,18 @@ class _Connection:
         if normalized.startswith("INSERT INTO PAPER_RUNTIME_STATE"):
             state_key, version, raw_payload = params
             self.database.row = (int(version), json.loads(raw_payload), str(state_key))
+            return _Result()
+        if normalized.startswith("SELECT PAYLOAD FROM PAPER_POSITION_HISTORY"):
+            state_key = str(params[0])
+            rows = [
+                (deepcopy(payload),)
+                for (key, _position_id), payload in sorted(self.database.history.items())
+                if key == state_key
+            ]
+            return _Result(rows=rows)
+        if normalized.startswith("INSERT INTO PAPER_POSITION_HISTORY"):
+            state_key, position_id, raw_payload = params
+            self.database.history[(str(state_key), str(position_id))] = json.loads(raw_payload)
             return _Result()
         raise AssertionError(f"Unexpected SQL: {normalized}")
 
@@ -174,6 +191,36 @@ def test_empty_runtime_state_load_commits_read_transaction():
     assert store.load() is None
     # One commit creates the table; a second closes the SELECT transaction.
     assert database.commits == commits_before_load + 2
+
+
+def test_postgres_paper_runtime_state_store_upserts_history_rows_independently():
+    database = _Database()
+    connect = lambda _url: _Connection(database)
+    store = PostgresPaperRuntimeStateStore(
+        "postgres://secret@example.invalid/db",
+        state_key="main-paper-service",
+        connect_factory=connect,
+    )
+    first_record = {
+        "position_id": "POS-1",
+        "symbol": "BTCUSDT",
+        "realized_pnl": 12.5,
+        "entry_context": {"trade_mode": "SCALP"},
+    }
+    second_record = {
+        "position_id": "POS-2",
+        "symbol": "ETHUSDT",
+        "realized_pnl": -3.0,
+    }
+
+    assert store.save_position_history_record(first_record) is True
+    assert store.save_position_history_record(second_record) is True
+    assert store.load_position_history() == [first_record, second_record]
+
+    updated = {**first_record, "realized_pnl": 15.0}
+    assert store.save_position_history_record(updated) is True
+    assert store.load_position_history() == [updated, second_record]
+    assert len(database.history) == 2
 
 
 def test_postgres_paper_runtime_state_store_rejects_non_finite_payload():
