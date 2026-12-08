@@ -1,10 +1,55 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+
+def _assert_finite_json(value: Any, path: str = "raw") -> None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} contains a non-finite number")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _assert_finite_json(item, f"{path}.{key}")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _assert_finite_json(item, f"{path}[{index}]")
+        return
+
+
+def _validate_history_item(item: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError("trade history record must be an object")
+    for field_name in ("trade_id", "symbol", "source", "side"):
+        if not str(item.get(field_name, "") or "").strip():
+            raise ValueError(f"{field_name} is required")
+    normalized = dict(item)
+    if str(normalized["side"]).upper() not in {"BUY", "SELL"}:
+        raise ValueError("side must be BUY or SELL")
+    for field_name in ("price", "quantity", "quote_quantity", "commission"):
+        raw_value = normalized.get(field_name, 0.0)
+        try:
+            value = float(raw_value or 0.0)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{field_name} must be finite and non-negative") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{field_name} must be finite and non-negative")
+        normalized[field_name] = value
+    raw = normalized.get("raw", {})
+    if not isinstance(raw, dict):
+        raise ValueError("raw trade payload must be an object")
+    _assert_finite_json(raw)
+    try:
+        json.dumps(normalized, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("trade history record is not strict JSON-safe") from exc
+    return normalized
 
 
 @dataclass(slots=True)
@@ -26,6 +71,12 @@ class TradeHistoryRecord:
     trade_time: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        normalized = _validate_history_item(asdict(self))
+        for field_name in ("price", "quantity", "quote_quantity", "commission"):
+            setattr(self, field_name, normalized[field_name])
+        self.side = str(self.side).upper()
+
 
 class TradeHistoryStore:
     """
@@ -44,13 +95,18 @@ class TradeHistoryStore:
             return []
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
+        except json.JSONDecodeError as exc:
+            raise ValueError("trade history file contains invalid JSON; refusing to overwrite it") from exc
         if isinstance(payload, dict) and isinstance(payload.get("trades"), list):
-            return payload["trades"]
-        if isinstance(payload, list):
-            return payload
-        return []
+            records = payload["trades"]
+        elif isinstance(payload, list):
+            records = payload
+        else:
+            raise ValueError("trade history file has an unsupported structure")
+        # Refuse to overwrite a partially corrupted history file. A caller can
+        # still inspect the file and restore it; upsert must not silently erase
+        # records merely because an invalid row was encountered.
+        return [_validate_history_item(record) for record in records]
 
     def _save(self, records: Iterable[dict[str, Any]]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -60,14 +116,16 @@ class TradeHistoryStore:
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "trades": list(records),
         }
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
         tmp.replace(self.path)
 
     def upsert(self, record: TradeHistoryRecord | dict[str, Any]) -> None:
         item = asdict(record) if isinstance(record, TradeHistoryRecord) else dict(record)
-        trade_id = str(item.get("trade_id", ""))
-        if not trade_id:
-            raise ValueError("trade_id is required")
+        item = _validate_history_item(item)
+        trade_id = str(item["trade_id"])
 
         records = self._load()
         for index, existing in enumerate(records):
