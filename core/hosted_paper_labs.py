@@ -582,19 +582,55 @@ class _VenueLab:
     def _btc_crash_state(self, now: float) -> tuple[bool, bool, float | None]:
         """Return (context_ready, crashing, drop_percent) from this venue's BTC feed."""
         rows = self.stream.get_kline_history("BTCUSDT", "1h", 60)
-        closed = rows[:-1] if len(rows) > 1 else rows
-        if len(closed) < 3 or not rows:
+        if not rows:
             return False, False, None
         try:
+            current_time = float(now)
             received = float(rows[-1].get("received_at") or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, AttributeError):
             return False, False, None
-        if received <= 0.0 or max(0.0, float(now) - received) > 180.0:
+        if (
+            not math.isfinite(current_time)
+            or current_time <= 0.0
+            or not math.isfinite(received)
+            or received <= 0.0
+            or max(0.0, current_time - received) > 180.0
+        ):
             return False, False, None
-        recent_high = max(float(row.get("close") or 0.0) for row in closed[-3:])
-        current = float(closed[-1].get("close") or 0.0)
-        if recent_high <= 0.0 or current <= 0.0:
+
+        now_ms = current_time * 1000.0
+        closed: list[Mapping[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            # Explicit exchange confirmation takes precedence over row order.
+            # This also removes stale unconfirmed candles left behind after a
+            # WebSocket reconnect missed their final confirmation event.
+            if (
+                ("is_closed" in row and not isinstance(row.get("is_closed"), bool))
+                or row.get("is_closed") is False
+            ):
+                continue
+            try:
+                close_time = float(row.get("close_time"))
+                close_price = float(row.get("close"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if (
+                not math.isfinite(close_time)
+                or close_time <= 0.0
+                or close_time >= now_ms
+                or not math.isfinite(close_price)
+                or close_price <= 0.0
+            ):
+                continue
+            closed.append(row)
+
+        if len(closed) < 3:
             return False, False, None
+        recent = closed[-3:]
+        recent_high = max(float(row["close"]) for row in recent)
+        current = float(recent[-1]["close"])
         drop_percent = (current - recent_high) / recent_high * 100.0
         return True, drop_percent <= -3.0, drop_percent
 
