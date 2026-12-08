@@ -329,6 +329,38 @@ def test_render_blocks_when_durable_position_history_and_local_archive_are_absen
     assert len(second.execution_adapter.orders) == orders_before
 
 
+def test_render_restart_backfills_recent_closed_position_missing_from_history_table(
+    tmp_path: Path,
+    monkeypatch,
+):
+    store = _MemoryPaperStateStore()
+    first = build_runtime(tmp_path / "first-instance", paper_state_store=store)
+    first.update_market("ETHUSDT", price=100.0, **MARKET)
+
+    btc = first.open_position("BTCUSDT", 100.0, 96.0)
+    eth = first.open_position("ETHUSDT", 100.0, 96.0)
+    assert btc is not None
+    assert eth is not None
+
+    closed_btc = first.facade.close_position(btc.position_id, 110.0)
+    closed_eth = first.facade.close_position(eth.position_id, 110.0)
+    assert closed_btc is not None
+    assert closed_eth is not None
+    assert len(store.history) == 2
+
+    # Simulate the narrow crash window: the 40-day combined position snapshot
+    # committed, but the second independent archive insert did not survive.
+    store.history.pop(eth.position_id)
+    monkeypatch.setenv("RENDER_SERVICE_ID", "srv-paper-history-backfill")
+
+    restored = build_runtime(tmp_path / "fresh-render-instance", paper_state_store=store)
+
+    assert restored._paper_history_persistence_ready is True
+    assert set(store.history) == {btc.position_id, eth.position_id}
+    assert restored.facade.metrics.get_metrics().total_positions == 2
+    assert restored.last_paper_state_reconciliation["ready_for_entry"] is True
+
+
 def test_position_history_database_write_failure_blocks_following_entries(tmp_path: Path):
     store = _MemoryPaperStateStore()
     runtime = build_runtime(tmp_path, paper_state_store=store)
