@@ -56,10 +56,18 @@ class ProtectionRequest:
 class BinanceSpotProtection:
     """Small, deterministic wrapper around Binance Spot OCO protection."""
 
-    def __init__(self, client: BinanceProtectionClient) -> None:
+    def __init__(
+        self,
+        client: BinanceProtectionClient,
+        *,
+        live_orders_enabled: bool = False,
+    ) -> None:
         self._client = client
+        self.live_orders_enabled = bool(live_orders_enabled)
 
     def place_sell_protection(self, request: ProtectionRequest) -> dict[str, Any]:
+        if not self.live_orders_enabled:
+            raise RuntimeError("Binance protection order submission is disabled by default")
         request.validate()
         # Keep the exact exchange operation here and nowhere in strategy code.
         return self._client.create_oco_order(
@@ -76,6 +84,8 @@ class BinanceSpotProtection:
         return list(self._client.get_open_orders(symbol=symbol.upper()))
 
     def cancel_order(self, symbol: str, order_id: Any) -> dict[str, Any]:
+        if not self.live_orders_enabled:
+            raise RuntimeError("Binance protection order cancellation is disabled by default")
         return self._client.cancel_order(symbol=symbol.upper(), orderId=order_id)
 
     @staticmethod
