@@ -293,7 +293,8 @@ class ShadowTradeManagerRuntime:
                  account_connection: Optional[AccountConnection] = None,
                  correlation_provider: Any = None,
                  position_repository: Optional[PositionRepository] = None,
-                 paper_state_store: Any = None) -> None:
+                 paper_state_store: Any = None,
+                 paper_state_store_enabled: bool = True) -> None:
         self.market = ShadowMarketState(); self.persistence_dir = persistence_dir
 
         if account_connection is not None:
@@ -355,9 +356,10 @@ class ShadowTradeManagerRuntime:
             brain_market_regime_provider=self._brain_market_regime,
         )
         self.paper_state_store = paper_state_store
+        self._paper_state_store_enabled = bool(paper_state_store_enabled)
         self._paper_state_store_required = False
         self._paper_state_persistence_ready = True
-        self._paper_state_bootstrap_complete = False
+        self._paper_state_bootstrap_complete = not self._paper_state_store_enabled
         self._paper_state_persistence_error: Optional[str] = None
         self._paper_state_fingerprint_value: Optional[str] = None
         self._paper_state_repository_hooks_installed = False
@@ -521,6 +523,15 @@ class ShadowTradeManagerRuntime:
 
     def _initialize_paper_state_store(self) -> None:
         if self._paper_state_bootstrap_complete:
+            return
+        if not self._paper_state_store_enabled:
+            # Embedded per-venue labs have their own isolated PostgresPaperLabState
+            # store and must never attach to the parent Render service's MAIN key.
+            self._paper_state_store_required = False
+            self._paper_state_persistence_ready = True
+            self._paper_state_persistence_error = None
+            self._paper_state_bootstrap_complete = True
+            self.reconcile_paper_state()
             return
         store = self.paper_state_store
         if store is None:
