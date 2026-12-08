@@ -82,10 +82,7 @@ class CoreRiskGateway:
             )
             open_positions = int(getattr(portfolio, "open_positions", 0) or 0)
             if correlation_enabled:
-                if self.correlation_provider is None:
-                    if open_positions > 0:
-                        correlation_unavailable_reason = "CORRELATION_PROVIDER_NOT_WIRED"
-                else:
+                if self.correlation_provider is not None:
                     raw_correlation = self.correlation_provider.get_score(request.symbol)
                     if raw_correlation is None:
                         if open_positions > 0:
