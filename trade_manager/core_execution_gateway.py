@@ -79,6 +79,8 @@ class CoreExecutionGateway(ExecutionGateway):
                 raise ValueError("Live execution adapter exchange does not match the execution profile")
             if isinstance(adapter, PaperExecutionAdapter):
                 raise ValueError("Live execution cannot use PaperExecutionAdapter")
+            if getattr(adapter, "live_orders_enabled", False) is not True:
+                raise ValueError("Live execution adapter must explicitly enable live order mutations")
         else:
             raise ValueError("CoreExecutionGateway does not support BACKTEST execution")
 
