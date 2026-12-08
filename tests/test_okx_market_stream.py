@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from core.okx_market_stream import OKXMarketStream
 
@@ -210,3 +211,49 @@ def test_okx_stream_rejects_nonfinite_ticker_volume_and_kline_turnover():
 
     assert stream.get_latest_ticker("BTCUSDT") is None
     assert stream.get_latest_kline("BTCUSDT", "5m") is None
+
+def test_okx_event_health_requires_valid_market_data_not_control_or_error_frames():
+    stream = OKXMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._set_connection_state("public", True)
+    stream._set_connection_state("business", True)
+
+    stream._consume_message("pong")
+    stream._consume_message(json.dumps({"event": "subscribe", "code": "0"}))
+    stream._consume_message(json.dumps({
+        "event": "error", "code": "60012", "msg": "invalid request"
+    }))
+    stream._consume_message(json.dumps({
+        "arg": {"channel": "tickers", "instId": "ETH-USDT"},
+        "data": [{
+            "last": "100", "bidPx": "99", "askPx": "101",
+            "open24h": "99", "vol24h": "10", "volCcy24h": "1000",
+            "high24h": "102", "low24h": "98",
+        }],
+    }))
+    stream._consume_message(json.dumps({
+        "arg": {"channel": "tickers", "instId": "BTC-USDT"},
+        "data": [{
+            "last": "NaN", "bidPx": "99", "askPx": "101",
+            "open24h": "99", "vol24h": "10", "volCcy24h": "1000",
+            "high24h": "102", "low24h": "98",
+        }],
+    }))
+
+    before = stream.snapshot()
+    assert before["events_total"] == 0
+    assert before["last_event_age_seconds"] is None
+    assert before["event_stream_healthy"] is False
+
+    stream._consume_message(json.dumps({
+        "arg": {"channel": "tickers", "instId": "BTC-USDT"},
+        "data": [{
+            "last": "100", "bidPx": "99", "askPx": "101",
+            "open24h": "99", "vol24h": "10", "volCcy24h": "1000",
+            "high24h": "102", "low24h": "98",
+        }],
+    }))
+    after = stream.snapshot(now=time.time() + 1.0)
+    assert after["events_total"] == 1
+    assert after["last_event_age_seconds"] is not None
+    assert after["event_stream_healthy"] is True
+
