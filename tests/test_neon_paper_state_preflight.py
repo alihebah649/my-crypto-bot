@@ -4,7 +4,12 @@ import time
 
 import pytest
 
-from scripts.neon_paper_state_preflight import _closed_positions, _state_key, run_preflight
+from scripts.neon_paper_state_preflight import (
+    _closed_positions,
+    _state_key,
+    _validate_history_rows,
+    run_preflight,
+)
 
 
 def test_state_key_matches_runtime_precedence(monkeypatch):
@@ -48,3 +53,55 @@ def test_preflight_does_not_attempt_connection_without_database_url(monkeypatch)
     assert code == 3
     assert report["reason"] == "DATABASE_URL_NOT_CONFIGURED"
     assert report["read_only"] is True
+
+
+class _FakeCursor:
+    def __init__(self, rows, batch_sizes=None):
+        self.rows = list(rows)
+        self.batch_sizes = batch_sizes if batch_sizes is not None else []
+
+    def fetchmany(self, size):
+        self.batch_sizes.append(size)
+        batch, self.rows = self.rows[:size], self.rows[size:]
+        return batch
+
+
+class _FakeRecord:
+    def __init__(self, **values):
+        self.position_id = values["position_id"]
+
+
+def test_history_validation_reads_in_bounded_batches_and_tracks_only_recent_ids():
+    cursor = _FakeCursor(
+        [
+            ("a", {"position_id": "a"}),
+            ("b", {"position_id": "b"}),
+            ("c", {"position_id": "c"}),
+        ]
+    )
+    actual_count, missing = _validate_history_rows(
+        cursor,
+        {"b", "missing"},
+        _FakeRecord,
+        batch_size=2,
+    )
+    assert actual_count == 3
+    assert missing == ["missing"]
+    assert cursor.batch_sizes == [2, 2, 2]
+
+
+def test_history_validation_rejects_identity_mismatch():
+    cursor = _FakeCursor([("row-id", {"position_id": "different"})])
+    with pytest.raises(ValueError, match="identity mismatch"):
+        _validate_history_rows(cursor, set(), _FakeRecord, batch_size=1)
+
+
+def test_history_validation_rejects_duplicate_ordered_identity():
+    cursor = _FakeCursor(
+        [
+            ("duplicate", {"position_id": "duplicate"}),
+            ("duplicate", {"position_id": "duplicate"}),
+        ]
+    )
+    with pytest.raises(ValueError, match="duplicate history identity"):
+        _validate_history_rows(cursor, set(), _FakeRecord, batch_size=1)
