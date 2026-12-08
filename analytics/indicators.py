@@ -31,18 +31,29 @@ class QuantIndicators:
         return numeric
 
     @staticmethod
+    def _validate_result(series: pd.Series, name: str, *, allow_warmup_nan: bool = False) -> pd.Series:
+        values = np.asarray(series, dtype=float)
+        if allow_warmup_nan:
+            values = values[~np.isnan(values)]
+        if not np.isfinite(values).all():
+            raise ValueError(f"{name} calculation produced a non-finite result")
+        return series
+
+    @staticmethod
     def calculate_ema(series: pd.Series, period: int) -> pd.Series:
         """حساب الـ EMA الحقيقي المماثل للمنصات (يبدأ بـ SMA ثم ينتقل للتنعيم المتوازن)"""
         period = QuantIndicators._validate_period(period)
         series = QuantIndicators._finite_series(series, "EMA")
-        return series.ewm(span=period, adjust=False).mean()
+        result = series.ewm(span=period, adjust=False).mean()
+        return QuantIndicators._validate_result(result, "EMA")
 
     @staticmethod
     def calculate_sma(series: pd.Series, period: int) -> pd.Series:
         """حساب المتوسط المتحرك البسيط"""
         period = QuantIndicators._validate_period(period)
         series = QuantIndicators._finite_series(series, "SMA")
-        return series.rolling(window=period).mean()
+        result = series.rolling(window=period).mean()
+        return QuantIndicators._validate_result(result, "SMA", allow_warmup_nan=True)
 
     # ---------------------------------------------------------
     # 2. Momentum Filters (مرشحات الزخم)
@@ -69,7 +80,8 @@ class QuantIndicators:
         # and a flat series remains neutral at 50.
         rsi = rsi.mask((avg_loss == 0.0) & (avg_gain > 0.0), 100.0)
         rsi = rsi.mask((avg_gain == 0.0) & (avg_loss > 0.0), 0.0)
-        return rsi.fillna(50.0)
+        result = rsi.fillna(50.0)
+        return QuantIndicators._validate_result(result, "RSI")
 
     @staticmethod
     def calculate_adx(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
@@ -111,11 +123,14 @@ class QuantIndicators:
         dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
         adx = pd.Series(dx).ewm(alpha=1/period, adjust=False).mean()
         
-        return pd.DataFrame({
+        result = pd.DataFrame({
             "ADX": adx.fillna(0.0),
             "Plus_DI": plus_di.fillna(0.0),
             "Minus_DI": minus_di.fillna(0.0)
         }, index=df.index)
+        for column in result.columns:
+            QuantIndicators._validate_result(result[column], f"ADX {column}")
+        return result
 
     # ---------------------------------------------------------
     # 3. Volatility Filters (مرشحات التقلب)
@@ -141,7 +156,7 @@ class QuantIndicators:
         tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
         
         atr = tr.ewm(alpha=1/period, adjust=False).mean()
-        return atr
+        return QuantIndicators._validate_result(atr, "ATR")
 
     # ---------------------------------------------------------
     # 4. Volume Filters (مرشحات السيولة)
@@ -155,4 +170,5 @@ class QuantIndicators:
             raise ValueError("relative volume input must be non-negative")
         avg_volume = volume_series.rolling(window=period).mean()
         rvol = volume_series / avg_volume.replace(0, np.nan)
-        return rvol.fillna(1.0)
+        result = rvol.fillna(1.0)
+        return QuantIndicators._validate_result(result, "relative volume")
