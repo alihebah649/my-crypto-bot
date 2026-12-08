@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,8 +15,31 @@ from trade_manager.shadow_integration import ShadowTradeManagerRuntime
 MARKET = dict(bid=99.99, ask=100.01, spread_percent=0.02, atr=2.0, volume_usdt=1_000_000.0, volatility=0.02, ema100=90.0)
 
 
-def build_runtime(path: Path) -> ShadowTradeManagerRuntime:
-    runtime = ShadowTradeManagerRuntime(initial_cash=1000.0, fee_rate=0.001, persistence_dir=str(path))
+class _MemoryPaperStateStore:
+    def __init__(self):
+        self.payload = None
+        self.last_error = None
+        self.fail_saves = False
+
+    def load(self):
+        return deepcopy(self.payload)
+
+    def save(self, payload):
+        if self.fail_saves:
+            self.last_error = "forced Neon write failure"
+            return False
+        self.payload = deepcopy(dict(payload))
+        self.last_error = None
+        return True
+
+
+def build_runtime(path: Path, paper_state_store=None) -> ShadowTradeManagerRuntime:
+    runtime = ShadowTradeManagerRuntime(
+        initial_cash=1000.0,
+        fee_rate=0.001,
+        persistence_dir=str(path),
+        paper_state_store=paper_state_store,
+    )
     runtime.update_market("BTCUSDT", price=100.0, **MARKET)
     return runtime
 
@@ -127,3 +151,61 @@ def test_restart_blocks_new_entry_when_paper_asset_has_no_active_position(tmp_pa
     assert runtime2.last_entry_diagnostics["ETHUSDT"]["result"] == (
         "REJECTED_PAPER_STATE_RECONCILIATION"
     )
+
+
+
+def test_neon_runtime_snapshot_restores_positions_and_paper_assets_to_new_instance(tmp_path: Path):
+    store = _MemoryPaperStateStore()
+    runtime1 = build_runtime(tmp_path / "service-one", paper_state_store=store)
+    position = runtime1.open_position("BTCUSDT", 100.0, 96.0)
+
+    assert position is not None
+    assert store.payload is not None
+    saved_positions = store.payload["position_state"]["positions"]
+    assert any(row["position_id"] == position.position_id for row in saved_positions)
+    assert store.payload["paper_account_state"]["assets"]["BTCUSDT"] == pytest.approx(
+        position.quantity
+    )
+
+    runtime2 = build_runtime(tmp_path / "service-two", paper_state_store=store)
+    restored = runtime2.repository.get(position.position_id)
+
+    assert restored is not None
+    assert restored.status is PositionStatus.OPEN
+    assert runtime2.execution_adapter.balance.assets["BTCUSDT"] == pytest.approx(
+        restored.quantity
+    )
+    assert runtime2.last_paper_state_reconciliation["durable_state_backend"] == (
+        "NEON_POSTGRES"
+    )
+    assert runtime2.last_paper_state_reconciliation["ready_for_entry"] is True
+
+    runtime2.execution_adapter.market_prices["BTCUSDT"] = 110.0
+    closed = runtime2.facade.close_position(restored.position_id, 110.0)
+
+    assert closed is not None
+    assert closed.status is PositionStatus.CLOSED
+    persisted = store.load()
+    assert persisted["paper_account_state"]["assets"]["BTCUSDT"] == pytest.approx(0.0)
+    restored_closed = next(
+        row for row in persisted["position_state"]["positions"]
+        if row["position_id"] == position.position_id
+    )
+    assert restored_closed["status"]["__enum__"] == "PositionStatus:CLOSED"
+
+
+def test_neon_write_failure_blocks_new_paper_entries(tmp_path: Path):
+    store = _MemoryPaperStateStore()
+    store.fail_saves = True
+    runtime = build_runtime(tmp_path, paper_state_store=store)
+
+    assert runtime.last_paper_state_reconciliation["ready_for_entry"] is False
+    orders_before = len(runtime.execution_adapter.orders)
+
+    result = runtime.open_position("BTCUSDT", 100.0, 96.0)
+
+    assert result is None
+    assert len(runtime.execution_adapter.orders) == orders_before
+    trace = runtime.last_entry_diagnostics["BTCUSDT"]
+    assert trace["result"] == "REJECTED_PAPER_STATE_DURABILITY"
+    assert trace["risk_reason"] == "PAPER_STATE_DURABILITY_UNAVAILABLE"
