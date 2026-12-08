@@ -303,10 +303,27 @@ class PositionHistoryService:
             raise ValueError("only CLOSED positions can be archived")
         closed_at = position.closed_at or time.time()
         cost = position.entry_price * position.quantity
+        exit_metadata = (
+            dict(position.exit_metadata)
+            if isinstance(position.exit_metadata, dict) else {}
+        )
+        exit_price = float(position.current_price)
+        if exit_metadata.get("exit_fill_history_complete") is True:
+            try:
+                weighted_exit = float(exit_metadata["weighted_average_exit_price"])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    "complete exit fill history requires a finite weighted average exit price"
+                ) from exc
+            if not math.isfinite(weighted_exit) or weighted_exit <= 0:
+                raise ValueError(
+                    "complete exit fill history requires a finite positive weighted average exit price"
+                )
+            exit_price = weighted_exit
         record = PositionHistoryRecord(
             position_id=position.position_id, symbol=position.symbol, side=position.side.name,
             quantity=position.quantity, entry_price=position.entry_price,
-            exit_price=position.current_price, stop_loss=position.stop_loss,
+            exit_price=exit_price, stop_loss=position.stop_loss,
             take_profit=position.take_profit, highest_price=position.highest_price,
             lowest_price=position.lowest_price, max_profit_percent=position.max_profit_percent,
             max_drawdown_percent=position.max_drawdown_percent, opened_at=position.opened_at,
