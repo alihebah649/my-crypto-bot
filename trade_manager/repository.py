@@ -248,10 +248,21 @@ class PositionRepository:
                 payload = json.load(handle)
             if payload.get("version") != 1:
                 raise ValueError("unsupported position state version")
+            if not isinstance(payload, dict):
+                raise ValueError("position state snapshot must be an object")
+            raw_positions = payload.get("positions", [])
+            if not isinstance(raw_positions, list):
+                raise ValueError("position state positions must be a list")
             restored: Dict[str, Position] = {}
-            for raw in payload.get("positions", []):
+            for raw in raw_positions:
+                if not isinstance(raw, dict):
+                    raise ValueError("position snapshot entries must be objects")
                 data = _decode(raw)
                 position = Position(**data)
+                if position.position_id in restored:
+                    raise ValueError(
+                        f"duplicate position id in local snapshot: {position.position_id}"
+                    )
                 restored[position.position_id] = position
             self._positions = restored
         except Exception as exc:
