@@ -105,7 +105,7 @@ def _request_json(path: str, params: dict[str, Any], *, attempts: int = 3) -> An
                         f"Binance HTTP {exc.code} for {path}: {body}"
                     ) from exc
 
-                if attempt >= retry_count:
+                if attempt >= host_attempts:
                     break
                 retry_after = exc.headers.get("Retry-After")
                 try:
@@ -118,7 +118,7 @@ def _request_json(path: str, params: dict[str, Any], *, attempts: int = 3) -> An
                 time.sleep(delay + random.uniform(0.0, 1.0))
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
                 last_error = host_error = exc
-                if attempt >= retry_count:
+                if attempt >= host_attempts:
                     break
                 time.sleep(min(5.0 * attempt, 15.0))
 
