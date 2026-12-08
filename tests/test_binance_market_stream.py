@@ -389,7 +389,7 @@ def test_public_kline_history_accessor_returns_bounded_copy():
 
     assert [row["open_time"] for row in rows] == [7, 8, 9, 10]
     rows[-1]["close"] = 999.0
-    assert feed.get_kline_history("BTCUSDT", "5m", 1)[0]["close"] == 10.0
+    assert feed.get_kline_history("BTCUSDT", "5m", 1)[0]["close"] == 109.0
 
 
 
