@@ -6,6 +6,7 @@ MTF snapshot and never mutates strategy, risk, position, or execution state.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Mapping
 
 
@@ -86,9 +87,20 @@ def derive_market_regime(strategy: Mapping[str, Any], *, btc_crashing: bool = Fa
             local_reversal=local_reversal,
         )
 
-    bull = float(strategy.get("mtf_weighted_bull", 0.0) or 0.0)
-    bear = float(strategy.get("mtf_weighted_bear", 0.0) or 0.0)
-    net = float(strategy.get("mtf_net", bull - bear) or 0.0)
+    try:
+        bull = float(strategy.get("mtf_weighted_bull", 0.0) or 0.0)
+        bear = float(strategy.get("mtf_weighted_bear", 0.0) or 0.0)
+        net = float(strategy.get("mtf_net", bull - bear) or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        bull = bear = net = float("nan")
+    if not all(math.isfinite(value) for value in (bull, bear, net)):
+        return BrainMarketRegime(
+            regime="TRANSITION", strength=0.0,
+            reason="NON_FINITE_MTF_INPUT",
+            higher_timeframe_bearish=higher_bearish,
+            higher_timeframe_bullish=higher_bullish,
+            local_reversal=local_reversal,
+        )
 
     if net > 0:
         regime = "BULL"
@@ -134,8 +146,13 @@ def derive_market_breadth(
         if not isinstance(strategy, Mapping):
             continue
         bias = _norm(strategy.get("mtf_bias"))
-        bull = float(strategy.get("mtf_weighted_bull", 0.0) or 0.0)
-        bear = float(strategy.get("mtf_weighted_bear", 0.0) or 0.0)
+        try:
+            bull = float(strategy.get("mtf_weighted_bull", 0.0) or 0.0)
+            bear = float(strategy.get("mtf_weighted_bear", 0.0) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(bull) or not math.isfinite(bear) or bull < 0 or bear < 0:
+            continue
         if bias in {"BULLISH", "BEARISH"} or bull > 0 or bear > 0:
             available += 1
         if bias == "BULLISH":
@@ -144,6 +161,14 @@ def derive_market_breadth(
             bearish_symbols += 1
         weighted_bull += bull
         weighted_bear += bear
+        if not math.isfinite(weighted_bull) or not math.isfinite(weighted_bear):
+            return BrainMarketRegime(
+                regime="TRANSITION", strength=0.0,
+                reason="NON_FINITE_MARKET_BREADTH",
+                higher_timeframe_bearish=False,
+                higher_timeframe_bullish=False,
+                local_reversal=False,
+            )
 
     if available == 0:
         return BrainMarketRegime(
