@@ -158,7 +158,7 @@ class PositionController:
                 position.quantity = current_quantity - executed_qty
                 position.current_price = exit_price
                 partial_records = list(prior_exit_metadata.get("partial_exit_records", []))
-                partial_records.append({
+                partial_fill_record = {
                     "quantity": executed_qty,
                     "price": exit_price,
                     "gross_pnl": partial_gross,
@@ -166,7 +166,15 @@ class PositionController:
                     "commission_estimated": commission_estimated or commission == 0.0,
                     "closed_at": time.time(),
                     "order_id": outcome.exchange_order_id,
-                })
+                }
+                partial_records.append(partial_fill_record)
+                raw_fill_records = prior_exit_metadata.get("exit_fill_records")
+                if not isinstance(raw_fill_records, list):
+                    raw_fill_records = prior_exit_metadata.get("partial_exit_records", [])
+                exit_fill_records = (
+                    list(raw_fill_records) if isinstance(raw_fill_records, list) else []
+                )
+                exit_fill_records.append(dict(partial_fill_record))
                 position.exit_metadata = {
                     **prior_exit_metadata,
                     "partial_exit_quantity": executed_qty,
@@ -174,6 +182,8 @@ class PositionController:
                     "partial_exit_time": time.time(),
                     "execution_order_id": outcome.exchange_order_id,
                     "partial_exit_records": partial_records,
+                    "exit_fill_records": exit_fill_records,
+                    "exit_fill_history_complete": True,
                     "original_quantity": original_total_qty,
                     "cumulative_closed_quantity": cumulative_closed_qty + executed_qty,
                 }
@@ -202,6 +212,77 @@ class PositionController:
                 entry_fee, final_exit_fee, gross_total, exit_fee_total, fees_total, realized_total,
             )):
                 return None
+
+            raw_fill_records = prior_exit_metadata.get("exit_fill_records")
+            if not isinstance(raw_fill_records, list):
+                raw_fill_records = prior_exit_metadata.get("partial_exit_records", [])
+            exit_fill_records = (
+                list(raw_fill_records) if isinstance(raw_fill_records, list) else []
+            )
+            exit_fill_records.append({
+                "quantity": executed_qty,
+                "price": exit_price,
+                "gross_pnl": result.gross_pnl,
+                "commission": final_exit_fee,
+                "commission_estimated": commission_estimated or commission == 0.0,
+                "closed_at": time.time(),
+                "order_id": outcome.exchange_order_id,
+            })
+            # Keep the last execution price in exit_price; separately record
+            # a weighted trade-level price only when every fill reconciles.
+            exit_fill_history_complete = False
+            weighted_average_exit_price = None
+            try:
+                numeric_fills = []
+                for fill in exit_fill_records:
+                    if not isinstance(fill, dict):
+                        raise ValueError("invalid exit fill record")
+                    values = {
+                        "quantity": float(fill["quantity"]),
+                        "price": float(fill["price"]),
+                        "gross_pnl": float(fill["gross_pnl"]),
+                        "commission": float(fill["commission"]),
+                    }
+                    if (
+                        not all(math.isfinite(value) for value in values.values())
+                        or values["quantity"] <= 0
+                        or values["price"] <= 0
+                        or values["commission"] < 0
+                    ):
+                        raise ValueError("invalid numeric exit fill record")
+                    numeric_fills.append(values)
+                recorded_fill_quantity = math.fsum(fill["quantity"] for fill in numeric_fills)
+                recorded_fill_gross = math.fsum(fill["gross_pnl"] for fill in numeric_fills)
+                recorded_fill_fees = math.fsum(fill["commission"] for fill in numeric_fills)
+                recorded_weighted_exit = (
+                    math.fsum(
+                        fill["quantity"] * fill["price"] for fill in numeric_fills
+                    ) / recorded_fill_quantity
+                    if recorded_fill_quantity > 0 else math.nan
+                )
+                exit_fill_history_complete = (
+                    math.isfinite(recorded_fill_quantity)
+                    and math.isfinite(recorded_fill_gross)
+                    and math.isfinite(recorded_fill_fees)
+                    and math.isfinite(recorded_weighted_exit)
+                    and math.isclose(
+                        recorded_fill_quantity, original_total_qty,
+                        rel_tol=1e-9, abs_tol=1e-8,
+                    )
+                    and math.isclose(
+                        recorded_fill_gross, gross_total,
+                        rel_tol=1e-9, abs_tol=1e-8,
+                    )
+                    and math.isclose(
+                        recorded_fill_fees, exit_fee_total,
+                        rel_tol=1e-9, abs_tol=1e-8,
+                    )
+                )
+                if exit_fill_history_complete:
+                    weighted_average_exit_price = recorded_weighted_exit
+            except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+                exit_fill_history_complete = False
+                weighted_average_exit_price = None
 
             reason_map={PositionExitReason.STOP_LOSS:PositionCloseReason.STOP_LOSS,PositionExitReason.TAKE_PROFIT:PositionCloseReason.TAKE_PROFIT,
                         PositionExitReason.TRAILING_STOP:PositionCloseReason.TRAILING_STOP,PositionExitReason.BREAK_EVEN:PositionCloseReason.BREAK_EVEN,
@@ -240,6 +321,9 @@ class PositionController:
                 "commission": commission,
                 "commission_estimated": commission_estimated or commission == 0.0,
                 "cumulative_closed_quantity": cumulative_closed_qty + executed_qty,
+                "exit_fill_records": exit_fill_records,
+                "exit_fill_history_complete": exit_fill_history_complete,
+                "weighted_average_exit_price": weighted_average_exit_price,
                 "max_profit_percent": position.max_profit_percent,
                 "max_drawdown_percent": position.max_drawdown_percent,
             }
