@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 from typing import Dict, Any, Optional, List  # 3) تم إضافة List لضمان النوع الصارم Typed بالكامل
 
 from core.models import (
@@ -27,9 +28,22 @@ class RiskEngine:
         exposure_buffer: float = 0.005,  # هامش أمان بنسبة 0.5% لتفادي فروقات الكسور
         max_open_trades: int = 10,
     ):
-        self.max_portfolio_exposure = max_portfolio_exposure
-        self.exposure_buffer = exposure_buffer
-        self.max_open_trades = max_open_trades
+        try:
+            max_exposure = float(max_portfolio_exposure)
+            exposure_buffer_value = float(exposure_buffer)
+            max_open = int(max_open_trades)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("RiskEngine configuration must be finite and valid") from exc
+        if (
+            not math.isfinite(max_exposure) or max_exposure <= 0
+            or not math.isfinite(exposure_buffer_value)
+            or exposure_buffer_value < 0 or exposure_buffer_value >= max_exposure
+            or max_open <= 0
+        ):
+            raise ValueError("RiskEngine configuration must be finite and valid")
+        self.max_portfolio_exposure = max_exposure
+        self.exposure_buffer = exposure_buffer_value
+        self.max_open_trades = max_open
 
     # ==========================================================
     # التحقق من عدد الصفقات المفتوحة
@@ -211,7 +225,74 @@ class RiskEngine:
         recovery_engine: Optional[Any] = None,
     ) -> RiskDecision:
         
-        # صمامات الأمان وحماية البيانات المدخلة (Sanity & Integrity Checks)
+        # Fail closed on non-numeric and non-finite account/risk inputs before
+        # any comparisons or sizing arithmetic are allowed to run.
+        numeric_inputs = {
+            "equity": equity,
+            "free_balance": free_balance,
+            "confidence": confidence,
+            "volatility": volatility,
+            "current_market_value_exposure": current_market_value_exposure,
+            "atr_percent": atr_percent,
+            "min_notional": min_notional,
+        }
+        normalized = {}
+        for name, raw_value in numeric_inputs.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError):
+                return RiskDecision(
+                    allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                    reason_code="ERR_INVALID_NUMERIC_INPUT",
+                )
+            if not math.isfinite(value):
+                return RiskDecision(
+                    allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                    reason_code="ERR_INVALID_NUMERIC_INPUT",
+                )
+            normalized[name] = value
+        equity = normalized["equity"]
+        free_balance = normalized["free_balance"]
+        confidence = normalized["confidence"]
+        volatility = normalized["volatility"]
+        current_market_value_exposure = normalized["current_market_value_exposure"]
+        atr_percent = normalized["atr_percent"]
+        min_notional = normalized["min_notional"]
+
+        try:
+            open_positions = int(open_positions)
+        except (TypeError, ValueError, OverflowError):
+            return RiskDecision(
+                allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                reason_code="ERR_INVALID_OPEN_POSITION_COUNT",
+            )
+        if open_positions < 0:
+            return RiskDecision(
+                allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                reason_code="ERR_INVALID_OPEN_POSITION_COUNT",
+            )
+
+        if not isinstance(market_regime, dict):
+            return RiskDecision(
+                allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                reason_code="ERR_INVALID_MARKET_REGIME",
+            )
+        for key in ("adx", "trend_score", "btc_dominance", "usdt_dominance", "fear_and_greed"):
+            if key not in market_regime:
+                continue
+            try:
+                regime_value = float(market_regime[key])
+            except (TypeError, ValueError, OverflowError):
+                return RiskDecision(
+                    allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                    reason_code="ERR_INVALID_MARKET_REGIME",
+                )
+            if not math.isfinite(regime_value):
+                return RiskDecision(
+                    allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                    reason_code="ERR_INVALID_MARKET_REGIME",
+                )
+
         if equity <= 0:
             return RiskDecision(allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH, reason_code="ERR_INVALID_EQUITY")
         if free_balance <= 0:
@@ -220,9 +301,9 @@ class RiskEngine:
             return RiskDecision(allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH, reason_code="ERR_INVALID_CONFIDENCE")
         if atr_percent < 0:
             return RiskDecision(allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH, reason_code="ERR_INVALID_ATR_PERCENT")
-        if volatility > 1.0 or volatility < 0: 
+        if volatility > 1.0 or volatility < 0:
             return RiskDecision(allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH, reason_code="ERR_INVALID_VOLATILITY")
-        if current_market_value_exposure < 0: 
+        if current_market_value_exposure < 0:
             return RiskDecision(allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH, reason_code="ERR_INVALID_EXPOSURE")
         if min_notional <= 0:
             return RiskDecision(allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH, reason_code="ERR_INVALID_MIN_NOTIONAL")
@@ -264,6 +345,11 @@ class RiskEngine:
 
         # تطبيق الحدود القصوى الديناميكية بناءً على الـ Equity ومستوى المخاطرة
         max_allowed_size = equity * self.get_dynamic_max_position_size(risk_level)
+        if not math.isfinite(position_size) or not math.isfinite(max_allowed_size):
+            return RiskDecision(
+                allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                reason_code="ERR_INVALID_POSITION_SIZE",
+            )
         if position_size > max_allowed_size:
             position_size = max_allowed_size
 
@@ -283,7 +369,12 @@ class RiskEngine:
         # فحص التعرض الإجمالي القائم على الـ Market Value الفعلي للمحفظة مع هامش الأمان
         total_exposure = current_market_value_exposure + position_size
         safe_exposure_limit = equity * (self.max_portfolio_exposure - self.exposure_buffer)
-        
+        if not math.isfinite(total_exposure) or not math.isfinite(safe_exposure_limit):
+            return RiskDecision(
+                allowed=False, position_size=0.0, risk_level=RiskLevel.HIGH,
+                reason_code="ERR_INVALID_PORTFOLIO_EXPOSURE",
+            )
+
         if total_exposure > safe_exposure_limit:
             return RiskDecision(
                 allowed=False, 
