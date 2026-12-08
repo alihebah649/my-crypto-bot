@@ -803,8 +803,25 @@ class ShadowTradeManagerRuntime:
                 )
                 self._paper_history_persistence_ready = True
                 self._paper_history_persistence_error = None
+                # A process can stop after the combined position/account
+                # snapshot commits but before its separate history insert.
+                # Rebuild missing recent archive rows from the closed positions
+                # retained in the 40-day runtime snapshot.
+                archived_ids = {
+                    str(record.position_id)
+                    for record in repository.get_all_records()
+                }
+                for closed_position in self.repository.get_closed_positions():
+                    position_id = str(
+                        getattr(closed_position, "position_id", "") or ""
+                    )
+                    if position_id and position_id not in archived_ids:
+                        self.facade.history_service.record_closed_position(
+                            closed_position
+                        )
+                        archived_ids.add(position_id)
                 # Metrics are constructed before the durable archive is
-                # attached; refresh them from the now-restored full history.
+                # attached; refresh them after both restore and backfill.
                 self.facade.metrics.refresh()
             except Exception as exc:
                 self._paper_history_persistence_ready = False
