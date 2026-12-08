@@ -454,3 +454,98 @@ def test_pending_resync_is_not_cleared_while_upstream_is_still_down(monkeypatch)
 
     assert state._pending_resync is True
     assert broadcasts == []
+
+def test_snapshot_validation_rejects_non_finite_ticker_and_candle_fields():
+    import copy
+
+    cases = []
+    bad_ticker = _snapshot()
+    bad_ticker["symbols"][SYMBOLS[0]]["ticker"]["lastPrice"] = "NaN"
+    cases.append(bad_ticker)
+
+    bad_bid_ask = _snapshot()
+    bad_bid_ask["symbols"][SYMBOLS[0]]["ticker"].update({
+        "bidPrice": "101.0", "askPrice": "100.0",
+    })
+    cases.append(bad_bid_ask)
+
+    bad_close = _snapshot()
+    bad_close["symbols"][SYMBOLS[0]]["klines"]["5m"][0]["close"] = "Infinity"
+    cases.append(bad_close)
+
+    bad_ohlc = _snapshot()
+    bad_ohlc["symbols"][SYMBOLS[0]]["klines"]["5m"][0]["high"] = "98"
+    cases.append(bad_ohlc)
+
+    bad_volume = _snapshot()
+    bad_volume["symbols"][SYMBOLS[0]]["klines"]["5m"][0]["volume"] = "NaN"
+    cases.append(bad_volume)
+
+    for snapshot in cases:
+        assert _snapshot_is_valid(snapshot) is False
+        try:
+            compact_snapshot(snapshot)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("compact_snapshot accepted malformed market data")
+
+
+def test_relay_drops_invalid_ticker_and_candle_events_before_freshness_or_broadcast():
+    symbol = SYMBOLS[0]
+    state = RelayState(token="i" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    state.snapshot = _snapshot()
+    sent = []
+    state._broadcast = sent.append
+
+    bad_ticker = {
+        "stream": f"{symbol.lower()}@ticker",
+        "data": {"e": "24hrTicker", "E": int(time.time() * 1000),
+                 "s": symbol, "c": "NaN", "b": "99", "a": "101", "q": "1000", "P": "1"},
+    }
+    asyncio.run(state.handle_upstream_message(json.dumps(bad_ticker, allow_nan=False).replace('"c":"NaN"', '"c":NaN')))
+    assert state.last_event_at is None
+    assert state._message_count == 0
+    assert sent == []
+    assert state.snapshot["symbols"][symbol]["ticker"]["lastPrice"] == "100.0"
+
+    now_ms = int(time.time() * 1000)
+    bad_candle = {
+        "stream": f"{symbol.lower()}@kline_5m",
+        "data": {"e": "kline", "E": now_ms, "s": symbol,
+                 "k": {"t": now_ms - 120000, "T": now_ms - 1, "i": "5m",
+                       "o": "100", "h": "90", "l": "99", "c": "101",
+                       "v": "1", "q": "100", "n": 1, "V": "0.5", "Q": "50", "x": True}},
+    }
+    before = list(state.snapshot["symbols"][symbol]["klines"]["5m"])
+    asyncio.run(state.handle_upstream_message(json.dumps(bad_candle)))
+    assert state._message_count == 0
+    assert len(state.snapshot["symbols"][symbol]["klines"]["5m"]) == len(before)
+    assert sent == []
+    assert state.health_payload()["invalid_market_events_total"] == 2
+
+
+def test_relay_does_not_buffer_invalid_early_websocket_events():
+    state = RelayState(token="j" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    message = json.dumps({
+        "stream": "btcusdt@ticker",
+        "data": {"e": "24hrTicker", "s": "BTCUSDT", "c": "Infinity",
+                 "b": "99", "a": "101", "q": "100", "P": "0"},
+    })
+    asyncio.run(state.handle_upstream_message(message))
+    assert len(state._early_messages) == 0
+    assert state.last_event_at is None
+    assert state._invalid_market_event_count == 1
+
+
+def test_relay_snapshot_persistence_refuses_invalid_market_payload(tmp_path):
+    state = RelayState(token="p" * 64, snapshot_path=tmp_path / "snapshot.json")
+    state.snapshot = _snapshot()
+    state.snapshot["symbols"][SYMBOLS[0]]["ticker"]["lastPrice"] = "NaN"
+    try:
+        state._write_snapshot_atomic(state.snapshot)
+    except ValueError as exc:
+        assert "invalid market-data snapshot" in str(exc)
+    else:
+        raise AssertionError("invalid snapshot was persisted")
+    assert not (tmp_path / "snapshot.json").exists()
