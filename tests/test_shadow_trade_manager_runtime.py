@@ -27,7 +27,13 @@ def test_shadow_runtime_routes_entry_through_part6_and_paper_execution():
 
 
 def test_dual_mode_trade_mode_survives_runtime_to_paper_execution():
-    runtime = ShadowTradeManagerRuntime(initial_cash=1000.0, fee_rate=0.001)
+    # This unit test isolates the two-lane lifecycle contract from candle
+    # availability; production MAIN injects the cache-backed correlation source.
+    correlation_provider = type("ZeroCorrelation", (), {"get_score": lambda self, symbol: 0.0})()
+    runtime = ShadowTradeManagerRuntime(
+        initial_cash=1000.0, fee_rate=0.001,
+        correlation_provider=correlation_provider,
+    )
     runtime.update_market(
         "BTCUSDT",
         price=100.0,
