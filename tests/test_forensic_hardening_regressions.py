@@ -12,6 +12,8 @@ from core.execution_adapter import BinanceExecutionAdapter
 from core.execution_engine import ExecutionEngine
 from core.execution_exceptions import ExchangeError
 from core.execution_models import ExecutionRequest, OrderSide
+from core.execution_profile import AccountScope, ExecutionProfile
+from core.account_connection import AccountConnection, ConnectionState, CredentialReference
 from core.execution_validator import ExecutionValidator
 from core.okx_market_stream import OKXMarketStream
 from core.paper_execution_adapter import PaperExecutionAdapter
