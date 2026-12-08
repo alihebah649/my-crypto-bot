@@ -122,4 +122,4 @@ def test_partial_sell_keeps_remaining_owned_quantity_open():
     assert stored.status is PositionStatus.OPEN
     assert stored.quantity == pytest.approx(original_quantity / 2.0)
     assert runtime.execution_adapter.balance.assets["BTCUSDT"] == pytest.approx(original_quantity / 2.0)
-    assert stored.realized_pnl == pytest.approx(0.0)
+    assert stored.realized_pnl == pytest.approx(-(position.entry_fee + fee))
