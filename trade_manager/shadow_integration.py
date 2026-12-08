@@ -349,6 +349,16 @@ class ShadowTradeManagerRuntime:
             facade=self.facade,
             brain_market_regime_provider=self._brain_market_regime,
         )
+        self.last_paper_state_reconciliation: Dict[str, Any] = {
+            "schema_version": 1,
+            "status": "NOT_CHECKED",
+            "ready_for_entry": False,
+            "issues": [],
+        }
+        # The repository and Paper account are separate atomic files. A process
+        # can stop between their writes after an executed fill. Reconcile them
+        # at startup and again before every entry; never guess which file won.
+        self.reconcile_paper_state()
 
         original_close_position = self.facade.close_position
         original_execute_decision = self.facade.execute_decision
@@ -374,6 +384,94 @@ class ShadowTradeManagerRuntime:
         if hasattr(self.execution_adapter, "set_market_price"): self.execution_adapter.set_market_price(symbol, kwargs["price"])
         self.controller.update_market_price(symbol, kwargs["price"]); self.loss_ledger.sync(self.repository.get_closed_positions())
 
+    def reconcile_paper_state(self) -> Dict[str, Any]:
+        """Compare persisted Paper-owned assets with active Trade Manager positions.
+
+        Paper account balances and position state are atomically written to
+        separate files. This check detects a restart between those writes,
+        orphaned assets, missing owned quantity, and malformed state. It is
+        deliberately a read-only gate: it never manufactures or deletes
+        positions/assets to make the two stores agree.
+        """
+        issues: list[dict[str, Any]] = []
+        expected_by_symbol: Dict[str, float] = {}
+        positions = self.repository.get_open_positions()
+        for position in positions:
+            symbol = str(getattr(position, "symbol", "") or "").strip().upper()
+            try:
+                quantity = float(position.quantity)
+            except (TypeError, ValueError, OverflowError):
+                quantity = math.nan
+            if not symbol or not math.isfinite(quantity) or quantity <= 0:
+                issues.append({
+                    "code": "INVALID_ACTIVE_POSITION",
+                    "position_id": str(getattr(position, "position_id", "") or ""),
+                    "symbol": symbol,
+                })
+                continue
+            aggregated = expected_by_symbol.get(symbol, 0.0) + quantity
+            if not math.isfinite(aggregated):
+                issues.append({
+                    "code": "POSITION_QUANTITY_OVERFLOW",
+                    "symbol": symbol,
+                })
+                continue
+            expected_by_symbol[symbol] = aggregated
+
+        balance = getattr(self.execution_adapter, "balance", None)
+        raw_assets = getattr(balance, "assets", None)
+        actual_by_symbol: Dict[str, float] = {}
+        if not isinstance(raw_assets, dict):
+            issues.append({"code": "INVALID_PAPER_ASSET_LEDGER"})
+        else:
+            for raw_symbol, raw_quantity in raw_assets.items():
+                symbol = str(raw_symbol or "").strip().upper()
+                try:
+                    quantity = float(raw_quantity)
+                except (TypeError, ValueError, OverflowError):
+                    quantity = math.nan
+                if not symbol or not math.isfinite(quantity) or quantity < 0:
+                    issues.append({
+                        "code": "INVALID_PAPER_ASSET",
+                        "symbol": symbol,
+                    })
+                    continue
+                if symbol in actual_by_symbol:
+                    issues.append({
+                        "code": "DUPLICATE_NORMALIZED_PAPER_ASSET",
+                        "symbol": symbol,
+                    })
+                    continue
+                actual_by_symbol[symbol] = quantity
+
+        mismatches = []
+        for symbol in sorted(set(expected_by_symbol) | set(actual_by_symbol)):
+            expected = expected_by_symbol.get(symbol, 0.0)
+            actual = actual_by_symbol.get(symbol, 0.0)
+            tolerance = max(1e-12, max(expected, actual) * 1e-9)
+            if abs(expected - actual) > tolerance:
+                mismatch = {
+                    "code": "PAPER_POSITION_QUANTITY_MISMATCH",
+                    "symbol": symbol,
+                    "position_quantity": expected,
+                    "paper_asset_quantity": actual,
+                    "difference": actual - expected,
+                }
+                mismatches.append(mismatch)
+        issues.extend(mismatches)
+        snapshot = {
+            "schema_version": 1,
+            "status": "RECONCILED" if not issues else "MISMATCH",
+            "ready_for_entry": not issues,
+            "active_position_count": len(positions),
+            "position_symbols": len(expected_by_symbol),
+            "paper_asset_symbols": len(actual_by_symbol),
+            "issues": issues[:100],
+            "checked_at": time.time(),
+        }
+        self.last_paper_state_reconciliation = snapshot
+        return dict(snapshot)
+
     def open_position(self, symbol: str, entry_price: float, stop_loss: float, trade_mode: str = "SWING",
                       *, strategy_snapshot: Optional[dict] = None,
                       strategy_snapshot_captured_at: Optional[float] = None) -> Optional[Position]:
@@ -393,6 +491,17 @@ class ShadowTradeManagerRuntime:
         if isinstance(prior_v2_shadow, dict):
             trace["entry_v2_shadow"] = dict(prior_v2_shadow)
         self.last_entry_diagnostics[symbol] = trace
+        paper_state = self.reconcile_paper_state()
+        trace["paper_state_reconciliation"] = paper_state
+        if not paper_state.get("ready_for_entry", False):
+            trace.update({
+                "result": "REJECTED_PAPER_STATE_RECONCILIATION",
+                "risk_gateway": "NOT_RUN",
+                "risk_reason": "PAPER_POSITION_ASSET_MISMATCH",
+                "execution": "NOT_RUN",
+                "finished_at": time.time(),
+            })
+            return None
         account = self.portfolio_provider.snapshot()
         target = float(self.risk_config.position_sizing.target_position_value)
         risk_percent = float(self.risk_config.position_sizing.risk_per_trade_percent)
@@ -430,6 +539,7 @@ class ShadowTradeManagerRuntime:
             position.metadata["entry_context"] = dict(entry_context)
             self.repository.update(position)
             trace["entry_context"] = dict(entry_context)
+            trace["paper_state_reconciliation_after_commit"] = self.reconcile_paper_state()
             trace.update({"execution": "FILLED", "execution_outcome": {"quantity": position.quantity,
                          "entry_price": position.entry_price, "exchange_order_id": position.exchange_order_id},
                          "result": "POSITION_OPENED"})
