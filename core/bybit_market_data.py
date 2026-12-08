@@ -211,7 +211,7 @@ class BybitMarketDataClient:
                 continue
             try:
                 open_time = int(float(row[0]))
-            except (TypeError, ValueError, OverflowError):
+            except (TypeError, ValueError, OverflowError, IndexError):
                 continue
             candle = {
                 "open_time": open_time,
