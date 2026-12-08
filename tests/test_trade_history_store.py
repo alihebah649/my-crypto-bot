@@ -73,7 +73,7 @@ def test_trade_history_refuses_corrupt_file_without_overwriting_it(tmp_path):
     import pytest
 
     path = tmp_path / "trade_history.json"
-    original = '{"schema_version":1,"trades":[{"trade_id":"x","price":NaN}]}'
+    original = '{"schema_version":1,"trades":[{"trade_id":"x","symbol":"BTCUSDT","source":"LIVE","side":"BUY","price":NaN,"quantity":1.0}]}'
     path.write_text(original, encoding="utf-8")
     store = TradeHistoryStore(path)
 
