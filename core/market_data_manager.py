@@ -294,6 +294,8 @@ class MarketDataManager:
         if snapshot is None:
             return True
         current = _validated_now(now)
+        if snapshot.fetched_at - current > 30.0:
+            return True
         return current - snapshot.fetched_at >= policy.fresh_ttl_seconds
 
     def get_for_analysis(self, dataset: str, key: str, *, now: float | None = None) -> CacheSnapshot | None:
@@ -303,6 +305,8 @@ class MarketDataManager:
         if snapshot is None:
             return None
         current = _validated_now(now)
+        if snapshot.fetched_at - current > 30.0:
+            return None
         age = max(0.0, current - snapshot.fetched_at)
         if age <= policy.stale_max_age_seconds:
             return snapshot
@@ -315,6 +319,8 @@ class MarketDataManager:
         if snapshot is None:
             return False
         current = _validated_now(now)
+        if snapshot.fetched_at - current > 30.0:
+            return False
         return max(0.0, current - snapshot.fetched_at) < policy.fresh_ttl_seconds
 
     def refresh_ticker_group(
@@ -361,13 +367,16 @@ class MarketDataManager:
                 snapshot = self.cache.get(key)
                 if snapshot is None:
                     continue
+                clock_skew = snapshot.fetched_at - now
                 age = max(0.0, now - snapshot.fetched_at)
+                future_timestamp = clock_skew > 30.0
                 entries.append({
                     "key": key,
                     "age_seconds": round(age, 3),
-                    "fresh": age < policy.fresh_ttl_seconds,
-                    "analysis_available": age <= policy.stale_max_age_seconds,
-                    "entry_safe": age < policy.fresh_ttl_seconds,
+                    "fresh": not future_timestamp and age < policy.fresh_ttl_seconds,
+                    "analysis_available": not future_timestamp and age <= policy.stale_max_age_seconds,
+                    "entry_safe": not future_timestamp and age < policy.fresh_ttl_seconds,
+                    "future_timestamp": future_timestamp,
                 })
             report[dataset] = {
                 "fresh_ttl_seconds": policy.fresh_ttl_seconds,
