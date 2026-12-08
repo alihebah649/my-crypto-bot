@@ -53,3 +53,44 @@ def test_sync_binance_trades_normalizes_and_persists(tmp_path):
     assert record["quantity"] == 0.5
     assert record["commission"] == 0.05025
     assert record["commission_asset"] == "USDT"
+
+def test_trade_history_rejects_non_finite_numeric_fields():
+    import pytest
+
+    with pytest.raises(ValueError, match="price must be finite"):
+        TradeHistoryRecord(
+            trade_id="bad-price", symbol="BTCUSDT", source="LIVE", side="BUY",
+            price=float("nan"), quantity=1.0,
+        )
+    with pytest.raises(ValueError, match="commission must be finite"):
+        TradeHistoryRecord(
+            trade_id="bad-fee", symbol="BTCUSDT", source="LIVE", side="BUY",
+            price=100.0, quantity=1.0, commission=float("inf"),
+        )
+
+
+def test_trade_history_refuses_corrupt_file_without_overwriting_it(tmp_path):
+    import pytest
+
+    path = tmp_path / "trade_history.json"
+    original = '{"schema_version":1,"trades":[{"trade_id":"x","price":NaN}]}'
+    path.write_text(original, encoding="utf-8")
+    store = TradeHistoryStore(path)
+
+    with pytest.raises(ValueError, match="non-negative|invalid JSON"):
+        store.upsert(TradeHistoryRecord(
+            trade_id="new", symbol="BTCUSDT", source="PAPER", side="BUY",
+            price=100.0, quantity=1.0,
+        ))
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_trade_history_rejects_non_finite_raw_payload(tmp_path):
+    import pytest
+
+    store = TradeHistoryStore(tmp_path / "trade_history.json")
+    with pytest.raises(ValueError, match="raw"):
+        store.upsert(TradeHistoryRecord(
+            trade_id="bad-raw", symbol="BTCUSDT", source="LIVE", side="BUY",
+            price=100.0, quantity=1.0, raw={"nested": {"fee": float("nan")}},
+        ))
