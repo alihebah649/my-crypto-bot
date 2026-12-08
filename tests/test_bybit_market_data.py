@@ -166,3 +166,29 @@ def test_bybit_fetch_single_ticker_uses_symbol_filter_and_persistent_session(mon
     assert ticker["symbol"] == "FETUSDT"
     assert ticker["lastPrice"] == 0.2382
     assert ticker["event_time"] == 1791500000000
+
+def test_bybit_rest_ticker_and_klines_reject_non_finite_values(monkeypatch):
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/v5/market/tickers"):
+            return FakeResponse({
+                "retCode": 0,
+                "result": {"list": [{
+                    "symbol": "FETUSDT", "lastPrice": "NaN",
+                    "bid1Price": "0.1", "ask1Price": "0.2",
+                }]},
+            })
+        return FakeResponse({
+            "retCode": 0,
+            "result": {"list": [
+                ["300000", "3", "Infinity", "2.9", "3.1", "30"],
+                ["600000", "3", "3.2", "2.9", "NaN", "30"],
+                ["900000", "3", "3.2", "2.9", "3.1", "30"],
+            ]},
+        })
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    client = BybitMarketDataClient()
+    assert client.fetch_tickers(["FETUSDT"]) == {}
+    candles = client.fetch_klines("FETUSDT", "5m", 3)
+    assert len(candles) == 1
+    assert candles[0]["open_time"] == 900000
