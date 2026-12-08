@@ -78,8 +78,20 @@ class PaperExecutionAdapter(ExecutionAdapter):
             raise ValueError("market price must be finite and positive") from exc
         if not math.isfinite(price) or price <= 0:
             raise ValueError("market price must be finite and positive")
-        self.market_prices[symbol.upper()] = price
-        self._persist_state()
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
+            raise ValueError("market-data symbol must not be empty")
+        existed = normalized_symbol in self.market_prices
+        previous = self.market_prices.get(normalized_symbol)
+        self.market_prices[normalized_symbol] = price
+        try:
+            self._persist_state()
+        except Exception:
+            if existed:
+                self.market_prices[normalized_symbol] = previous
+            else:
+                self.market_prices.pop(normalized_symbol, None)
+            raise
 
     def get_market_price(self, symbol: str) -> float:
         try:
@@ -106,23 +118,26 @@ class PaperExecutionAdapter(ExecutionAdapter):
         if not math.isfinite(gross) or not math.isfinite(fee):
             return self._rejected(request, RejectReason.INVALID_PRICE)
 
+        previous_cash = float(self.balance.cash)
+        asset_existed = symbol in self.balance.assets
+        previous_asset_quantity = self.balance.assets.get(symbol, 0.0)
+
         if request.side == OrderSide.BUY:
             total_cost = gross + fee
-            next_cash = self.balance.cash - total_cost
-            next_asset_quantity = self.balance.assets.get(symbol, 0.0) + quantity
+            next_cash = previous_cash - total_cost
+            next_asset_quantity = previous_asset_quantity + quantity
             if not all(math.isfinite(value) for value in (total_cost, next_cash, next_asset_quantity)):
                 return self._rejected(request, RejectReason.INVALID_PRICE)
-            if total_cost > self.balance.cash + 1e-12:
+            if total_cost > previous_cash + 1e-12:
                 return self._rejected(request, RejectReason.INSUFFICIENT_BALANCE)
             self.balance.cash = next_cash
             self.balance.assets[symbol] = next_asset_quantity
         elif request.side == OrderSide.SELL:
-            held = self.balance.assets.get(symbol, 0.0)
-            if quantity > held + 1e-12:
+            if quantity > previous_asset_quantity + 1e-12:
                 return self._rejected(request, RejectReason.INSUFFICIENT_BALANCE)
-            next_asset_quantity = max(0.0, held - quantity)
+            next_asset_quantity = max(0.0, previous_asset_quantity - quantity)
             net_proceeds = gross - fee
-            next_cash = self.balance.cash + net_proceeds
+            next_cash = previous_cash + net_proceeds
             if not all(math.isfinite(value) for value in (next_asset_quantity, net_proceeds, next_cash)):
                 return self._rejected(request, RejectReason.INVALID_PRICE)
             self.balance.assets[symbol] = next_asset_quantity
@@ -130,43 +145,58 @@ class PaperExecutionAdapter(ExecutionAdapter):
         else:
             return self._rejected(request, RejectReason.UNKNOWN)
 
-        cash_after = float(self.balance.cash)
-        now = datetime.now(timezone.utc)
-        trade_type = request.context.metadata.get("trade_type", TradeType.SCALPING_SWING.value)
-        order_id = f"PAPER-{uuid4().hex[:16]}"
-        result = ExecutionResult(
-            request_id=request.request_id,
-            client_order_id=request.client_order_id,
-            exchange_order_id=order_id,
-            symbol=symbol,
-            side=request.side,
-            order_type=request.order_type,
-            status=OrderStatus.FILLED,
-            requested_price=price,
-            requested_quantity=quantity,
-            executed_price=price,
-            executed_quantity=quantity,
-            remaining_quantity=0.0,
-            average_price=price,
-            fees=OrderFees(exchange_fee=fee),
-            slippage=SlippageInfo(requested_price=price, executed_price=price),
-            message=f"Paper execution: {trade_type}",
-            created_at=now,
-            submitted_at=now,
-            completed_at=now,
-            exchange=self.exchange_name,
-            raw_response={
-                "source": ExecutionSource.PAPER.value,
-                "trade_type": trade_type,
-                # Snapshot the balance at the exact execution boundary. This
-                # prevents delayed SELL notifications from all showing the
-                # final cash balance after several later executions.
-                "paper_cash_after": cash_after,
-            },
-        )
-        self.orders[order_id] = result
-        self._persist_state()
-        return result
+        order_id: str | None = None
+        try:
+            cash_after = float(self.balance.cash)
+            now = datetime.now(timezone.utc)
+            trade_type = request.context.metadata.get("trade_type", TradeType.SCALPING_SWING.value)
+            order_id = f"PAPER-{uuid4().hex[:16]}"
+            result = ExecutionResult(
+                request_id=request.request_id,
+                client_order_id=request.client_order_id,
+                exchange_order_id=order_id,
+                symbol=symbol,
+                side=request.side,
+                order_type=request.order_type,
+                status=OrderStatus.FILLED,
+                requested_price=price,
+                requested_quantity=quantity,
+                executed_price=price,
+                executed_quantity=quantity,
+                remaining_quantity=0.0,
+                average_price=price,
+                fees=OrderFees(exchange_fee=fee),
+                slippage=SlippageInfo(requested_price=price, executed_price=price),
+                message=f"Paper execution: {trade_type}",
+                created_at=now,
+                submitted_at=now,
+                completed_at=now,
+                exchange=self.exchange_name,
+                raw_response={
+                    "source": ExecutionSource.PAPER.value,
+                    "trade_type": trade_type,
+                    # Snapshot the balance at the exact execution boundary. This
+                    # prevents delayed SELL notifications from all showing the
+                    # final cash balance after several later executions.
+                    "paper_cash_after": cash_after,
+                },
+            )
+            self.orders[order_id] = result
+            self._persist_state()
+            return result
+        except Exception:
+            # A local persistence failure means the simulated fill is not
+            # committed. Roll back both the account mutation and the in-memory
+            # order so the gateway cannot report a failed fill that still owns
+            # or sold Paper assets.
+            self.balance.cash = previous_cash
+            if asset_existed:
+                self.balance.assets[symbol] = previous_asset_quantity
+            else:
+                self.balance.assets.pop(symbol, None)
+            if order_id is not None:
+                self.orders.pop(order_id, None)
+            raise
 
     def cancel_order(self, symbol: str, order_id: str) -> bool:
         result = self.orders.get(order_id)
@@ -207,8 +237,13 @@ class PaperExecutionAdapter(ExecutionAdapter):
             exchange=self.exchange_name,
             raw_response={"source": ExecutionSource.PAPER.value},
         )
-        self.orders[f"REJECTED-{uuid4().hex[:16]}"] = result
-        self._persist_state()
+        rejected_id = f"REJECTED-{uuid4().hex[:16]}"
+        self.orders[rejected_id] = result
+        try:
+            self._persist_state()
+        except Exception:
+            self.orders.pop(rejected_id, None)
+            raise
         return result
 
     def snapshot(self) -> dict[str, Any]:
