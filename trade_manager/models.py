@@ -84,23 +84,37 @@ class Position:
         for name, raw_value in required_values.items():
             try:
                 value = float(raw_value)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(f"{name} must be finite") from exc
             if not math.isfinite(value):
                 raise ValueError(f"{name} must be finite")
+            setattr(self, name, value)
+
+        # Legacy core-position conversion uses 0.0 to mean that a live
+        # current-price or stop level has not yet been populated. Keep that
+        # sentinel compatible while ensuring it can never be NaN/Infinity.
         if self.quantity <= 0 or self.entry_price <= 0:
             raise ValueError("quantity and entry_price must be positive")
-        if self.current_price <= 0 or self.stop_loss <= 0:
-            raise ValueError("current_price and stop_loss must be positive")
+        if self.current_price < 0 or self.stop_loss < 0:
+            raise ValueError("current_price and stop_loss must be non-negative")
         if self.take_profit is not None:
-            if not math.isfinite(float(self.take_profit)) or self.take_profit <= 0:
+            try:
+                take_profit = float(self.take_profit)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("take_profit must be finite and positive") from exc
+            if not math.isfinite(take_profit) or take_profit <= 0:
                 raise ValueError("take_profit must be finite and positive")
+            self.take_profit = take_profit
         if self.total_fees < 0 or self.entry_fee < 0 or self.exit_fee < 0:
             raise ValueError("fees must be non-negative")
-        if not math.isfinite(float(self.highest_price)) or self.highest_price <= 0:
-            self.highest_price = self.entry_price
-        if not math.isfinite(float(self.lowest_price)) or self.lowest_price <= 0:
-            self.lowest_price = self.entry_price
+        for name in ("highest_price", "lowest_price"):
+            try:
+                value = float(getattr(self, name))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            setattr(self, name, self.entry_price if value <= 0 else value)
 
     def update_highest_price(self, price: float) -> bool:
         price = self._validated_price(price)
