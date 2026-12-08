@@ -20,6 +20,7 @@ class _Database:
     def __init__(self):
         self.row = None
         self.schema_created = False
+        self.commits = 0
 
 
 class _Connection:
@@ -44,7 +45,7 @@ class _Connection:
         raise AssertionError(f"Unexpected SQL: {normalized}")
 
     def commit(self):
-        return None
+        self.database.commits += 1
 
     def rollback(self):
         return None
@@ -88,7 +89,9 @@ def test_postgres_paper_runtime_state_store_upserts_one_atomic_snapshot():
         state_key="main-paper-service",
         connect_factory=connect,
     )
+    commits_before_load = database.commits
     assert second.load() == initial
+    assert database.commits == commits_before_load + 1
 
     updated = {
         **initial,
@@ -128,6 +131,7 @@ def test_postgres_paper_runtime_state_store_keeps_service_keys_isolated():
 
     assert first.save(main_payload) is True
     assert second.save(lab_payload) is True
+    commits_before_load = database.get("__commit_count__", 0)
     assert first.load() == main_payload
     assert second.load() == lab_payload
 
