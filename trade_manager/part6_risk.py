@@ -19,7 +19,7 @@ class RiskRejectReason(Enum):
     MAX_SYMBOL_EXPOSURE=auto(); MAX_PORTFOLIO_EXPOSURE=auto(); CORRELATION_LIMIT=auto()
     ACCOUNT_BALANCE_TOO_LOW=auto(); INVALID_STOP_DISTANCE=auto(); INVALID_POSITION_SIZE=auto(); INVALID_RISK_PERCENT=auto()
     INVALID_MARKET_DATA=auto(); SPREAD_TOO_HIGH=auto(); SLIPPAGE_TOO_HIGH=auto(); MARKET_CLOSED=auto(); SYMBOL_DISABLED=auto()
-    MIN_NOTIONAL_FAILED=auto(); LOT_SIZE_FAILED=auto(); PRICE_FILTER_FAILED=auto(); RISK_LOCKED=auto(); UNKNOWN_ERROR=auto()
+    MIN_NOTIONAL_FAILED=auto(); LOT_SIZE_FAILED=auto(); PRICE_FILTER_FAILED=auto(); RISK_LOCKED=auto(); INVALID_RISK_DATA=auto(); UNKNOWN_ERROR=auto()
 
 @dataclass(slots=True)
 class RiskLimits:
@@ -191,6 +191,24 @@ class RiskController:
         self.config=config or RiskConfig();self.loss_tracker=loss_tracker or LossTracker();self.lock_manager=lock_manager or RiskLockManager()
     def evaluate(self, *, account: PortfolioSnapshot, symbol: str, signal: Any, market: MarketContext, symbol_exposure: Optional[SymbolExposure]=None, correlation_score: float=0.0)->RiskEvaluation:
         c=self.config; loss=self.loss_tracker.snapshot(); limits=c.daily_risk
+        invalid_loss_fields = []
+        for field_name in ("daily_pnl", "weekly_pnl", "monthly_pnl"):
+            try:
+                value = float(getattr(loss, field_name))
+            except (TypeError, ValueError, OverflowError):
+                invalid_loss_fields.append(field_name)
+                continue
+            if not math.isfinite(value):
+                invalid_loss_fields.append(field_name)
+        if invalid_loss_fields:
+            return RiskEvaluation(
+                RiskDecision.REJECTED,
+                RiskRejectReason.INVALID_RISK_DATA,
+                metadata={
+                    "reason": "NON_FINITE_LOSS_SNAPSHOT",
+                    "invalid_fields": invalid_loss_fields,
+                },
+            )
         if c.options.enable_daily_loss_control and limits.lock_after_realized_loss and loss.daily_pnl < 0:
             if limits.stop_trading_after_limit:self.lock_manager.lock(reason=RiskRejectReason.DAILY_LOSS_LIMIT.name)
             return RiskEvaluation(RiskDecision.REJECTED,RiskRejectReason.DAILY_LOSS_LIMIT,
