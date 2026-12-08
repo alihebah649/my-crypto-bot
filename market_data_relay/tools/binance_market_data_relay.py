@@ -66,7 +66,11 @@ def _request_json(path: str, params: dict[str, Any], *, attempts: int = 3) -> An
     retry_count = max(1, int(attempts))
     for host_index, base_url in enumerate(hosts):
         host_error: Exception | None = None
-        for attempt in range(1, retry_count + 1):
+        # The active host gets the bounded retry budget. Configured fallback
+        # hosts are probed once each; repeating a retry loop for every host
+        # needlessly multiplies outbound traffic during a broad outage.
+        host_attempts = retry_count if host_index == 0 else 1
+        for attempt in range(1, host_attempts + 1):
             url = f"{base_url}{path}?{query}"
             request = urllib.request.Request(
                 url,
