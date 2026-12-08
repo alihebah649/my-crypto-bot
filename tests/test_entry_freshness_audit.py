@@ -70,3 +70,40 @@ def test_closed_latest_candle_is_the_decision_candle():
     assert result["decision_candle_close_time_ms"] == candles[-1]["close_time"]
     assert result["decision_candle_age_seconds"] == 30.0
     assert result["state"] == "FRESH"
+
+def test_freshness_audit_uses_last_confirmed_candle_not_recent_unconfirmed_row():
+    captured = 1_720_000_900.0
+    candles = _candles(
+        int((captured - 600.0) * 1000),
+        int((captured - 30.0) * 1000),
+    )
+    candles[-1]["is_closed"] = False
+
+    result = audit_5m_entry_freshness(
+        candles_5m=candles,
+        captured_at=captured,
+    )
+
+    assert result["decision_candle_close_time_ms"] == candles[-2]["close_time"]
+    assert result["decision_candle_age_seconds"] == 600.0
+    assert result["state"] == "STALE"
+
+
+def test_freshness_audit_returns_unknown_when_all_rows_are_unconfirmed():
+    captured = 1_720_000_900.0
+    candles = _candles(
+        int((captured - 600.0) * 1000),
+        int((captured - 300.0) * 1000),
+    )
+    for candle in candles:
+        candle["is_closed"] = False
+
+    result = audit_5m_entry_freshness(
+        candles_5m=candles,
+        captured_at=captured,
+    )
+
+    assert result["available"] is False
+    assert result["state"] == "UNKNOWN"
+    assert result["decision_candle_close_time_ms"] is None
+
