@@ -36,8 +36,11 @@ LOG = logging.getLogger("binance-market-data-relay")
 
 def _env_seconds(name: str, default: float, minimum: float) -> float:
     raw = os.getenv(name, str(default))
-    value = _finite_float(raw)
-    if value is None:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number of seconds") from exc
+    if not math.isfinite(value):
         raise ValueError(f"{name} must be a finite number of seconds")
     return max(float(minimum), value)
 
