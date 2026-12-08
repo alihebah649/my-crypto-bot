@@ -23,7 +23,7 @@ from core.execution_adapter import ExecutionAdapter
 from core.execution_profile import ExecutionProfile
 from core.execution_models import ExecutionSource
 from core.paper_execution_adapter import PaperExecutionAdapter
-from core.postgres_evidence_store import database_url_from_env
+from core.postgres_evidence_store import database_url_from_env, safe_database_error
 from core.postgres_paper_runtime_state_store import PostgresPaperRuntimeStateStore
 from core.brain_market_regime import derive_market_breadth
 
@@ -605,7 +605,7 @@ class ShadowTradeManagerRuntime:
             fingerprint = self._paper_state_fingerprint(payload)
         except Exception as exc:
             self._paper_state_persistence_ready = False
-            self._paper_state_persistence_error = f"{type(exc).__name__}: {exc}"
+            self._paper_state_persistence_error = safe_database_error(exc)
             self.reconcile_paper_state()
             return False
 
@@ -804,7 +804,7 @@ class ShadowTradeManagerRuntime:
                 except Exception as exc:
                     self._paper_state_store_required = True
                     self._paper_state_persistence_ready = False
-                    self._paper_state_persistence_error = f"{type(exc).__name__}: {exc}"
+                    self._paper_state_persistence_error = safe_database_error(exc)
                     self.reconcile_paper_state()
                     return
             elif render_service_id:
@@ -881,7 +881,7 @@ class ShadowTradeManagerRuntime:
                 )
         except Exception as exc:
             self._paper_state_persistence_ready = False
-            self._paper_state_persistence_error = f"{type(exc).__name__}: {exc}"
+            self._paper_state_persistence_error = safe_database_error(exc)
             self.reconcile_paper_state()
 
     def _initialize_paper_history_store(self) -> None:
@@ -928,7 +928,7 @@ class ShadowTradeManagerRuntime:
             except Exception as exc:
                 self._paper_history_persistence_ready = False
                 self._paper_history_persistence_error = (
-                    f"{type(exc).__name__}: {exc}"
+                    safe_database_error(exc)
                 )
 
         if not self._paper_history_persistence_ready:
