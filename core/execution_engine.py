@@ -266,22 +266,30 @@ class ExecutionEngine:
                     request
                 )
 
-            except (ExchangeConnectionError, NetworkError, TimeoutError):
-                # إعادة المحاولة فقط مع الأخطاء الشبكية المؤقتة التي يمكن حلها بالانتظار
-                retries += 1
+            except (ExchangeConnectionError, NetworkError, TimeoutError) as exc:
+                # Once mark_submitted() has run, the request may already have
+                # reached the exchange. A timeout or lost response is an
+                # unknown outcome, not proof that no order was placed. Never
+                # resend a non-idempotent market order automatically.
+                if request.submitted:
+                    raise ExecutionError(
+                        message=(
+                            "Execution outcome is unknown after submission; "
+                            "reconcile the client/exchange order ID before any retry."
+                        ),
+                        code="EXECUTION_OUTCOME_UNKNOWN",
+                        request_id=request.request_id,
+                    ) from exc
 
+                # A failure before the request is marked submitted is safe to
+                # retry because no adapter order call has been made.
+                retries += 1
                 if retries > policy.max_retry:
                     raise
 
                 time.sleep(delay)
-
-                if (
-                    policy.exponential_backoff
-                ):
-                    delay = min(
-                        delay * 2.0,
-                        policy.max_delay,
-                    )
+                if policy.exponential_backoff:
+                    delay = min(delay * 2.0, policy.max_delay)
 
     # ======================================================
     # Statistics
