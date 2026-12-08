@@ -120,6 +120,18 @@ class PostgresPaperRuntimeStateStore:
             )
             """,
         )
+        self._execute(
+            "create_position_history_table",
+            """
+            CREATE TABLE IF NOT EXISTS paper_position_history (
+                state_key TEXT NOT NULL,
+                position_id TEXT NOT NULL,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (state_key, position_id)
+            )
+            """,
+        )
         self._connect().commit()
         self._initialized = True
 
@@ -203,6 +215,108 @@ class PostgresPaperRuntimeStateStore:
                 )
                 self._connect().commit()
                 record_postgres_write(self.EVIDENCE_TYPE, len(encoded.encode("utf-8")))
+                self.last_error = None
+                return True
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                try:
+                    if self._conn is not None:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                self._reset_connection()
+                self._initialized = False
+                return False
+
+    def load_position_history(self) -> list[dict[str, Any]]:
+        """Load the complete append-only PositionHistory archive for this service."""
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    self._ensure_schema()
+                    rows = self._execute(
+                        "load_position_history",
+                        """
+                        SELECT payload
+                        FROM paper_position_history
+                        WHERE state_key = %s
+                        ORDER BY position_id
+                        """,
+                        (self.state_key,),
+                    ).fetchall()
+                    # Close the SELECT transaction before decoding potentially
+                    # large JSON archives or waiting for the next Paper event.
+                    self._connect().commit()
+                    records: list[dict[str, Any]] = []
+                    total_bytes = 0
+                    for row in rows or []:
+                        raw_payload = row[0]
+                        if isinstance(raw_payload, str):
+                            payload = json.loads(raw_payload)
+                        elif isinstance(raw_payload, Mapping):
+                            payload = dict(raw_payload)
+                        else:
+                            raise ValueError("Paper position history payload must be an object")
+                        if not isinstance(payload, dict):
+                            raise ValueError("Paper position history payload must be an object")
+                        position_id = str(payload.get("position_id") or "").strip()
+                        if not position_id:
+                            raise ValueError("Paper position history record has no position_id")
+                        self._validate_json(payload)
+                        total_bytes += len(self._json_bytes(payload))
+                        records.append(payload)
+                    self.last_error = None
+                    record_postgres_read(
+                        self.EVIDENCE_TYPE,
+                        "load_position_history",
+                        len(records),
+                        total_bytes,
+                    )
+                    return records
+                except Exception as exc:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    try:
+                        if self._conn is not None:
+                            self._conn.rollback()
+                    except Exception:
+                        pass
+                    self._reset_connection()
+                    self._initialized = False
+                    if attempt == 1:
+                        raise RuntimeError(
+                            f"Unable to load durable Paper position history: {self.last_error}"
+                        ) from exc
+            raise RuntimeError("Unable to load durable Paper position history")
+
+    def save_position_history_record(self, record: Mapping[str, Any]) -> bool:
+        """Durably upsert one closed-position archive record without rewriting history."""
+        with self._lock:
+            try:
+                normalized = dict(record)
+                self._validate_json(normalized)
+                position_id = str(normalized.get("position_id") or "").strip()
+                if not position_id or len(position_id) > 200:
+                    raise ValueError("position_id must contain 1..200 characters")
+                normalized["position_id"] = position_id
+                encoded = self._json_bytes(normalized).decode("utf-8")
+                self._ensure_schema()
+                self._execute(
+                    "save_position_history_record",
+                    """
+                    INSERT INTO paper_position_history
+                        (state_key, position_id, payload, updated_at)
+                    VALUES (%s, %s, %s::jsonb, NOW())
+                    ON CONFLICT (state_key, position_id) DO UPDATE SET
+                        payload = EXCLUDED.payload,
+                        updated_at = NOW()
+                    """,
+                    (self.state_key, position_id, encoded),
+                )
+                self._connect().commit()
+                record_postgres_write(
+                    self.EVIDENCE_TYPE,
+                    len(encoded.encode("utf-8")),
+                )
                 self.last_error = None
                 return True
             except Exception as exc:
