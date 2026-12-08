@@ -228,3 +228,81 @@ def test_replica_apply_close_rejects_non_finite_fill_without_mutation(bad_quanti
         store.apply_close(position_id="RP-1", executed_quantity=bad_quantity)
 
     assert store.get("RP-1") == original
+
+def test_restore_rejects_duplicate_replica_position_ids(tmp_path):
+    path = tmp_path / "duplicate-replica-id.json"
+    first = _position()
+    payload = {
+        "version": 2,
+        "positions": [
+            ReplicaPositionStateStore._encode(__import__("dataclasses").asdict(first)),
+            ReplicaPositionStateStore._encode(__import__("dataclasses").asdict(first)),
+        ],
+    }
+    import json
+
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="duplicate replica position id"):
+        ReplicaPositionStateStore(str(path))
+
+
+def test_restore_rejects_duplicate_replica_idempotency_keys(tmp_path):
+    path = tmp_path / "duplicate-replica-key.json"
+    first = _position(position_id="RP-1")
+    second = _position(position_id="RP-2")
+    import json
+
+    payload = {
+        "version": 2,
+        "positions": [
+            ReplicaPositionStateStore._encode(__import__("dataclasses").asdict(first)),
+            ReplicaPositionStateStore._encode(__import__("dataclasses").asdict(second)),
+        ],
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="duplicate replica idempotency key"):
+        ReplicaPositionStateStore(str(path))
+
+
+def test_register_rolls_back_memory_when_persistence_fails(monkeypatch, tmp_path):
+    store = ReplicaPositionStateStore(str(tmp_path / "state.json"))
+
+    def fail_persist():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_persist_locked", fail_persist)
+    with pytest.raises(OSError, match="disk full"):
+        store.register(_position())
+
+    assert store.all() == ()
+
+
+def test_apply_close_rolls_back_memory_when_persistence_fails(monkeypatch, tmp_path):
+    store = ReplicaPositionStateStore(str(tmp_path / "state.json"))
+    original = _position()
+    store.register(original)
+
+    def fail_persist():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_persist_locked", fail_persist)
+    with pytest.raises(OSError, match="disk full"):
+        store.apply_close(position_id="RP-1", executed_quantity=0.075)
+
+    assert store.get("RP-1") == original
+
+
+def test_replica_position_rejects_untyped_status_and_normalizes_symbol():
+    with pytest.raises(ValueError, match="PositionStatus"):
+        _position(status="OPEN")
+
+    position = _position(symbol="btcusdt")
+    assert position.symbol == "BTCUSDT"
+
+
+def test_register_rejects_duplicate_idempotency_key():
+    store = ReplicaPositionStateStore()
+    store.register(_position(position_id="RP-1"))
+    with pytest.raises(ValueError, match="idempotency key"):
+        store.register(_position(position_id="RP-2"))
+
