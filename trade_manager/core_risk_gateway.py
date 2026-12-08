@@ -64,6 +64,16 @@ class CoreRiskGateway:
             if not all(math.isfinite(float(value)) for value in market_values):
                 return self._reject("INVALID_MARKET_DATA")
             exposure = self.exposure_provider.get_exposure(request.symbol) if self.exposure_provider is not None else None
+            if exposure is not None:
+                exposure_values = (
+                    exposure.exposure_percent,
+                    exposure.total_quantity,
+                    exposure.total_value,
+                )
+                if not all(math.isfinite(float(value)) for value in exposure_values):
+                    return self._reject("INVALID_SYMBOL_EXPOSURE")
+                if any(float(value) < 0 for value in exposure_values):
+                    return self._reject("INVALID_SYMBOL_EXPOSURE")
             correlation_score = 0.0
             correlation_enabled = (
                 self.controller.config.options.enable_correlation_control
@@ -79,7 +89,7 @@ class CoreRiskGateway:
                     correlation_score = float(raw_correlation)
                 except (TypeError, ValueError):
                     return self._reject("CORRELATION_DATA_UNAVAILABLE")
-                if not math.isfinite(correlation_score):
+                if not math.isfinite(correlation_score) or abs(correlation_score) > 1.0:
                     return self._reject("CORRELATION_DATA_UNAVAILABLE")
             elif correlation_enabled and self.correlation_provider is not None:
                 raw_correlation = self.correlation_provider.get_score(request.symbol)
@@ -90,7 +100,7 @@ class CoreRiskGateway:
                         correlation_score = float(raw_correlation)
                     except (TypeError, ValueError):
                         return self._reject("CORRELATION_DATA_UNAVAILABLE")
-                    if not math.isfinite(correlation_score):
+                    if not math.isfinite(correlation_score) or abs(correlation_score) > 1.0:
                         return self._reject("CORRELATION_DATA_UNAVAILABLE")
             gate = self.controller.evaluate(
                 account=portfolio,
@@ -111,17 +121,35 @@ class CoreRiskGateway:
                 leverage=1.0,
                 target_position_value=config.target_position_value,
             )
-            quantity = sizing.quantity
-            if self.quantity_normalizer is not None:
-                quantity = float(self.quantity_normalizer.normalize(symbol=request.symbol, quantity=quantity, price=request.entry_price))
-            if quantity <= 0: return self._reject("INVALID_POSITION_SIZE")
-            position_value = quantity * request.entry_price
+            sizing_values = (
+                sizing.quantity,
+                sizing.position_value,
+                sizing.risk_amount,
+                sizing.stop_distance,
+            )
+            if not all(math.isfinite(float(value)) for value in sizing_values):
+                return self._reject("INVALID_POSITION_SIZE")
+            try:
+                quantity = float(sizing.quantity)
+                if self.quantity_normalizer is not None:
+                    quantity = float(self.quantity_normalizer.normalize(
+                        symbol=request.symbol, quantity=quantity, price=request.entry_price
+                    ))
+            except (TypeError, ValueError, OverflowError):
+                return self._reject("INVALID_POSITION_SIZE")
+            if not math.isfinite(quantity) or quantity <= 0:
+                return self._reject("INVALID_POSITION_SIZE")
+            position_value = quantity * float(request.entry_price)
+            if not math.isfinite(position_value) or position_value <= 0:
+                return self._reject("INVALID_POSITION_SIZE")
             if position_value < config.minimum_position_size: return self._reject("POSITION_TOO_SMALL")
             if position_value > config.maximum_position_size: return self._reject("MAX_POSITION_EXCEEDED")
             equity = max(float(portfolio.account_equity), 0.0)
             current_exposure = max(float(portfolio.used_margin), 0.0)
             max_exposure = equity * config_for_exposure(self.position_sizer.config) / 100.0
             prospective_exposure = current_exposure + position_value
+            if not all(math.isfinite(value) for value in (equity, current_exposure, max_exposure, prospective_exposure)):
+                return self._reject("INVALID_PORTFOLIO_EXPOSURE")
             sizing_metadata = {
                 "target_position_value": float(config.target_position_value),
                 "risk_position_value": float(sizing.position_value),
@@ -141,6 +169,8 @@ class CoreRiskGateway:
                 })
             capital_required = position_value
             total_required = capital_required + max(request.estimated_fee, 0.0) + max(request.maintenance_margin, 0.0)
+            if not math.isfinite(total_required):
+                return self._reject("INVALID_CAPITAL_REQUIREMENT")
             if total_required > request.free_balance:
                 return self._reject("INSUFFICIENT_BALANCE", metadata={
                     "capital_required": capital_required,
