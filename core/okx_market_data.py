@@ -6,6 +6,7 @@ order, signing, or execution responsibilities.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Iterable
 
 import requests
@@ -51,9 +52,31 @@ def from_okx_inst_id(inst_id: str) -> str:
     return str(inst_id or "").replace("-", "").upper()
 
 
+def _valid_ohlcv(candle: dict[str, Any]) -> bool:
+    try:
+        open_time = int(candle["open_time"])
+        close_time = int(candle["close_time"])
+        open_price = float(candle["open"])
+        high_price = float(candle["high"])
+        low_price = float(candle["low"])
+        close_price = float(candle["close"])
+        volume = float(candle["volume"])
+        return (
+            open_time >= 0 and close_time > open_time
+            and all(math.isfinite(value) and value > 0 for value in
+                    (open_price, high_price, low_price, close_price))
+            and math.isfinite(volume) and volume >= 0
+            and high_price >= max(open_price, close_price, low_price)
+            and low_price <= min(open_price, close_price, high_price)
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _float(value: Any, default: float = 0.0) -> float:
     try:
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else default
     except (TypeError, ValueError):
         return default
 
@@ -112,8 +135,8 @@ class OKXMarketDataClient:
         return {
             "symbol": from_okx_inst_id(item.get("instId", "")),
             "lastPrice": last,
-            "bidPrice": bid,
-            "askPrice": ask,
+            "bidPrice": bid if bid > 0 else last,
+            "askPrice": ask if ask > 0 else last,
             "volume": _float(item.get("vol24h")),
             "quoteVolume": _float(item.get("volCcy24h")),
             "priceChangePercent": change,
@@ -134,7 +157,9 @@ class OKXMarketDataClient:
                 continue
             symbol = from_okx_inst_id(item.get("instId", ""))
             if symbol in wanted:
-                result[symbol] = self._normalize_ticker(item)
+                ticker = self._normalize_ticker(item)
+                if ticker["lastPrice"] > 0:
+                    result[symbol] = ticker
         return result
 
     def fetch_ticker(self, symbol: str) -> dict[str, Any]:
@@ -159,6 +184,8 @@ class OKXMarketDataClient:
         if item is None:
             raise OKXMarketDataError(f"OKX ticker missing for {normalized_symbol}")
         ticker = self._normalize_ticker(item)
+        if ticker["lastPrice"] <= 0:
+            raise OKXMarketDataError(f"OKX ticker price invalid for {normalized_symbol}")
         ticker["event_time"] = item.get("ts")
         return ticker
 
@@ -195,10 +222,9 @@ class OKXMarketDataClient:
                 low_price = float(row[3])
                 close_price = float(row[4])
                 volume = float(row[5])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
-            confirm = str(row[8]) == "1" if len(row) > 8 else False
-            normalized.append({
+            candle = {
                 "open_time": open_time,
                 "close_time": open_time + interval_ms - 1,
                 "open": open_price,
@@ -207,6 +233,12 @@ class OKXMarketDataClient:
                 "close": close_price,
                 "volume": volume,
                 "quote_volume": _float(row[7] if len(row) > 7 else 0.0),
+            }
+            if not _valid_ohlcv(candle) or not math.isfinite(candle["quote_volume"]) or candle["quote_volume"] < 0:
+                continue
+            confirm = str(row[8]) == "1" if len(row) > 8 else False
+            normalized.append({
+                **candle,
                 "is_closed": confirm,
                 "market_data_source": "OKX",
                 "market_data_transport": "REST_COLD_START",
