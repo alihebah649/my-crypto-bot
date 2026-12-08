@@ -416,7 +416,7 @@ def test_main_correlation_provider_rejects_non_finite_candle_values():
         ]
 
     provider = MainKlineCorrelationProvider(
-        repository=repository, candle_loader=load, minimum_observations=8
+        repository=repository, candle_loader=load, minimum_observations=10
     )
     assert provider.get_score("BTCUSDT") is None
 
