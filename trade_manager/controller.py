@@ -82,6 +82,49 @@ class PositionController:
                 if requested_exit_price < break_even_price:
                     return position
 
+            # Validate all persisted partial-close accounting before submitting
+            # another sell. Rejecting malformed state after a successful sell
+            # would leave owned quantity and lifecycle state out of sync.
+            try:
+                current_quantity = float(position.quantity)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(current_quantity) or current_quantity <= 0:
+                return None
+            if not isinstance(position.exit_metadata, dict):
+                return None
+            prior_exit_metadata = dict(position.exit_metadata)
+            try:
+                cumulative_closed_qty = float(
+                    prior_exit_metadata.get("cumulative_closed_quantity", 0.0) or 0.0
+                )
+                original_total_qty = float(
+                    prior_exit_metadata.get(
+                        "original_quantity", current_quantity + cumulative_closed_qty
+                    )
+                )
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if (
+                not math.isfinite(cumulative_closed_qty) or cumulative_closed_qty < 0
+                or not math.isfinite(original_total_qty) or original_total_qty <= 0
+                or not math.isclose(
+                    current_quantity + cumulative_closed_qty,
+                    original_total_qty,
+                    rel_tol=1e-9,
+                    abs_tol=1e-8,
+                )
+            ):
+                return None
+            raw_partial_records = prior_exit_metadata.get("partial_exit_records")
+            raw_exit_fill_records = prior_exit_metadata.get("exit_fill_records")
+            if (
+                raw_partial_records is not None and not isinstance(raw_partial_records, list)
+            ) or (
+                raw_exit_fill_records is not None and not isinstance(raw_exit_fill_records, list)
+            ):
+                return None
+
             outcome=self.execution_gateway.close_spot(
                 symbol=position.symbol,
                 quantity=position.quantity,
@@ -106,27 +149,15 @@ class PositionController:
             commission_estimated = commission <= 0
             if commission_estimated:
                 commission = 0.0
-            current_quantity = float(position.quantity)
             quantity_tolerance = max(1e-12, current_quantity * 1e-9)
             if executed_quantity > current_quantity + quantity_tolerance:
                 return None
-            executed_qty = min(current_quantity, executed_quantity)
+            executed_qty = (
+                current_quantity
+                if current_quantity - executed_quantity <= quantity_tolerance
+                else executed_quantity
+            )
             outcome_metadata = getattr(outcome, "metadata", {}) or {}
-            prior_exit_metadata = dict(position.exit_metadata or {})
-            try:
-                cumulative_closed_qty = float(
-                    prior_exit_metadata.get("cumulative_closed_quantity", 0.0) or 0.0
-                )
-                original_total_qty = float(
-                    prior_exit_metadata.get("original_quantity", current_quantity + cumulative_closed_qty)
-                )
-            except (TypeError, ValueError, OverflowError):
-                return None
-            if (
-                not math.isfinite(cumulative_closed_qty) or cumulative_closed_qty < 0
-                or not math.isfinite(original_total_qty) or original_total_qty <= 0
-            ):
-                return None
 
             if executed_qty < current_quantity:
                 entry_fee = position.entry_fee
