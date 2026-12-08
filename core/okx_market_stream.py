@@ -69,16 +69,32 @@ def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
         low_price = float(candle.get("low"))
         close_price = float(candle.get("close"))
         volume = float(candle.get("volume"))
+        raw_quote_volume = candle.get("quote_volume")
+        quote_volume = 0.0 if raw_quote_volume in (None, "") else float(raw_quote_volume)
         return (
             open_time > 0 and close_time >= open_time
             and all(math.isfinite(value) and value > 0 for value in
                     (open_price, high_price, low_price, close_price))
             and math.isfinite(volume) and volume >= 0
+            and math.isfinite(quote_volume) and quote_volume >= 0
             and high_price >= max(open_price, close_price, low_price)
             and low_price <= min(open_price, close_price, high_price)
         )
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return False
+
+
+def _strict_float(value: Any, *, missing_default: float = 0.0) -> float:
+    """Preserve a malformed present field as NaN so the row validator rejects it."""
+    if value is None or value == "":
+        return float(missing_default)
+    if isinstance(value, bool):
+        return math.nan
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+    return result if math.isfinite(result) else math.nan
 
 
 def _float(value: Any, default: float = 0.0) -> float:
@@ -369,22 +385,24 @@ class OKXMarketStream:
         for item in data:
             if not isinstance(item, Mapping):
                 continue
-            last = _float(item.get("last"))
+            last = _strict_float(item.get("last"), missing_default=math.nan)
             raw_bid = item.get("bidPx")
             raw_ask = item.get("askPx")
+            open_24h = _strict_float(item.get("open24h"))
+            if not math.isfinite(last) or not math.isfinite(open_24h):
+                continue
             row = {
                 "symbol": symbol,
                 "lastPrice": last,
-                "bidPrice": last if raw_bid in (None, "") else _float(raw_bid, math.nan),
-                "askPrice": last if raw_ask in (None, "") else _float(raw_ask, math.nan),
-                "volume": _float(item.get("vol24h")),
-                "quoteVolume": _float(item.get("volCcy24h")),
+                "bidPrice": last if raw_bid in (None, "") else _strict_float(raw_bid, missing_default=math.nan),
+                "askPrice": last if raw_ask in (None, "") else _strict_float(raw_ask, missing_default=math.nan),
+                "volume": _strict_float(item.get("vol24h")),
+                "quoteVolume": _strict_float(item.get("volCcy24h")),
                 "priceChangePercent": (
-                    (last - _float(item.get("open24h"))) / _float(item.get("open24h")) * 100.0
-                    if _float(item.get("open24h")) > 0 else 0.0
+                    (last - open_24h) / open_24h * 100.0 if open_24h > 0 else 0.0
                 ),
-                "highPrice": _float(item.get("high24h")),
-                "lowPrice": _float(item.get("low24h")),
+                "highPrice": _strict_float(item.get("high24h")),
+                "lowPrice": _strict_float(item.get("low24h")),
                 "event_time": event_time,
                 "received_at": now,
                 "market_data_source": "OKX",
@@ -419,7 +437,9 @@ class OKXMarketStream:
                 open_price, high_price, low_price, close_price = (
                     float(item[1]), float(item[2]), float(item[3]), float(item[4])
                 )
-                volume = float(item[5])
+                volume = _strict_float(item[5], missing_default=math.nan)
+                if not math.isfinite(volume):
+                    continue
             except (TypeError, ValueError):
                 continue
             closed = str(item[8]) == "1" if len(item) > 8 else False
@@ -431,7 +451,7 @@ class OKXMarketStream:
                 "low": low_price,
                 "close": close_price,
                 "volume": volume,
-                "quote_volume": _float(item[7] if len(item) > 7 else 0.0),
+                "quote_volume": _strict_float(item[7] if len(item) > 7 else 0.0),
                 "is_closed": closed,
                 "event_time": event_time,
                 "received_at": now,
