@@ -280,3 +280,50 @@ def test_main_paper_trial_veto_never_applies_to_swing_or_other_failed_gates():
         trade_mode="SCALP",
         paper_trial_seller_pressure_veto=True,
     ) is None
+
+
+def test_selective_gate_rejects_non_finite_rsi_evidence():
+    for value in (float("nan"), float("inf"), -float("inf"), "not-a-number"):
+        assert selective_entry_veto(
+            {"rsi5m": value},
+            {"failed_gate": "SELLER_PRESSURE_NOT_INVALIDATED"},
+            trade_mode="SCALP",
+        ) == "INVALID_ENTRY_V2_RSI_METRIC"
+
+
+def test_selective_gate_rejects_non_finite_adaptive_volume_evidence():
+    for value in (float("nan"), float("inf"), "invalid"):
+        assert selective_entry_veto(
+            {"rsi5m": 39.0},
+            _shadow(volume_ratio_5m=value),
+            trade_mode="SCALP",
+        ) == "INVALID_ENTRY_V2_VOLUME_METRIC"
+
+
+def test_selective_gate_rejects_non_finite_recovery_trigger_count():
+    for value in (float("nan"), float("inf"), -1, 1.5):
+        assert selective_entry_veto(
+            {"rsi5m": 39.0},
+            _shadow(recovery_trigger_count=value),
+            trade_mode="SCALP",
+        ) == "INVALID_ENTRY_V2_RECOVERY_COUNT"
+
+
+def test_selective_gate_rejects_non_finite_mtf_stop_and_score_metrics():
+    assert selective_entry_veto(
+        {"rsi5m": 39.0, "mtf_net": float("nan")},
+        _shadow(),
+        trade_mode="SCALP",
+    ) == "INVALID_ENTRY_V2_MTF_METRIC"
+
+    assert selective_entry_veto(
+        {"rsi5m": 39.0},
+        dict(_shadow(), stop_distance_percent=float("inf")),
+        trade_mode="SCALP",
+    ) == "INVALID_ENTRY_V2_STOP_DISTANCE"
+
+    assert selective_entry_veto(
+        {"rsi5m": 39.0, "scalp_score": float("nan")},
+        _shadow(),
+        trade_mode="SCALP",
+    ) == "INVALID_ENTRY_V2_SCALP_SCORE"
