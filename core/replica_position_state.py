@@ -403,7 +403,9 @@ class ReplicaPositionStateStore:
             version = payload.get("version")
             if type(version) is not int or version not in {1, 2}:
                 raise ValueError("unsupported replica position state version")
-            raw_positions = payload.get("positions", [])
+            if "positions" not in payload:
+                raise ValueError("replica position snapshot is missing positions")
+            raw_positions = payload["positions"]
             if not isinstance(raw_positions, list):
                 raise ValueError("replica position snapshot positions must be a list")
             restored: dict[str, ReplicaPositionRecord] = {}
