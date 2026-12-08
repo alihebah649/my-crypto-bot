@@ -193,6 +193,11 @@ class ClosedTrade:
                 or normalized["entry_fee"] < 0 or normalized["exit_fee"] < 0
             ):
                 raise ValueError(f"fill_details[{index}] contains invalid quantity, price or fees")
+            expected_gross = (normalized["price"] - self.entry_price) * normalized["quantity"]
+            if not math.isfinite(expected_gross) or not math.isclose(
+                normalized["gross_profit"], expected_gross, rel_tol=1e-9, abs_tol=1e-8
+            ):
+                raise ValueError(f"fill_details[{index}] gross PnL does not reconcile with the entry price")
             expected_net = (
                 normalized["gross_profit"]
                 - normalized["entry_fee"]
