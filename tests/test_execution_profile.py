@@ -13,6 +13,7 @@ from trade_manager.integration_contracts import ExecutionRequest, ExecutionSide
 class CaptureAdapter(ExecutionAdapter):
     def __init__(self):
         super().__init__("BINANCE")
+        self.live_orders_enabled = True
         self.connected = False
         self.last_request = None
 
