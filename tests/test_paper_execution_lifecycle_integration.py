@@ -96,6 +96,8 @@ def test_partial_sell_keeps_remaining_owned_quantity_open():
     # Keep the real Paper adapter for BUY, but make the SELL response a
     # deterministic PARTIALLY_FILLED result. The controller consumes it
     # through CoreExecutionGateway and retains the owned remainder.
+    original_execute = runtime.execution_adapter.execute
+
     def partial_sell(request):
         executed = request.quantity / 2.0
         current_price = runtime.execution_adapter.market_prices[request.symbol]
@@ -125,3 +127,20 @@ def test_partial_sell_keeps_remaining_owned_quantity_open():
     assert stored.quantity == pytest.approx(original_quantity / 2.0)
     assert runtime.execution_adapter.balance.assets["BTCUSDT"] == pytest.approx(original_quantity / 2.0)
     assert stored.realized_pnl == pytest.approx(-(position.entry_fee + partial_fees[0]))
+
+    # Restore the genuine Paper adapter for the final tranche. The trade-level
+    # exit audit must include both this fill and the earlier partial fill.
+    runtime.execution_adapter.market_prices["BTCUSDT"] = 110.0
+    runtime.execution_adapter.execute = original_execute
+    closed = runtime.facade.close_position(position.position_id, 110.0)
+
+    assert closed is not None
+    assert closed.status is PositionStatus.CLOSED
+    exit_meta = closed.exit_metadata
+    assert exit_meta["exit_fill_history_complete"] is True
+    assert len(exit_meta["exit_fill_records"]) == 2
+    assert sum(fill["quantity"] for fill in exit_meta["exit_fill_records"]) == pytest.approx(original_quantity)
+    assert exit_meta["weighted_average_exit_price"] == pytest.approx(105.0)
+    assert exit_meta["exit_price"] == pytest.approx(110.0)
+    assert sum(fill["gross_pnl"] for fill in exit_meta["exit_fill_records"]) == pytest.approx(closed.gross_pnl)
+    assert sum(fill["commission"] for fill in exit_meta["exit_fill_records"]) == pytest.approx(closed.exit_fee)
