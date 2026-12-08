@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+import subprocess
+import sys
 
 import pytest
 
@@ -105,3 +107,20 @@ def test_history_validation_rejects_duplicate_ordered_identity():
     )
     with pytest.raises(ValueError, match="duplicate history identity"):
         _validate_history_rows(cursor, set(), _FakeRecord, batch_size=1)
+
+    
+def test_preflight_history_model_import_does_not_load_exchange_adapters():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from scripts.neon_paper_state_preflight import run_preflight; "
+            "from trade_manager_history_record import PositionHistoryRecord; "
+            "import sys; assert 'binance' not in sys.modules; "
+            "assert PositionHistoryRecord.__name__ == 'PositionHistoryRecord'",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
