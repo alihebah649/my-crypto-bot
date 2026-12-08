@@ -222,7 +222,7 @@ class OKXMarketDataClient:
                 low_price = float(row[3])
                 close_price = float(row[4])
                 volume = float(row[5])
-            except (TypeError, ValueError, OverflowError):
+            except (TypeError, ValueError, OverflowError, IndexError):
                 continue
             candle = {
                 "open_time": open_time,
