@@ -218,3 +218,57 @@ def test_runtime_rejects_infinite_entry_risk_values():
     ))
     assert approval.approved is False
     assert approval.reason == "INVALID_ENTRY_PRICE"
+
+def test_legacy_execution_order_rules_cannot_mark_nan_quantity_valid():
+    from core.execution_exceptions import InvalidQuantityError
+
+    request = ExecutionRequest(symbol="BTCUSDT", side=OrderSide.BUY, quantity=float("nan"))
+    with pytest.raises(InvalidQuantityError):
+        ExecutionValidator().validate_order_rules(request)
+    assert request.validated is False
+
+
+def test_execution_validator_rejects_unknown_order_type():
+    request = ExecutionRequest(
+        symbol="BTCUSDT", side=OrderSide.BUY,
+        order_type="UNKNOWN", price=100.0, quantity=1.0,
+    )
+    report = ExecutionValidator().validate(request)
+    assert report.valid is False
+    assert any("order type" in error.lower() for error in report.errors)
+
+
+def test_account_snapshot_and_registered_capital_reject_non_finite_values():
+    from core.account_risk_gate import AccountExecutionSnapshot
+    from core.account_connection import AccountConnection, CredentialReference
+    from core.account_registry import AccountRole, RegisteredAccount
+    from core.execution_profile import ExecutionProfile
+
+    with pytest.raises(ValueError, match="finite"):
+        AccountExecutionSnapshot(float("inf"), 100.0)
+    connection = AccountConnection(
+        connection_id="non-finite-capital",
+        profile=ExecutionProfile.paper(),
+        credential=CredentialReference("vault://test/non-finite-capital"),
+    )
+    with pytest.raises(ValueError, match="finite"):
+        RegisteredAccount(
+            connection=connection, role=AccountRole.FOLLOWER,
+            capital_basis=float("nan"),
+        )
+
+
+def test_exchange_protection_rejects_non_finite_request_and_bad_exchange_values():
+    from core.binance_protection import BinanceSpotProtection, ProtectionRequest
+
+    with pytest.raises(ValueError, match="finite"):
+        ProtectionRequest(
+            "BTCUSDT", 1.0, 110.0, 90.0, float("nan")
+        ).validate()
+    assert BinanceSpotProtection.has_active_sell_protection(
+        [{
+            "side": "SELL", "status": "NEW", "type": "STOP_LOSS_LIMIT",
+            "origQty": "NaN", "stopPrice": "90",
+        }],
+        quantity=1.0, stop_price=90.0,
+    ) is False
