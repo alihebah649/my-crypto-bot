@@ -380,6 +380,18 @@ class BinanceExecutionAdapter(ExecutionAdapter):
                     executed_qty
                 )
 
+        requested_quantity = quantity
+        if quote_quantity is not None:
+            if executed_qty > 0 and avg_price > 0:
+                requested_quantity = quote_quantity / avg_price
+                if not math.isfinite(requested_quantity) or requested_quantity <= 0:
+                    raise ExchangeError(
+                        "Binance quote-order fill cannot be converted to a finite base quantity.",
+                        request.request_id,
+                    )
+            else:
+                requested_quantity = 0.0
+
         requested_price = (
             request.price
             if request.price is not None
@@ -414,12 +426,12 @@ class BinanceExecutionAdapter(ExecutionAdapter):
                 raw.get("status", "")
             ),
             requested_price=request.price,
-            requested_quantity=request.quantity,
+            requested_quantity=requested_quantity,
             executed_price=avg_price,
             executed_quantity=executed_qty,
             remaining_quantity=max(
                 0.0,
-                request.quantity - executed_qty,
+                requested_quantity - executed_qty,
             ),
             average_price=avg_price,
             fees=OrderFees(),
