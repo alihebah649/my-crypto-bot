@@ -265,6 +265,11 @@ class PositionHistoryRepository:
 
     def add_record(self, record: PositionHistoryRecord) -> None:
         with self._lock:
+            if not isinstance(record, PositionHistoryRecord):
+                raise TypeError("record must be a PositionHistoryRecord")
+            # Records are mutable for compatibility, so re-check invariants at
+            # every persistence boundary, not only during initial construction.
+            record.__post_init__()
             if self._durable_store is not None:
                 saver = getattr(self._durable_store, "save_position_history_record", None)
                 if not callable(saver) or not saver(asdict(record)):
