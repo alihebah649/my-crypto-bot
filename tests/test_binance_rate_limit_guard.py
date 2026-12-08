@@ -141,7 +141,7 @@ def test_btc_crash_guard_reuses_current_cycle_mtf_hourly_series():
     assert rows == hourly[-6:]
     assert rows is not hourly
     assert rows[0] is not hourly[-6]
-    assert rows[-1]["open_time"] == 59
+    assert rows[-1]["open_time"] == hourly[-1]["open_time"]
 
 
 def test_btc_crash_guard_preserves_existing_fetch_when_mtf_history_is_short():
