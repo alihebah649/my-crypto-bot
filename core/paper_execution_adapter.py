@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import math
 import os
 import tempfile
 from typing import Any, Optional
@@ -43,10 +44,10 @@ class PaperExecutionAdapter(ExecutionAdapter):
     def __init__(self, initial_cash: float = 1000.0, fee_rate: float = 0.001,
                  state_path: Optional[str] = None) -> None:
         super().__init__("PAPER")
-        if initial_cash < 0:
-            raise ValueError("initial_cash must be non-negative")
-        if fee_rate < 0:
-            raise ValueError("fee_rate must be non-negative")
+        if not math.isfinite(float(initial_cash)) or initial_cash < 0:
+            raise ValueError("initial_cash must be a finite non-negative number")
+        if not math.isfinite(float(fee_rate)) or fee_rate < 0:
+            raise ValueError("fee_rate must be a finite non-negative number")
         self.fee_rate = float(fee_rate)
         self.balance = PaperBalance(cash=float(initial_cash))
         self.orders: dict[str, ExecutionResult] = {}
@@ -66,9 +67,12 @@ class PaperExecutionAdapter(ExecutionAdapter):
         return self._connected
 
     def set_market_price(self, symbol: str, price: float) -> None:
-        price = float(price)
-        if price <= 0:
-            raise ValueError("market price must be positive")
+        try:
+            price = float(price)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("market price must be finite and positive") from exc
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError("market price must be finite and positive")
         self.market_prices[symbol.upper()] = price
         self._persist_state()
 
@@ -81,11 +85,15 @@ class PaperExecutionAdapter(ExecutionAdapter):
     def execute(self, request: ExecutionRequest) -> ExecutionResult:
         symbol = request.symbol.upper()
         price = request.price if request.price is not None else self.get_market_price(symbol)
-        quantity = float(request.quantity)
+        try:
+            quantity = float(request.quantity)
+            price = float(price)
+        except (TypeError, ValueError):
+            return self._rejected(request, RejectReason.INVALID_PRICE)
 
-        if quantity <= 0:
+        if not math.isfinite(quantity) or quantity <= 0:
             return self._rejected(request, RejectReason.INVALID_QUANTITY)
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             return self._rejected(request, RejectReason.INVALID_PRICE)
 
         gross = price * quantity
@@ -220,6 +228,9 @@ class PaperExecutionAdapter(ExecutionAdapter):
         reserved = float(payload.get("reserved", 0.0))
         assets = {str(k).upper(): float(v) for k, v in payload.get("assets", {}).items()}
         prices = {str(k).upper(): float(v) for k, v in payload.get("market_prices", {}).items()}
+        numeric_values = [cash, reserved, *assets.values(), *prices.values(), self.fee_rate]
+        if not all(math.isfinite(value) for value in numeric_values):
+            raise ValueError("persisted Paper balances and prices must be finite")
         if cash < -1e-9 or reserved < -1e-9 or any(v < -1e-9 for v in assets.values()):
             raise ValueError("persisted Paper balances cannot be negative")
         if any(v <= 0.0 for v in prices.values()):
