@@ -38,6 +38,7 @@ from .integration_contracts import RiskSizingRequest
 from .models import Position, PositionStatus
 from .part6_risk import LossTracker, MarketContext, PortfolioSnapshot, PositionSizeCalculator, RiskConfig, RiskController, SymbolExposure
 from .repository import PositionRepository
+from .risk_periods import period_keys
 
 
 @dataclass(slots=True)
@@ -179,16 +180,33 @@ class _PaperLossPeriodLedger:
     """Rebuild Part-6 period loss totals from persisted closed positions."""
     def __init__(self, tracker: LossTracker) -> None: self.tracker = tracker; self._lock = threading.RLock()
 
-    def sync(self, positions: list[Position]) -> None:
-        now = datetime.now(timezone.utc); day_key = now.strftime("%Y-%m-%d"); week_key = now.strftime("%G-W%V"); month_key = now.strftime("%Y-%m")
+    def sync(
+        self,
+        positions: list[Position],
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        # Persist timestamps in UTC, but classify risk windows in the same
+        # Asia/Aden reporting timezone used by the bot's period policy.
+        current = now or datetime.now(timezone.utc)
+        day_key, week_key, month_key = period_keys(current)
         daily = weekly = monthly = 0.0
         with self._lock:
             for position in positions:
-                if position.status is not PositionStatus.CLOSED: continue
-                closed = datetime.fromtimestamp(position.closed_at or position.opened_at, timezone.utc)
-                if closed.strftime("%Y-%m-%d") == day_key: daily += float(position.realized_pnl)
-                if closed.strftime("%G-W%V") == week_key: weekly += float(position.realized_pnl)
-                if closed.strftime("%Y-%m") == month_key: monthly += float(position.realized_pnl)
+                if position.status is not PositionStatus.CLOSED:
+                    continue
+                closed = datetime.fromtimestamp(
+                    position.closed_at or position.opened_at,
+                    timezone.utc,
+                )
+                closed_day, closed_week, closed_month = period_keys(closed)
+                pnl = float(position.realized_pnl)
+                if closed_day == day_key:
+                    daily += pnl
+                if closed_week == week_key:
+                    weekly += pnl
+                if closed_month == month_key:
+                    monthly += pnl
             self.tracker.update(daily_pnl=daily, weekly_pnl=weekly, monthly_pnl=monthly)
 
 
