@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import Any
 
 
@@ -16,11 +17,11 @@ def audit_5m_entry_freshness(
 ) -> dict[str, Any]:
     """Return freshness metadata for a 5m strategy snapshot.
 
-    The active strategy always scores ``candles_5m[:-1]``. Therefore the
-    penultimate raw candle is the exact candle used for the decision, even when
-    the newest raw row happens to be closed. This function mirrors that runtime
-    contract exactly. The separate ``entry_execution_freshness_allowed``
-    helper uses this metadata as a narrow data-integrity guard.
+    Explicitly unconfirmed rows are removed first, matching the strategy's
+    candle selector. The latest remaining row is then checked against its
+    close timestamp to determine whether it is still forming. The separate
+    ``entry_execution_freshness_allowed`` helper uses this metadata as a
+    narrow data-integrity guard.
     """
     now = float(captured_at if captured_at is not None else time.time())
     result: dict[str, Any] = {
@@ -42,7 +43,23 @@ def audit_5m_entry_freshness(
     if not candles_5m:
         return result
 
-    latest = candles_5m[-1]
+    # Keep freshness aligned with the strategy: an explicitly unconfirmed
+    # candle is not a decision candle, even if its nominal close timestamp is
+    # already in the past (for example, after a dropped WebSocket confirm event).
+    verified_rows = [
+        row for row in candles_5m
+        if not (
+            isinstance(row, Mapping)
+            and (
+                ("is_closed" in row and not isinstance(row.get("is_closed"), bool))
+                or row.get("is_closed") is False
+            )
+        )
+    ]
+    if not verified_rows:
+        return result
+
+    latest = verified_rows[-1]
     latest_open = latest.get("open_time")
     latest_close = latest.get("close_time")
     result["latest_raw_open_time_ms"] = latest_open
@@ -54,18 +71,14 @@ def audit_5m_entry_freshness(
         except (TypeError, ValueError):
             result["latest_raw_candle_open"] = False
 
-    if len(candles_5m) < 1:
-        return result
-
-    # The strategy uses the latest raw candle when it is already closed. When
-    # the newest row is still open, it excludes that row and uses the previous
-    # closed candle instead. Keep this audit contract identical to execution.
+    # After removing explicitly unconfirmed rows, the strategy uses the last
+    # row only when its close timestamp proves it has completed.
     if result["latest_raw_candle_open"]:
-        if len(candles_5m) < 2:
+        if len(verified_rows) < 2:
             return result
-        decision = candles_5m[-2]
+        decision = verified_rows[-2]
     else:
-        decision = candles_5m[-1]
+        decision = verified_rows[-1]
     decision_open = decision.get("open_time")
     decision_close = decision.get("close_time")
     result["decision_candle_open_time_ms"] = decision_open
