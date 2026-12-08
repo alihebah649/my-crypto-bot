@@ -34,3 +34,33 @@ def test_daily_limit_breach_locks():
     assert result.decision is RiskDecision.REJECTED
     assert result.reject_reason.name == "DAILY_LOSS_LIMIT"
     assert controller.lock_manager.is_locked() is True
+
+import math
+import pytest
+from trade_manager.part6_risk import RiskRejectReason
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_value"),
+    [
+        ("daily_pnl", float("nan")),
+        ("weekly_pnl", float("inf")),
+        ("monthly_pnl", float("-inf")),
+    ],
+)
+def test_non_finite_period_loss_snapshot_blocks_new_entries(field, invalid_value):
+    controller = RiskController(RiskConfig())
+    controller.loss_tracker.update(**{field: invalid_value})
+
+    result = controller.evaluate(
+        account=_account(-10.0),
+        symbol="BTCUSDT",
+        signal="SWING",
+        market=_market(),
+    )
+
+    assert result.decision is RiskDecision.REJECTED
+    assert result.reject_reason is RiskRejectReason.INVALID_RISK_DATA
+    assert result.metadata["reason"] == "NON_FINITE_LOSS_SNAPSHOT"
+    assert result.metadata["invalid_fields"] == [field]
+
