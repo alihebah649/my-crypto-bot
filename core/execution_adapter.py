@@ -222,8 +222,10 @@ class BinanceExecutionAdapter(ExecutionAdapter):
 
         if side == OrderSide.BUY:
             return Client.SIDE_BUY
+        if side == OrderSide.SELL:
+            return Client.SIDE_SELL
 
-        return Client.SIDE_SELL
+        raise ExchangeError(f"Unsupported order side: {side!r}")
 
     def _convert_status(
         self,
