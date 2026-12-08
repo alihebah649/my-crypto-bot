@@ -144,3 +144,32 @@ def test_partial_sell_keeps_remaining_owned_quantity_open():
     assert exit_meta["exit_price"] == pytest.approx(110.0)
     assert sum(fill["gross_pnl"] for fill in exit_meta["exit_fill_records"]) == pytest.approx(closed.gross_pnl)
     assert sum(fill["commission"] for fill in exit_meta["exit_fill_records"]) == pytest.approx(closed.exit_fee)
+
+
+def test_inconsistent_partial_close_metadata_is_rejected_before_paper_sell():
+    runtime = build_runtime()
+    position = runtime.open_position("BTCUSDT", 100.0, 96.0)
+    assert position is not None
+    quantity_before = runtime.execution_adapter.balance.assets["BTCUSDT"]
+    position.exit_metadata = {
+        "original_quantity": position.quantity * 2.0,
+        "cumulative_closed_quantity": 0.0,
+    }
+    sell_calls = []
+    original_execute = runtime.execution_adapter.execute
+
+    def tracked_execute(request):
+        if request.side.value == "SELL":
+            sell_calls.append(request)
+        return original_execute(request)
+
+    runtime.execution_adapter.execute = tracked_execute
+
+    result = runtime.facade.close_position(position.position_id, 90.0)
+
+    assert result is None
+    assert sell_calls == []
+    stored = runtime.repository.get(position.position_id)
+    assert stored is not None
+    assert stored.status is PositionStatus.OPEN
+    assert runtime.execution_adapter.balance.assets["BTCUSDT"] == pytest.approx(quantity_before)
