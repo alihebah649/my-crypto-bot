@@ -452,6 +452,86 @@ class ShadowTradeManagerRuntime:
             "paper_account_state": account,
         }
 
+    @staticmethod
+    def _stable_position_restore_projection(position_state: Any) -> dict[str, Any]:
+        """Normalize only durable position fields for local/Neon conflict checks."""
+        if not isinstance(position_state, dict):
+            raise ValueError("Paper position state must be an object")
+        raw_positions = position_state.get("positions")
+        if not isinstance(raw_positions, list):
+            raise ValueError("Paper position state must contain a positions list")
+
+        cutoff = time.time() - 40.0 * 24.0 * 60.0 * 60.0
+        transient_fields = {
+            "current_price",
+            "highest_price",
+            "lowest_price",
+            "max_profit_percent",
+            "max_drawdown_percent",
+        }
+        positions: list[dict[str, Any]] = []
+        for raw in raw_positions:
+            if not isinstance(raw, dict):
+                raise ValueError("Paper position state contains a non-object record")
+            position = dict(raw)
+            raw_status = position.get("status")
+            if isinstance(raw_status, dict):
+                status = str(raw_status.get("__enum__", "")).rsplit(":", 1)[-1].upper()
+            else:
+                status = str(raw_status or "").rsplit(":", 1)[-1].upper()
+            if status == "CLOSED":
+                try:
+                    closed_at = float(position.get("closed_at") or position.get("opened_at") or 0.0)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError("Closed Paper position has an invalid timestamp") from exc
+                if not math.isfinite(closed_at):
+                    raise ValueError("Closed Paper position has a non-finite timestamp")
+                if closed_at < cutoff:
+                    continue
+            for field_name in transient_fields:
+                position.pop(field_name, None)
+            positions.append(position)
+
+        positions.sort(key=lambda item: str(item.get("position_id") or ""))
+        return {"version": position_state.get("version"), "positions": positions}
+
+    def _assert_local_snapshot_matches_durable(self, durable_payload: Any) -> None:
+        """Never overwrite locally persisted Paper changes with an older Neon row."""
+        if not isinstance(durable_payload, dict):
+            raise ValueError("Durable Paper state must be an object")
+        durable_positions = durable_payload.get("position_state")
+        durable_account = durable_payload.get("paper_account_state")
+        if not isinstance(durable_positions, dict) or not isinstance(durable_account, dict):
+            raise ValueError("Durable Paper state is incomplete")
+
+        repository_path = str(getattr(self.repository, "persistence_path", "") or "").strip()
+        account_path = str(getattr(self.execution_adapter, "state_path", "") or "").strip()
+        cutoff = time.time() - 40.0 * 24.0 * 60.0 * 60.0
+
+        if repository_path and os.path.isfile(repository_path):
+            local_positions = self.repository.export_snapshot(closed_since_epoch=cutoff)
+            local_projection = self._stable_position_restore_projection(local_positions)
+            durable_projection = self._stable_position_restore_projection(durable_positions)
+            if self._paper_state_fingerprint({"position_state": local_projection}) != self._paper_state_fingerprint(
+                {"position_state": durable_projection}
+            ):
+                raise RuntimeError(
+                    "LOCAL_POSITION_STATE_CONFLICT_WITH_NEON; REFUSING_TO_OVERWRITE_LOCAL_STATE"
+                )
+
+        if account_path and os.path.isfile(account_path):
+            local_account = dict(self.execution_adapter.export_snapshot())
+            durable_account = dict(durable_account)
+            # Market prices are transient and are intentionally reloaded from the market feed.
+            local_account["market_prices"] = {}
+            durable_account["market_prices"] = {}
+            if self._paper_state_fingerprint({"paper_account_state": local_account}) != self._paper_state_fingerprint(
+                {"paper_account_state": durable_account}
+            ):
+                raise RuntimeError(
+                    "LOCAL_PAPER_ACCOUNT_CONFLICT_WITH_NEON; REFUSING_TO_OVERWRITE_LOCAL_STATE"
+                )
+
     def _restore_durable_paper_state(self, payload: Dict[str, Any]) -> None:
         if not isinstance(payload, dict) or payload.get("schema_version") != 1:
             raise ValueError("unsupported durable Paper runtime state version")
@@ -731,6 +811,10 @@ class ShadowTradeManagerRuntime:
         try:
             payload = store.load()
             if payload is not None:
+                # A failed Neon write can leave a newer committed local JSON
+                # snapshot. Compare every locally present half before restoring
+                # Neon; if either conflicts, preserve it and block entries.
+                self._assert_local_snapshot_matches_durable(payload)
                 self._restore_durable_paper_state(payload)
                 self._paper_state_fingerprint_value = self._paper_state_fingerprint(
                     self._export_durable_paper_state()
