@@ -1584,3 +1584,67 @@ def test_main_hosted_venue_ticker_poller_preserves_explicit_interval_override(mo
     finally:
         lab.close()
 
+def test_btc_crash_guard_uses_latest_closed_candle_when_no_open_row_exists():
+    runner = _runner(FakeDatabase())
+    lab = runner.labs["BYBIT"]
+    try:
+        now = 1_720_000_000.0
+        rows = [
+            {
+                "open_time": int((now - age - 3600.0) * 1000),
+                "close_time": int((now - age) * 1000),
+                "open": close,
+                "high": close + 1.0,
+                "low": close - 1.0,
+                "close": close,
+                "volume": 100.0,
+                "is_closed": True,
+                "received_at": now,
+            }
+            for age, close in ((180.0, 100.0), (120.0, 98.0), (60.0, 94.0))
+        ]
+        lab.stream.get_kline_history = lambda symbol, interval, limit: rows
+
+        ready, crashing, drop = lab._btc_crash_state(now)
+
+        assert ready is True
+        assert crashing is True
+        assert drop == pytest.approx(-6.0)
+    finally:
+        runner.close()
+
+
+def test_btc_crash_guard_ignores_stale_unconfirmed_rows_inside_history():
+    runner = _runner(FakeDatabase())
+    lab = runner.labs["OKX"]
+    try:
+        now = 1_720_000_000.0
+        rows = [
+            {
+                "open_time": int((now - age - 3600.0) * 1000),
+                "close_time": int((now - age) * 1000),
+                "open": close,
+                "high": close + 1.0,
+                "low": close - 1.0,
+                "close": close,
+                "volume": 100.0,
+                "is_closed": is_closed,
+                "received_at": now,
+            }
+            for age, close, is_closed in (
+                (240.0, 100.0, True),
+                (180.0, 80.0, False),
+                (120.0, 98.0, True),
+                (60.0, 97.0, True),
+            )
+        ]
+        lab.stream.get_kline_history = lambda symbol, interval, limit: rows
+
+        ready, crashing, drop = lab._btc_crash_state(now)
+
+        assert ready is True
+        assert crashing is True
+        assert drop == pytest.approx(-3.0)
+    finally:
+        runner.close()
+
