@@ -91,6 +91,7 @@ def test_partial_sell_keeps_remaining_owned_quantity_open():
     position = runtime.open_position("BTCUSDT", 100.0, 96.0)
     assert position is not None
     original_quantity = position.quantity
+    partial_fees = []
 
     # Keep the real Paper adapter for BUY, but make the SELL response a
     # deterministic PARTIALLY_FILLED result. The controller consumes it
@@ -99,6 +100,7 @@ def test_partial_sell_keeps_remaining_owned_quantity_open():
         executed = request.quantity / 2.0
         current_price = runtime.execution_adapter.market_prices[request.symbol]
         fee = executed * current_price * runtime.execution_adapter.fee_rate
+        partial_fees.append(fee)
         runtime.execution_adapter.balance.assets[request.symbol] = original_quantity - executed
         runtime.execution_adapter.balance.cash += executed * current_price - fee
         return SimpleNamespace(
@@ -122,4 +124,4 @@ def test_partial_sell_keeps_remaining_owned_quantity_open():
     assert stored.status is PositionStatus.OPEN
     assert stored.quantity == pytest.approx(original_quantity / 2.0)
     assert runtime.execution_adapter.balance.assets["BTCUSDT"] == pytest.approx(original_quantity / 2.0)
-    assert stored.realized_pnl == pytest.approx(-(position.entry_fee + fee))
+    assert stored.realized_pnl == pytest.approx(-(position.entry_fee + partial_fees[0]))
