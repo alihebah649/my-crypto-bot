@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from enum import Enum
 import json
+import math
 import os
 import tempfile
 import threading
@@ -49,12 +50,46 @@ class ReplicaPositionRecord:
         for name in ("position_id", "connection_id", "source_intent_id", "symbol"):
             if not str(getattr(self, name)).strip():
                 raise ValueError(f"{name} must not be empty")
-        if self.quantity <= 0.0:
+
+        numeric_fields = {
+            "quantity": self.quantity,
+            "remaining_quantity": self.remaining_quantity,
+            "entry_price": self.entry_price,
+            "opened_at": self.opened_at,
+            "updated_at": self.updated_at,
+        }
+        if self.stop_loss_price is not None:
+            numeric_fields["stop_loss_price"] = self.stop_loss_price
+        if self.closed_at is not None:
+            numeric_fields["closed_at"] = self.closed_at
+
+        normalized = {}
+        for name, raw_value in numeric_fields.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            normalized[name] = value
+
+        quantity = normalized["quantity"]
+        remaining_quantity = normalized["remaining_quantity"]
+        entry_price = normalized["entry_price"]
+        if quantity <= 0.0:
             raise ValueError("quantity must be positive")
-        if self.remaining_quantity < 0.0 or self.remaining_quantity > self.quantity + 1e-12:
+        if remaining_quantity < 0.0 or remaining_quantity > quantity + 1e-12:
             raise ValueError("remaining_quantity must be within [0, quantity]")
-        if self.entry_price <= 0.0:
+        if entry_price <= 0.0:
             raise ValueError("entry_price must be positive")
+        if self.stop_loss_price is not None and normalized["stop_loss_price"] <= 0.0:
+            raise ValueError("stop_loss_price must be positive")
+        for name in ("opened_at", "updated_at", "closed_at"):
+            if name in normalized and normalized[name] < 0.0:
+                raise ValueError(f"{name} must not be negative")
+
+        for name, value in normalized.items():
+            object.__setattr__(self, name, value)
 
         now = time.time()
         master_position_id = self.master_position_id.strip() or self.position_id
@@ -93,9 +128,12 @@ class ReplicaPositionRecord:
         )
 
     def close_quantity(self, close_fraction: float) -> float:
-        fraction = float(close_fraction)
-        if not 0.0 < fraction <= 1.0:
-            raise ValueError("close_fraction must be in (0, 1]")
+        try:
+            fraction = float(close_fraction)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("close_fraction must be finite and in (0, 1]") from exc
+        if not math.isfinite(fraction) or not 0.0 < fraction <= 1.0:
+            raise ValueError("close_fraction must be finite and in (0, 1]")
         if not self.is_active:
             return 0.0
         return self.remaining_quantity * fraction
@@ -217,9 +255,12 @@ class ReplicaPositionStateStore:
         master_close_position_id: str | None = None,
         exchange_order_id: str | None = None,
     ) -> ReplicaPositionRecord:
-        quantity = float(executed_quantity)
-        if quantity <= 0.0:
-            raise ValueError("executed_quantity must be positive")
+        try:
+            quantity = float(executed_quantity)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("executed_quantity must be finite and positive") from exc
+        if not math.isfinite(quantity) or quantity <= 0.0:
+            raise ValueError("executed_quantity must be finite and positive")
 
         with self._lock:
             current = self._positions.get(position_id)
@@ -308,7 +349,7 @@ class ReplicaPositionStateStore:
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_path, self.persistence_path)
