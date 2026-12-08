@@ -216,6 +216,7 @@ def selective_entry_veto(
             and stop_distance_percent is not None
             and stop_distance_percent < BEAR_RECLAIM_STOP_MAX_PERCENT
             and scalp_score >= BEAR_RECLAIM_MIN_SCORE
+            and rsi5m is not None
             and rsi5m < BEAR_RECLAIM_MAX_RSI
             and not higher_low
         ):
