@@ -132,6 +132,17 @@ class PostgresPaperRuntimeStateStore:
             )
             """,
         )
+        self._execute(
+            "create_position_history_meta_table",
+            """
+            CREATE TABLE IF NOT EXISTS paper_position_history_meta (
+                state_key TEXT PRIMARY KEY,
+                complete BOOLEAN NOT NULL DEFAULT FALSE,
+                record_count BIGINT NOT NULL DEFAULT 0,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+        )
         self._connect().commit()
         self._initialized = True
 
@@ -228,29 +239,40 @@ class PostgresPaperRuntimeStateStore:
                 self._initialized = False
                 return False
 
-    def load_position_history(self) -> list[dict[str, Any]]:
-        """Load the complete append-only PositionHistory archive for this service."""
+    def load_position_history_state(self) -> dict[str, Any]:
+        """Load archive rows and their completeness manifest in one locked transaction."""
         with self._lock:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
+                    manifest = self._execute(
+                        "load_position_history_manifest",
+                        """
+                        SELECT complete, record_count
+                        FROM paper_position_history_meta
+                        WHERE state_key = %s
+                        FOR SHARE
+                        """,
+                        (self.state_key,),
+                    ).fetchone()
                     rows = self._execute(
                         "load_position_history",
                         """
-                        SELECT payload
+                        SELECT position_id, payload
                         FROM paper_position_history
                         WHERE state_key = %s
                         ORDER BY position_id
                         """,
                         (self.state_key,),
                     ).fetchall()
-                    # Close the SELECT transaction before decoding potentially
-                    # large JSON archives or waiting for the next Paper event.
                     self._connect().commit()
+
                     records: list[dict[str, Any]] = []
                     total_bytes = 0
+                    seen_ids: set[str] = set()
                     for row in rows or []:
-                        raw_payload = row[0]
+                        position_id = str(row[0] or "").strip()
+                        raw_payload = row[1]
                         if isinstance(raw_payload, str):
                             payload = json.loads(raw_payload)
                         elif isinstance(raw_payload, Mapping):
@@ -259,20 +281,33 @@ class PostgresPaperRuntimeStateStore:
                             raise ValueError("Paper position history payload must be an object")
                         if not isinstance(payload, dict):
                             raise ValueError("Paper position history payload must be an object")
-                        position_id = str(payload.get("position_id") or "").strip()
-                        if not position_id:
-                            raise ValueError("Paper position history record has no position_id")
+                        payload_position_id = str(payload.get("position_id") or "").strip()
+                        if not position_id or payload_position_id != position_id:
+                            raise ValueError("Paper position history row identity mismatch")
+                        if position_id in seen_ids:
+                            raise ValueError("Paper position history contains duplicate position_id")
+                        seen_ids.add(position_id)
                         self._validate_json(payload)
                         total_bytes += len(self._json_bytes(payload))
                         records.append(payload)
+
+                    complete = bool(manifest and manifest[0])
+                    expected_count = int(manifest[1]) if manifest else 0
+                    actual_count = len(records)
+                    state = {
+                        "complete": complete,
+                        "expected_record_count": expected_count,
+                        "actual_record_count": actual_count,
+                        "records": records,
+                    }
                     self.last_error = None
                     record_postgres_read(
                         self.EVIDENCE_TYPE,
                         "load_position_history",
-                        len(records),
+                        actual_count,
                         total_bytes,
                     )
-                    return records
+                    return state
                 except Exception as exc:
                     self.last_error = f"{type(exc).__name__}: {exc}"
                     try:
@@ -288,8 +323,85 @@ class PostgresPaperRuntimeStateStore:
                         ) from exc
             raise RuntimeError("Unable to load durable Paper position history")
 
+    def load_position_history(self) -> list[dict[str, Any]]:
+        """Compatibility helper that refuses to return a partial or unverified archive."""
+        state = self.load_position_history_state()
+        if (
+            not state["complete"]
+            or state["expected_record_count"] != state["actual_record_count"]
+        ):
+            raise RuntimeError("DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE")
+        return list(state["records"])
+
+    def seed_position_history_archive(self, records: list[Mapping[str, Any]]) -> bool:
+        """Atomically replace an archive and publish its complete/count manifest."""
+        with self._lock:
+            try:
+                normalized_records: list[dict[str, Any]] = []
+                seen_ids: set[str] = set()
+                for record in records:
+                    normalized = dict(record)
+                    position_id = str(normalized.get("position_id") or "").strip()
+                    if not position_id or len(position_id) > 200:
+                        raise ValueError("position_id must contain 1..200 characters")
+                    if position_id in seen_ids:
+                        raise ValueError("duplicate position_id in Paper history seed")
+                    normalized["position_id"] = position_id
+                    self._validate_json(normalized)
+                    seen_ids.add(position_id)
+                    normalized_records.append(normalized)
+
+                encoded_records = [
+                    (self.state_key, record["position_id"], self._json_bytes(record).decode("utf-8"))
+                    for record in normalized_records
+                ]
+                self._ensure_schema()
+                self._execute(
+                    "clear_position_history_archive",
+                    "DELETE FROM paper_position_history WHERE state_key = %s",
+                    (self.state_key,),
+                )
+                for state_key, position_id, encoded in encoded_records:
+                    self._execute(
+                        "seed_position_history_record",
+                        """
+                        INSERT INTO paper_position_history
+                            (state_key, position_id, payload, updated_at)
+                        VALUES (%s, %s, %s::jsonb, NOW())
+                        """,
+                        (state_key, position_id, encoded),
+                    )
+                self._execute(
+                    "mark_position_history_archive_complete",
+                    """
+                    INSERT INTO paper_position_history_meta
+                        (state_key, complete, record_count, updated_at)
+                    VALUES (%s, TRUE, %s, NOW())
+                    ON CONFLICT (state_key) DO UPDATE SET
+                        complete = TRUE,
+                        record_count = EXCLUDED.record_count,
+                        updated_at = NOW()
+                    """,
+                    (self.state_key, len(encoded_records)),
+                )
+                self._connect().commit()
+                total_bytes = sum(len(encoded.encode("utf-8")) for _, _, encoded in encoded_records)
+                record_postgres_write(self.EVIDENCE_TYPE, total_bytes)
+                self.last_error = None
+                return True
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                try:
+                    if self._conn is not None:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                self._reset_connection()
+                self._initialized = False
+                return False
+
     def save_position_history_record(self, record: Mapping[str, Any]) -> bool:
-        """Durably upsert one closed-position archive record without rewriting history."""
+        """Durably upsert one record only when the archive completeness manifest is valid."""
         with self._lock:
             try:
                 normalized = dict(record)
@@ -300,6 +412,43 @@ class PostgresPaperRuntimeStateStore:
                 normalized["position_id"] = position_id
                 encoded = self._json_bytes(normalized).decode("utf-8")
                 self._ensure_schema()
+
+                manifest = self._execute(
+                    "lock_position_history_manifest",
+                    """
+                    SELECT complete, record_count
+                    FROM paper_position_history_meta
+                    WHERE state_key = %s
+                    FOR UPDATE
+                    """,
+                    (self.state_key,),
+                ).fetchone()
+                if not manifest or not bool(manifest[0]):
+                    raise RuntimeError("DURABLE_POSITION_HISTORY_ARCHIVE_NOT_INITIALIZED")
+
+                actual_count_row = self._execute(
+                    "count_position_history_records",
+                    """
+                    SELECT COUNT(*)
+                    FROM paper_position_history
+                    WHERE state_key = %s
+                    """,
+                    (self.state_key,),
+                ).fetchone()
+                actual_count = int(actual_count_row[0]) if actual_count_row else 0
+                expected_count = int(manifest[1])
+                if actual_count != expected_count:
+                    raise RuntimeError("DURABLE_POSITION_HISTORY_ARCHIVE_COUNT_MISMATCH")
+
+                existing = self._execute(
+                    "check_position_history_record",
+                    """
+                    SELECT 1
+                    FROM paper_position_history
+                    WHERE state_key = %s AND position_id = %s
+                    """,
+                    (self.state_key, position_id),
+                ).fetchone()
                 self._execute(
                     "save_position_history_record",
                     """
@@ -312,6 +461,16 @@ class PostgresPaperRuntimeStateStore:
                     """,
                     (self.state_key, position_id, encoded),
                 )
+                if not existing:
+                    self._execute(
+                        "increment_position_history_manifest",
+                        """
+                        UPDATE paper_position_history_meta
+                        SET record_count = record_count + 1, updated_at = NOW()
+                        WHERE state_key = %s AND complete = TRUE
+                        """,
+                        (self.state_key,),
+                    )
                 self._connect().commit()
                 record_postgres_write(
                     self.EVIDENCE_TYPE,
