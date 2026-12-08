@@ -222,11 +222,14 @@ class _VenueLab:
             and callable(ticker_publisher)
         ):
             try:
+                # MAIN-hosted BYBIT/OKX labs run beside the authoritative bot
+                # on Render. Keep this REST fallback aligned with the validated
+                # 30-second low-egress cadence; ticker freshness accepts <=60s.
                 ticker_poll_interval = float(
-                    os.getenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", "5")
+                    os.getenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", "30")
                 )
             except (TypeError, ValueError):
-                ticker_poll_interval = 5.0
+                ticker_poll_interval = 30.0
             ticker_poll_interval = max(5.0, min(30.0, ticker_poll_interval))
             ticker_mode_setter(False)
             self._ticker_poller = VenueTickerPoller(
