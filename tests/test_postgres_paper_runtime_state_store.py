@@ -25,6 +25,7 @@ class _Database:
     def __init__(self):
         self.row = None
         self.history = {}
+        self.history_manifest = None
         self.schema_created = False
         self.commits = 0
 
@@ -48,17 +49,48 @@ class _Connection:
             state_key, version, raw_payload = params
             self.database.row = (int(version), json.loads(raw_payload), str(state_key))
             return _Result()
-        if normalized.startswith("SELECT PAYLOAD FROM PAPER_POSITION_HISTORY"):
+        if normalized.startswith("SELECT COMPLETE, RECORD_COUNT FROM PAPER_POSITION_HISTORY_META"):
+            state_key = str(params[0])
+            manifest = self.database.history_manifest.get(state_key) if self.database.history_manifest else None
+            return _Result((manifest["complete"], manifest["record_count"]) if manifest else None)
+        if normalized.startswith("SELECT POSITION_ID, PAYLOAD FROM PAPER_POSITION_HISTORY"):
             state_key = str(params[0])
             rows = [
-                (deepcopy(payload),)
-                for (key, _position_id), payload in sorted(self.database.history.items())
+                (position_id, deepcopy(payload))
+                for (key, position_id), payload in sorted(self.database.history.items())
                 if key == state_key
             ]
             return _Result(rows=rows)
+        if normalized.startswith("DELETE FROM PAPER_POSITION_HISTORY"):
+            state_key = str(params[0])
+            self.database.history = {
+                key: value for key, value in self.database.history.items() if key[0] != state_key
+            }
+            return _Result()
+        if normalized.startswith("INSERT INTO PAPER_POSITION_HISTORY_META"):
+            state_key, count = params
+            if self.database.history_manifest is None:
+                self.database.history_manifest = {}
+            self.database.history_manifest[str(state_key)] = {
+                "complete": True,
+                "record_count": int(count),
+            }
+            return _Result()
         if normalized.startswith("INSERT INTO PAPER_POSITION_HISTORY"):
             state_key, position_id, raw_payload = params
             self.database.history[(str(state_key), str(position_id))] = json.loads(raw_payload)
+            return _Result()
+        if normalized.startswith("SELECT COUNT(*) FROM PAPER_POSITION_HISTORY"):
+            state_key = str(params[0])
+            count = sum(1 for key, _position_id in self.database.history if key == state_key)
+            return _Result((count,))
+        if normalized.startswith("SELECT 1 FROM PAPER_POSITION_HISTORY"):
+            state_key, position_id = params
+            exists = (str(state_key), str(position_id)) in self.database.history
+            return _Result((1,) if exists else None)
+        if normalized.startswith("UPDATE PAPER_POSITION_HISTORY_META SET RECORD_COUNT"):
+            state_key = str(params[0])
+            self.database.history_manifest[state_key]["record_count"] += 1
             return _Result()
         raise AssertionError(f"Unexpected SQL: {normalized}")
 
@@ -214,6 +246,7 @@ def test_postgres_paper_runtime_state_store_upserts_history_rows_independently()
         "realized_pnl": -3.0,
     }
 
+    assert store.seed_position_history_archive([]) is True
     assert store.save_position_history_record(first_record) is True
     assert store.save_position_history_record(second_record) is True
     assert store.load_position_history() == [first_record, second_record]
@@ -222,6 +255,27 @@ def test_postgres_paper_runtime_state_store_upserts_history_rows_independently()
     assert store.save_position_history_record(updated) is True
     assert store.load_position_history() == [updated, second_record]
     assert len(database.history) == 2
+    assert database.history_manifest["main-paper-service"] == {
+        "complete": True,
+        "record_count": 2,
+    }
+
+
+def test_postgres_paper_runtime_state_store_does_not_accept_partial_history_archive():
+    database = _Database()
+    store = PostgresPaperRuntimeStateStore(
+        "postgres://secret@example.invalid/db",
+        state_key="main",
+        connect_factory=lambda _url: _Connection(database),
+    )
+    # A partial seed is visible as rows but has no complete manifest.
+    database.history[("main", "POS-1")] = {"position_id": "POS-1"}
+    state = store.load_position_history_state()
+    assert state["complete"] is False
+    assert state["actual_record_count"] == 1
+    assert state["expected_record_count"] == 0
+    with pytest.raises(RuntimeError, match="ARCHIVE_INCOMPLETE"):
+        store.load_position_history()
 
 
 def test_postgres_paper_runtime_state_store_rejects_non_finite_payload():
