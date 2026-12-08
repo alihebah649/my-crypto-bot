@@ -313,3 +313,39 @@ def test_okx_rest_ticker_and_klines_reject_non_finite_values(monkeypatch):
     candles = client.fetch_klines("BTCUSDT", "5m", 3)
     assert len(candles) == 1
     assert candles[0]["open_time"] == 900000
+
+
+
+def test_okx_rest_rejects_nonfinite_ticker_volume_and_kline_quote_volume(monkeypatch):
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/api/v5/market/tickers"):
+            return FakeResponse({
+                "code": "0",
+                "data": [{
+                    "instId": "BTC-USDT",
+                    "last": "60000",
+                    "bidPx": "59999",
+                    "askPx": "60001",
+                    "open24h": "59000",
+                    "vol24h": "12.5",
+                    "volCcy24h": "NaN",
+                    "high24h": "61000",
+                    "low24h": "58000",
+                }],
+            })
+        return FakeResponse({
+            "code": "0",
+            "data": [
+                ["300000", "3", "3.2", "2.9", "3.1", "30", "93", "Infinity", "1"],
+                ["600000", "3", "3.2", "2.9", "3.1", "30", "93", "NaN", "1"],
+                ["900000", "3", "3.2", "2.9", "3.1", "30", "93", "93.5", "1"],
+            ],
+        })
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    client = OKXMarketDataClient()
+    assert client.fetch_tickers(["BTCUSDT"]) == {}
+    candles = client.fetch_klines("BTCUSDT", "5m", 3)
+    assert len(candles) == 1
+    assert candles[0]["open_time"] == 900000
+    assert candles[0]["quote_volume"] == pytest.approx(93.5)
