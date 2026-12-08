@@ -85,3 +85,56 @@ def test_cache_deferred_persistence_flushes_on_demand(tmp_path: Path):
     assert path.exists()
     reloaded = PersistentMarketDataCache(path)
     assert reloaded.get("5m:BTCUSDT:60").payload[0]["close"] == 100
+
+def test_cache_rejects_non_finite_timestamps_and_payloads(tmp_path: Path):
+    import pytest
+
+    cache = PersistentMarketDataCache(tmp_path / "market_cache.json")
+    with pytest.raises(ValueError, match="finite"):
+        cache.put("ticker:BAD", {"lastPrice": 100.0}, fetched_at=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        cache.put("ticker:BAD", {"nested": [{"lastPrice": float("inf")}]}, fetched_at=1000.0)
+    assert cache.get("ticker:BAD") is None
+
+
+def test_cache_load_skips_bad_rows_without_discarding_valid_rows(tmp_path: Path):
+    import json
+
+    path = tmp_path / "market_cache.json"
+    path.write_text(json.dumps({
+        "ticker:GOOD": {"fetched_at": 1000.0, "payload": {"lastPrice": 100.0}},
+        "ticker:NAN_TIME": {"fetched_at": float("nan"), "payload": {"lastPrice": 100.0}},
+        "ticker:INF_VALUE": {"fetched_at": 1000.0, "payload": {"lastPrice": float("inf")}},
+    }), encoding="utf-8")
+
+    cache = PersistentMarketDataCache(path)
+    assert cache.get("ticker:GOOD") is not None
+    assert cache.get("ticker:NAN_TIME") is None
+    assert cache.get("ticker:INF_VALUE") is None
+    assert cache.keys() == ["ticker:GOOD"]
+
+
+def test_market_data_freshness_rejects_non_finite_clock(tmp_path: Path):
+    import pytest
+
+    cache = PersistentMarketDataCache(tmp_path / "market_cache.json")
+    cache.put("ticker:BTCUSDT", {"lastPrice": 100.0}, fetched_at=1000.0)
+    manager = MarketDataManager(
+        cache,
+        ticker_symbols=["BTCUSDT"],
+        policies={"ticker": CachePolicy(75.0, 300.0)},
+    )
+
+    with pytest.raises(ValueError, match="finite"):
+        manager.entry_data_is_fresh("ticker", "ticker:BTCUSDT", now=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        manager.get_for_analysis("ticker", "ticker:BTCUSDT", now=float("inf"))
+
+
+def test_cache_policy_rejects_non_finite_or_inverted_windows():
+    import pytest
+
+    with pytest.raises(ValueError, match="finite"):
+        CachePolicy(float("inf"), 300.0)
+    with pytest.raises(ValueError, match=">="):
+        CachePolicy(300.0, 75.0)
