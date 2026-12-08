@@ -73,13 +73,24 @@ class ExecutionValidator:
         allow_empty_client_id: bool = True,
     ):
 
-        self.max_quantity = max_quantity
-
-        self.max_price = max_price
-
-        self.min_price = min_price
-
-        self.max_slippage = max_slippage
+        limits = {
+            "max_quantity": max_quantity,
+            "max_price": max_price,
+            "min_price": min_price,
+            "max_slippage": max_slippage,
+        }
+        for name, raw_value in limits.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            if name in {"max_quantity", "max_price"} and value <= 0:
+                raise ValueError(f"{name} must be positive")
+            if name in {"min_price", "max_slippage"} and value < 0:
+                raise ValueError(f"{name} must be non-negative")
+            setattr(self, name, value)
 
         self.allow_empty_client_id = allow_empty_client_id
 
@@ -353,33 +364,22 @@ class ExecutionValidator:
         self,
         request: ExecutionRequest,
     ) -> None:
+        # Keep this legacy public API as strict as validate()/validate_or_raise;
+        # it must never mark a malformed request as validated.
+        report = self.validate(request)
+        if report.valid:
+            request.mark_validated()
+            return
 
-        if (
-            request.order_type == OrderType.LIMIT
-            and request.price is None
-        ):
-            raise InvalidPriceError(
-                0.0,
-                request.request_id,
-            )
-
-        if (
-            request.quantity <= 0
-        ):
-            raise InvalidQuantityError(
-                request.quantity,
-                request.request_id,
-            )
-
-        if (
-            not request.symbol.strip()
-        ):
-            raise InvalidSymbolError(
-                request.symbol,
-                request.request_id,
-            )
-
-        request.mark_validated()
+        errors = "; ".join(report.errors)
+        if any("quantity" in error.lower() for error in report.errors):
+            raise InvalidQuantityError(request.quantity, request.request_id)
+        if any("price" in error.lower() for error in report.errors):
+            raw_price = request.price if request.price is not None else 0.0
+            raise InvalidPriceError(raw_price, request.request_id)
+        if any("symbol" in error.lower() for error in report.errors):
+            raise InvalidSymbolError(request.symbol, request.request_id)
+        raise ValidationError(errors, request.request_id)
 
     # ======================================================
     # Convenience
