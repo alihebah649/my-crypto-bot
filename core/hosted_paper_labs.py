@@ -305,6 +305,9 @@ class _VenueLab:
             fee_rate=fee_rate,
             execution_adapter=self.adapter,
             position_repository=self.repository,
+            # This lab already owns a venue-specific PostgresPaperLabState.
+            # Do not attach it to MAIN's RENDER_SERVICE_ID runtime-state key.
+            paper_state_store_enabled=False,
         )
         # The MAIN runtime installs this lane-aware account view so Part-6
         # enforces the separate 15-SCALP / 10-SWING ceilings correctly.
