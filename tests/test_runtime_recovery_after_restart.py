@@ -49,9 +49,14 @@ class _MemoryPaperStateStore:
         return True
 
 
-def build_runtime(path: Path, paper_state_store=None) -> ShadowTradeManagerRuntime:
+def build_runtime(
+    path: Path,
+    paper_state_store=None,
+    *,
+    initial_cash: float = 1000.0,
+) -> ShadowTradeManagerRuntime:
     runtime = ShadowTradeManagerRuntime(
-        initial_cash=1000.0,
+        initial_cash=initial_cash,
         fee_rate=0.001,
         persistence_dir=str(path),
         paper_state_store=paper_state_store,
@@ -334,7 +339,11 @@ def test_render_restart_backfills_recent_closed_position_missing_from_history_ta
     monkeypatch,
 ):
     store = _MemoryPaperStateStore()
-    first = build_runtime(tmp_path / "first-instance", paper_state_store=store)
+    first = build_runtime(
+        tmp_path / "first-instance",
+        paper_state_store=store,
+        initial_cash=5000.0,
+    )
     first.update_market("ETHUSDT", price=100.0, **MARKET)
 
     btc = first.open_position("BTCUSDT", 100.0, 96.0)
