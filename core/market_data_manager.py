@@ -143,13 +143,26 @@ class PersistentMarketDataCache:
         timestamp = _validated_now(fetched_at)
         if not _contains_only_finite_numbers(payload):
             raise ValueError("cache payload must contain only finite numbers")
+        normalized_key = str(key)
         with self._lock:
-            self._data[str(key)] = {
+            existed = normalized_key in self._data
+            previous = self._data.get(normalized_key)
+            self._data[normalized_key] = {
                 "fetched_at": timestamp,
                 "payload": deepcopy(payload),
             }
             if persist:
-                self._save()
+                try:
+                    self._save()
+                except Exception:
+                    # Keep the in-memory view aligned with the last durable
+                    # snapshot. A failed write must not expose an uncommitted
+                    # cache value that disappears after process restart.
+                    if existed:
+                        self._data[normalized_key] = previous
+                    else:
+                        self._data.pop(normalized_key, None)
+                    raise
 
     def flush(self) -> None:
         """Persist the current in-memory cache snapshot atomically."""
