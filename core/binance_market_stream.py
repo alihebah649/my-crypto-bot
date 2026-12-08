@@ -305,11 +305,11 @@ class BinanceMarketStream:
                 ticker_received_at = min(now, ticker_event_ms / 1000.0) if ticker_event_ms > 0 else 0.0
                 ticker = {
                     "symbol": symbol,
-                    "lastPrice": _float(raw_ticker.get("lastPrice", raw_ticker.get("c"))),
-                    "bidPrice": _float(raw_ticker.get("bidPrice", raw_ticker.get("b"))),
-                    "askPrice": _float(raw_ticker.get("askPrice", raw_ticker.get("a"))),
-                    "quoteVolume": _float(raw_ticker.get("quoteVolume", raw_ticker.get("q"))),
-                    "priceChangePercent": _float(raw_ticker.get("priceChangePercent", raw_ticker.get("P"))),
+                    "lastPrice": _optional_float(raw_ticker.get("lastPrice", raw_ticker.get("c")), missing_default=math.nan),
+                    "bidPrice": _optional_float(raw_ticker.get("bidPrice", raw_ticker.get("b"))),
+                    "askPrice": _optional_float(raw_ticker.get("askPrice", raw_ticker.get("a"))),
+                    "quoteVolume": _optional_float(raw_ticker.get("quoteVolume", raw_ticker.get("q"))),
+                    "priceChangePercent": _optional_float(raw_ticker.get("priceChangePercent", raw_ticker.get("P"))),
                     "event_time": ticker_event_ms,
                     "received_at": ticker_received_at,
                     "market_data_source": "BINANCE",
@@ -337,12 +337,12 @@ class BinanceMarketStream:
                     rows.append({
                         "open_time": open_time,
                         "close_time": close_time,
-                        "open": _float(row.get("open")),
-                        "high": _float(row.get("high")),
-                        "low": _float(row.get("low")),
-                        "close": _float(row.get("close")),
-                        "volume": _float(row.get("volume")),
-                        "quote_volume": _float(row.get("quote_volume")),
+                        "open": _optional_float(row.get("open"), missing_default=math.nan),
+                        "high": _optional_float(row.get("high"), missing_default=math.nan),
+                        "low": _optional_float(row.get("low"), missing_default=math.nan),
+                        "close": _optional_float(row.get("close"), missing_default=math.nan),
+                        "volume": _optional_float(row.get("volume"), missing_default=math.nan),
+                        "quote_volume": _optional_float(row.get("quote_volume")),
                         "is_closed": True,
                         "event_time": generated_at_ms,
                         "received_at": min(now, close_time / 1000.0),
@@ -364,10 +364,10 @@ class BinanceMarketStream:
         symbol = str(payload.get("s") or "").upper()
         if symbol not in self.symbols:
             return
-        last_price = _float(payload.get("c"))
-        if last_price <= 0:
+        last_price = _optional_float(payload.get("c"), missing_default=math.nan)
+        if not math.isfinite(last_price) or last_price <= 0:
             return
-        ticker = {"symbol": symbol, "lastPrice": last_price, "bidPrice": _float(payload.get("b")), "askPrice": _float(payload.get("a")), "quoteVolume": _float(payload.get("q")), "priceChangePercent": _float(payload.get("P")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
+        ticker = {"symbol": symbol, "lastPrice": last_price, "bidPrice": _optional_float(payload.get("b")), "askPrice": _optional_float(payload.get("a")), "quoteVolume": _optional_float(payload.get("q")), "priceChangePercent": _optional_float(payload.get("P")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
         if not _valid_ticker(ticker):
             return
         with self._lock:
@@ -382,7 +382,7 @@ class BinanceMarketStream:
         interval = str(kline.get("i") or "")
         if interval not in self.intervals:
             return
-        candle = {"open_time": _int(kline.get("t")), "close_time": _int(kline.get("T")), "open": _float(kline.get("o")), "high": _float(kline.get("h")), "low": _float(kline.get("l")), "close": _float(kline.get("c")), "volume": _float(kline.get("v")), "quote_volume": _float(kline.get("q")), "is_closed": bool(kline.get("x")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
+        candle = {"open_time": _int(kline.get("t")), "close_time": _int(kline.get("T")), "open": _optional_float(kline.get("o"), missing_default=math.nan), "high": _optional_float(kline.get("h"), missing_default=math.nan), "low": _optional_float(kline.get("l"), missing_default=math.nan), "close": _optional_float(kline.get("c"), missing_default=math.nan), "volume": _optional_float(kline.get("v"), missing_default=math.nan), "quote_volume": _optional_float(kline.get("q")), "is_closed": bool(kline.get("x")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
         if not _valid_ohlcv(candle):
             return
         with self._lock:
@@ -898,16 +898,32 @@ def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
         low_price = float(candle.get("low"))
         close_price = float(candle.get("close"))
         volume = float(candle.get("volume"))
+        raw_quote_volume = candle.get("quote_volume")
+        quote_volume = 0.0 if raw_quote_volume in (None, "") else float(raw_quote_volume)
         return (
             open_time > 0 and close_time >= open_time
             and all(math.isfinite(value) and value > 0 for value in
                     (open_price, high_price, low_price, close_price))
             and math.isfinite(volume) and volume >= 0
+            and math.isfinite(quote_volume) and quote_volume >= 0
             and high_price >= max(open_price, close_price, low_price)
             and low_price <= min(open_price, close_price, high_price)
         )
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+def _optional_float(value: Any, *, missing_default: float = 0.0) -> float:
+    """Distinguish an absent optional field from a present malformed number."""
+    if value is None or value == "":
+        return float(missing_default)
+    if isinstance(value, bool):
+        return math.nan
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+    return result if math.isfinite(result) else math.nan
 
 
 def _float(value: Any) -> float:
