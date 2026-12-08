@@ -195,3 +195,83 @@ def test_rest_request_does_not_fail_over_after_ban_or_rate_limit(status_code, mo
         relay._request_json("/api/v3/ping", {}, attempts=2)
 
     assert len(calls) == 1
+
+@pytest.mark.parametrize("bad_price", ["NaN", "Infinity", "-Infinity"])
+def test_build_snapshot_rejects_non_finite_ticker_price(bad_price):
+    ticker_rows = [{"symbol": s, "lastPrice": "100.0"} for s in SYMBOLS]
+    ticker_rows[0]["lastPrice"] = bad_price
+    candles = {
+        s: {
+            tf: [_raw_candle(1_000 + i * 10, 1_005 + i * 10) for i in range(100)]
+            for tf in ("5m", "15m", "1h", "4h")
+        }
+        for s in SYMBOLS
+    }
+    with pytest.raises(RelayError, match="invalid ticker"):
+        build_snapshot(
+            now_ms=2_000_000, ticker_rows=ticker_rows,
+            candles=candles, limits={"5m": 100, "15m": 100, "1h": 100, "4h": 100},
+        )
+
+
+@pytest.mark.parametrize("field,value", [
+    (4, "NaN"),  # close
+    (2, "Infinity"),  # high
+    (5, "-1"),  # volume
+    (7, "NaN"),  # quote volume
+])
+def test_build_snapshot_rejects_non_finite_or_negative_closed_candle_fields(field, value):
+    ticker_rows = [{"symbol": s, "lastPrice": "100.0"} for s in SYMBOLS]
+    candles = {
+        s: {
+            tf: [_raw_candle(1_000 + i * 10, 1_005 + i * 10) for i in range(100)]
+            for tf in ("5m", "15m", "1h", "4h")
+        }
+        for s in SYMBOLS
+    }
+    candles[SYMBOLS[0]]["5m"][0][field] = value
+    with pytest.raises(RelayError):
+        build_snapshot(
+            now_ms=2_000_000, ticker_rows=ticker_rows,
+            candles=candles, limits={"5m": 100, "15m": 100, "1h": 100, "4h": 100},
+        )
+
+
+def test_build_snapshot_rejects_inconsistent_ohlc_and_duplicate_tickers():
+    ticker_rows = [{"symbol": s, "lastPrice": "100.0"} for s in SYMBOLS]
+    candles = {
+        s: {
+            tf: [_raw_candle(1_000 + i * 10, 1_005 + i * 10) for i in range(100)]
+            for tf in ("5m", "15m", "1h", "4h")
+        }
+        for s in SYMBOLS
+    }
+    candles[SYMBOLS[0]]["5m"][0][2] = "97.0"
+    with pytest.raises(RelayError, match="inconsistent OHLC"):
+        build_snapshot(
+            now_ms=2_000_000, ticker_rows=ticker_rows,
+            candles=candles, limits={"5m": 100, "15m": 100, "1h": 100, "4h": 100},
+        )
+
+    duplicate_tickers = ticker_rows + [dict(ticker_rows[0])]
+    with pytest.raises(RelayError, match="duplicate ticker"):
+        build_snapshot(
+            now_ms=2_000_000, ticker_rows=duplicate_tickers,
+            candles=candles, limits={"5m": 100, "15m": 100, "1h": 100, "4h": 100},
+        )
+
+
+def test_retry_after_nan_does_not_create_non_finite_sleep(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(relay.time, "sleep", sleeps.append)
+    monkeypatch.setattr(relay.random, "uniform", lambda low, high: 0.0)
+
+    def fake_urlopen(request, timeout):
+        headers = Message()
+        headers["Retry-After"] = "NaN"
+        raise urllib.error.HTTPError(request.full_url, 429, "rate limited", headers, io.BytesIO(b""))
+
+    monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(RelayError, match="HTTP 429"):
+        relay._request_json("/api/v3/ping", {}, attempts=2)
+    assert sleeps == [5.0]
