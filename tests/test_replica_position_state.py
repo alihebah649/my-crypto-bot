@@ -313,4 +313,4 @@ def test_restore_rejects_snapshot_missing_positions_field(tmp_path):
     path.write_text('{"version":2}', encoding="utf-8")
     with pytest.raises(RuntimeError, match="missing positions"):
         ReplicaPositionStateStore(str(path))
-\n
+
