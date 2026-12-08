@@ -644,3 +644,29 @@ def test_binance_relay_bootstrap_does_not_cache_bad_ticker():
         # it must never publish its crossed ticker into the active cache.
         pass
     assert feed.get_latest_ticker("BTCUSDT") is None
+
+
+def test_binance_stream_rejects_present_nonfinite_ticker_and_kline_fields():
+    feed = BinanceMarketStream(["BTCUSDT"])
+
+    feed._consume_ticker(
+        {
+            "s": "BTCUSDT", "c": "100", "b": "99", "a": "101",
+            "q": "NaN", "P": "0",
+        },
+        now=1_770_000_000.0,
+    )
+    feed._consume_kline(
+        {
+            "s": "BTCUSDT",
+            "k": {
+                "i": "5m", "t": 1_770_000_000_000, "T": 1_770_000_299_999,
+                "o": "100", "h": "101", "l": "99", "c": "100",
+                "v": "10", "q": "Infinity", "x": True,
+            },
+        },
+        now=1_770_000_300.0,
+    )
+
+    assert feed.get_latest_ticker("BTCUSDT") is None
+    assert feed.get_latest_kline("BTCUSDT", "5m") is None
