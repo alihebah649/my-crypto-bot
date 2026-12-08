@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Mapping
 
 
@@ -105,13 +106,19 @@ class EntryEngineV2:
             return self._reject(mode, setup, "REJECT_OVEREXTENDED", "ENTRY_TOO_FAR_FROM_VALID_LOCATION", passed)
         passed.append("EXTENSION_VALID")
         volume = self._float(trigger.get("volume_ratio_5m", 0.0))
+        spread = self._float(execution.get("spread_percent", 0.0))
+        stop = self._float(risk.get("stop_distance_percent", 999.0))
+        rr_raw = risk.get("reward_risk")
+        rr = None if rr_raw is None else self._float(rr_raw)
+        numeric_values = (volume, spread, stop) + (() if rr is None else (rr,))
+        if not all(math.isfinite(value) for value in numeric_values) or volume < 0 or spread < 0 or stop < 0 or (rr is not None and rr < 0):
+            return self._reject(mode, setup, "REJECT_DATA_UNAVAILABLE", "NON_FINITE_OR_INVALID_RISK_METRIC", passed)
         if volume < min_volume:
             return self._reject(mode, setup, "REJECT_NO_VOLUME_CONFIRM", "VOLUME_NOT_CONFIRMING", passed)
         passed.append("VOLUME_CONFIRMED")
-        if self._float(execution.get("spread_percent", 0.0)) > self.MAX_SPREAD_PERCENT:
+        if spread > self.MAX_SPREAD_PERCENT:
             return self._reject(mode, setup, "REJECT_DATA_UNAVAILABLE", "SPREAD_TOO_WIDE", passed)
         passed.append("EXECUTION_QUALITY")
-        stop = self._float(risk.get("stop_distance_percent", 999.0))
         if stop <= 0 or stop > max_stop:
             return self._reject(mode, setup, "REJECT_STOP_TOO_WIDE", "STOP_DISTANCE_OUT_OF_RANGE", passed)
         passed.append("STOP_WIDTH_VALID")
@@ -124,7 +131,8 @@ class EntryEngineV2:
             if target_reason:
                 return self._reject(mode, setup, "REJECT_NO_VALID_TARGET", target_reason, passed)
             return self._reject(mode, setup, "REJECT_DATA_UNAVAILABLE", "REWARD_RISK_PENDING", passed)
-        rr = self._float(risk.get("reward_risk"))
+        if rr is None:
+            return self._reject(mode, setup, "REJECT_DATA_UNAVAILABLE", "REWARD_RISK_PENDING", passed)
         if rr < min_rr:
             return self._reject(mode, setup, "REJECT_LOW_REWARD", "REWARD_RISK_TOO_LOW", passed)
         passed.append("REWARD_RISK_VALID")
@@ -154,8 +162,9 @@ class EntryEngineV2:
     @staticmethod
     def _float(value: Any) -> float:
         try:
-            return float(value)
-        except (TypeError, ValueError):
+            result = float(value)
+            return result if math.isfinite(result) else 0.0
+        except (TypeError, ValueError, OverflowError):
             return 0.0
 
     @staticmethod
