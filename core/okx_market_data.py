@@ -61,11 +61,13 @@ def _valid_ohlcv(candle: dict[str, Any]) -> bool:
         low_price = float(candle["low"])
         close_price = float(candle["close"])
         volume = float(candle["volume"])
+        quote_volume = float(candle.get("quote_volume", 0.0))
         return (
             open_time >= 0 and close_time > open_time
             and all(math.isfinite(value) and value > 0 for value in
                     (open_price, high_price, low_price, close_price))
             and math.isfinite(volume) and volume >= 0
+            and math.isfinite(quote_volume) and quote_volume >= 0
             and high_price >= max(open_price, close_price, low_price)
             and low_price <= min(open_price, close_price, high_price)
         )
@@ -77,8 +79,21 @@ def _float(value: Any, default: float = 0.0) -> float:
     try:
         result = float(value)
         return result if math.isfinite(result) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _strict_float(value: Any, *, missing_default: float = 0.0) -> float:
+    """Keep malformed present fields invalid instead of silently turning them into zero."""
+    if value is None or value == "":
+        return float(missing_default)
+    if isinstance(value, bool):
+        return math.nan
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+    return result if math.isfinite(result) else math.nan
 
 
 @dataclass
@@ -127,23 +142,45 @@ class OKXMarketDataClient:
 
     @staticmethod
     def _normalize_ticker(item: dict[str, Any]) -> dict[str, Any]:
-        last = _float(item.get("last"))
-        bid = _float(item.get("bidPx"), last) or last
-        ask = _float(item.get("askPx"), last) or last
-        open_24h = _float(item.get("open24h"))
+        last = _strict_float(item.get("last"), missing_default=math.nan)
+        raw_bid = item.get("bidPx")
+        raw_ask = item.get("askPx")
+        bid = last if raw_bid in (None, "") else _strict_float(raw_bid)
+        ask = last if raw_ask in (None, "") else _strict_float(raw_ask)
+        open_24h = _strict_float(item.get("open24h"))
         change = ((last - open_24h) / open_24h * 100.0) if open_24h > 0 else 0.0
         return {
             "symbol": from_okx_inst_id(item.get("instId", "")),
             "lastPrice": last,
-            "bidPrice": bid if bid > 0 else last,
-            "askPrice": ask if ask > 0 else last,
-            "volume": _float(item.get("vol24h")),
-            "quoteVolume": _float(item.get("volCcy24h")),
+            "bidPrice": bid,
+            "askPrice": ask,
+            "volume": _strict_float(item.get("vol24h")),
+            "quoteVolume": _strict_float(item.get("volCcy24h")),
             "priceChangePercent": change,
-            "highPrice": _float(item.get("high24h")),
-            "lowPrice": _float(item.get("low24h")),
+            "highPrice": _strict_float(item.get("high24h")),
+            "lowPrice": _strict_float(item.get("low24h")),
             "market_data_source": "OKX",
         }
+
+    @staticmethod
+    def _valid_ticker(ticker: dict[str, Any]) -> bool:
+        try:
+            last = float(ticker["lastPrice"])
+            bid = float(ticker["bidPrice"])
+            ask = float(ticker["askPrice"])
+            values = (
+                last, bid, ask, float(ticker["volume"]), float(ticker["quoteVolume"]),
+                float(ticker["priceChangePercent"]), float(ticker["highPrice"]),
+                float(ticker["lowPrice"]),
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        return (
+            all(math.isfinite(value) for value in values)
+            and last > 0
+            and min(bid, ask, values[3], values[4], values[6], values[7]) >= 0
+            and not (bid > 0 and ask > 0 and bid > ask)
+        )
 
     def fetch_tickers(self, symbols: Iterable[str]) -> dict[str, dict[str, Any]]:
         wanted = {str(symbol).upper() for symbol in symbols}
@@ -158,7 +195,7 @@ class OKXMarketDataClient:
             symbol = from_okx_inst_id(item.get("instId", ""))
             if symbol in wanted:
                 ticker = self._normalize_ticker(item)
-                if ticker["lastPrice"] > 0:
+                if self._valid_ticker(ticker):
                     result[symbol] = ticker
         return result
 
@@ -184,8 +221,8 @@ class OKXMarketDataClient:
         if item is None:
             raise OKXMarketDataError(f"OKX ticker missing for {normalized_symbol}")
         ticker = self._normalize_ticker(item)
-        if ticker["lastPrice"] <= 0:
-            raise OKXMarketDataError(f"OKX ticker price invalid for {normalized_symbol}")
+        if not self._valid_ticker(ticker):
+            raise OKXMarketDataError(f"OKX ticker contains invalid or inconsistent values for {normalized_symbol}")
         ticker["event_time"] = item.get("ts")
         return ticker
 
@@ -232,7 +269,7 @@ class OKXMarketDataClient:
                 "low": low_price,
                 "close": close_price,
                 "volume": volume,
-                "quote_volume": _float(row[7] if len(row) > 7 else 0.0),
+                "quote_volume": _strict_float(row[7] if len(row) > 7 else 0.0),
             }
             if not _valid_ohlcv(candle) or not math.isfinite(candle["quote_volume"]) or candle["quote_volume"] < 0:
                 continue
