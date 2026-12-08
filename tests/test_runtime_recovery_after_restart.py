@@ -488,3 +488,32 @@ def test_neon_restore_refuses_to_overwrite_newer_local_state_after_failed_persis
         second.last_paper_state_reconciliation["durable_state_error"] or ""
     )
     assert store.payload == durable_before_exit
+
+def test_local_position_snapshot_rejects_duplicate_ids_instead_of_overwriting(
+    tmp_path: Path,
+):
+    from trade_manager.repository import PositionRepository
+    from trade_manager.models import Position, PositionSide
+
+    source = PositionRepository()
+    position = Position(
+        position_id="POS-DUPLICATE",
+        symbol="BTCUSDT",
+        side=PositionSide.LONG,
+        status=PositionStatus.OPEN,
+        quantity=0.5,
+        entry_price=100.0,
+        current_price=100.0,
+        stop_loss=96.0,
+        take_profit=None,
+    )
+    source.add(position)
+    snapshot = source.export_snapshot()
+    snapshot["positions"].append(deepcopy(snapshot["positions"][0]))
+
+    path = tmp_path / "positions.json"
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="duplicate position id"):
+        PositionRepository(persistence_path=str(path))
+
