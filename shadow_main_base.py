@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import math
 import os
 import threading
 import time
@@ -157,6 +158,17 @@ _market_data_manager = MarketDataManager(
 _legacy.market_data_manager = _market_data_manager
 _legacy._market_data_manager_installed = True
 
+def _finite_seconds_env(name: str, default: float, minimum: float) -> float:
+    raw = os.getenv(name, str(default))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number of seconds") from exc
+    if not math.isfinite(value) or value < minimum:
+        raise ValueError(f"{name} must be finite and >= {minimum}")
+    return value
+
+
 # Warm-start Binance-owned market data only when the release-asset URL is
 # explicitly configured. MIXED mode hydrates Binance's shard only; it must never
 # populate Bybit-owned cache entries with Binance candles.
@@ -171,18 +183,12 @@ _BINANCE_MARKET_DATA_RELAY_FALLBACK_TOKEN = os.getenv(
 _BINANCE_MARKET_DATA_SNAPSHOT_URL = os.getenv(
     "BINANCE_MARKET_DATA_SNAPSHOT_URL", ""
 ).strip()
-try:
-    _BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE = float(
-        os.getenv("BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE", "900")
-    )
-except (TypeError, ValueError):
-    _BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE = 900.0
-try:
-    _BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE = float(
-        os.getenv("BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE", "21600")
-    )
-except (TypeError, ValueError):
-    _BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE = 21600.0
+_BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE = _finite_seconds_env(
+    "BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE", 900.0, 60.0
+)
+_BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE = _finite_seconds_env(
+    "BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE", 21600.0, 60.0
+)
 
 if (
     PAPER_VENUE_MODE in {"MIXED", "BINANCE_ONLY_LAB"}
@@ -256,9 +262,11 @@ def _retry_after_seconds(exc: Exception, default: float) -> float:
     header = response.headers.get("Retry-After") if response is not None else None
     if header:
         try:
-            return max(1.0, float(header))
-        except (TypeError, ValueError):
-            pass
+            retry_after = float(header)
+        except (TypeError, ValueError, OverflowError):
+            retry_after = float("nan")
+        if math.isfinite(retry_after):
+            return max(1.0, retry_after)
     return default
 
 
@@ -452,16 +460,18 @@ def _guarded_fetch_24h_tickers(symbols=None):
                 try:
                     ticker = stream.get_latest_ticker(symbol)
                     received_at = float((ticker or {}).get("received_at", 0.0) or 0.0)
-                    stale_after = float(
-                        getattr(stream, "stale_after_seconds", 30.0)
-                    )
+                    stale_after = float(getattr(stream, "stale_after_seconds", 30.0))
                 except Exception:
                     ticker = None
                     received_at = 0.0
                     stale_after = 30.0
                 if (
                     isinstance(ticker, dict)
+                    and math.isfinite(received_at)
                     and received_at > 0.0
+                    and received_at <= time.time() + 30.0
+                    and math.isfinite(stale_after)
+                    and stale_after > 0.0
                     and time.time() - received_at <= stale_after
                 ):
                     result[symbol] = dict(ticker)
