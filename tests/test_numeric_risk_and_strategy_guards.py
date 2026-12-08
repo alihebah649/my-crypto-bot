@@ -133,3 +133,10 @@ def test_strategy_risk_reward_filter_rejects_non_finite_prices():
     assert engine.risk_reward_filter(
         100.0, float("nan"), 120.0, minimum_rr=2.0
     ) is False
+
+
+def test_strategy_risk_reward_filter_rejects_non_numeric_values_without_raising():
+    engine = StrategyEngine()
+    assert engine.risk_reward_filter("100", "bad", "120", minimum_rr=2.0) is False
+    assert engine.risk_reward_filter("100", "90", "120", minimum_rr="bad") is False
+    assert engine.risk_reward_filter("100", "90", "120", minimum_rr=2.0) is True
