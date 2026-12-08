@@ -138,6 +138,10 @@ class PostgresPaperRuntimeStateStore:
                         """,
                         (self.state_key,),
                     ).fetchone()
+                    # psycopg opens a transaction for SELECT too. Commit the
+                    # read immediately so an idle bot never holds an
+                    # idle-in-transaction session open between state writes.
+                    self._connect().commit()
                     if not row:
                         self.last_error = None
                         record_postgres_read(self.EVIDENCE_TYPE, "load", 0, 0)
