@@ -127,7 +127,13 @@ def _request_json(path: str, params: dict[str, Any], *, attempts: int = 3) -> An
         if host_error is not None:
             break
 
-    raise RelayError(f"Binance REST request failed across configured hosts for {path}: {last_error}") from last_error
+    if isinstance(last_error, urllib.error.HTTPError):
+        last_error_text = f"HTTP {last_error.code}: {last_error.reason}"
+    else:
+        last_error_text = str(last_error)
+    raise RelayError(
+        f"Binance REST request failed across configured hosts for {path}: {last_error_text}"
+    ) from last_error
 
 
 def _finite_float(value: Any) -> float | None:
