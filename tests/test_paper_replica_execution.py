@@ -1,3 +1,4 @@
+import pytest
 from core.account_connection import AccountConnection, ConnectionState, CredentialReference
 from core.account_registry import AccountRegistry, AccountRole, RegisteredAccount
 from core.execution_models import OrderSide, OrderStatus
