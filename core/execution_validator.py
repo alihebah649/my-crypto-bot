@@ -223,6 +223,8 @@ class ExecutionValidator:
             return
 
         if request.order_type == OrderType.MARKET:
+            if price <= 0:
+                report.add_error("Market price, when supplied, must be positive.")
             return
 
         if price <= self.min_price:
