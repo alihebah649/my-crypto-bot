@@ -11,7 +11,7 @@ from core.bybit_market_stream import BybitMarketStream
 from core.execution_adapter import BinanceExecutionAdapter, ExecutionAdapter
 from core.execution_engine import ExecutionEngine
 from core.execution_exceptions import ExecutionError, ExchangeError, NetworkError
-from core.execution_models import ExecutionRequest, OrderSide, OrderStatus, RetryPolicy
+from core.execution_models import ExecutionRequest, OrderSide, OrderStatus, OrderType, RetryPolicy
 from core.execution_profile import AccountScope, ExecutionProfile
 from core.account_connection import AccountConnection, ConnectionState, CredentialReference
 from core.execution_validator import ExecutionValidator
@@ -544,3 +544,60 @@ def test_protection_matcher_rejects_malformed_requested_tolerances():
 
     assert BinanceSpotProtection.has_active_sell_protection([], quantity="NaN") is False
     assert BinanceSpotProtection.has_active_sell_protection([], stop_price="bad") is False
+
+
+def test_validator_accepts_only_quote_sized_market_buy():
+    request = ExecutionRequest(
+        symbol="BTCUSDT", side=OrderSide.BUY, order_type=OrderType.MARKET,
+        quantity=0.0, quote_quantity=25.0,
+    )
+    assert ExecutionValidator().validate(request).valid is True
+
+    invalid_sell = ExecutionRequest(
+        symbol="BTCUSDT", side=OrderSide.SELL, order_type=OrderType.MARKET,
+        quantity=0.0, quote_quantity=25.0,
+    )
+    assert ExecutionValidator().validate(invalid_sell).valid is False
+
+    invalid_limit = ExecutionRequest(
+        symbol="BTCUSDT", side=OrderSide.BUY, order_type=OrderType.LIMIT,
+        price=100.0, quantity=0.0, quote_quantity=25.0,
+    )
+    assert ExecutionValidator().validate(invalid_limit).valid is False
+
+
+def test_binance_adapter_keeps_quote_sized_market_buy_and_reports_base_quantity():
+    class FakeBinanceClient:
+        def __init__(self):
+            self.params = None
+
+        def create_order(self, **kwargs):
+            self.params = kwargs
+            return {
+                "orderId": 123,
+                "status": "FILLED",
+                "executedQty": "0.25",
+                "price": "100",
+                "cummulativeQuoteQty": "25",
+            }
+
+    client = FakeBinanceClient()
+    adapter = BinanceExecutionAdapter(
+        "placeholder", "placeholder", live_orders_enabled=True
+    )
+    adapter._client = client
+    request = ExecutionRequest(
+        symbol="BTCUSDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=0.0,
+        quote_quantity=25.0,
+    )
+    assert ExecutionValidator().validate(request).valid is True
+    result = adapter.execute(request)
+    assert client.params["quoteOrderQty"] == pytest.approx(25.0)
+    assert "quantity" not in client.params
+    assert result.status is OrderStatus.FILLED
+    assert result.requested_quantity == pytest.approx(0.25)
+    assert result.executed_quantity == pytest.approx(0.25)
+    assert result.remaining_quantity == pytest.approx(0.0)
