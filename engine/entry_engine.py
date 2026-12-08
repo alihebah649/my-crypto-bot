@@ -105,13 +105,15 @@ class EntryEngineV2:
         if bool(trigger.get("overextended")):
             return self._reject(mode, setup, "REJECT_OVEREXTENDED", "ENTRY_TOO_FAR_FROM_VALID_LOCATION", passed)
         passed.append("EXTENSION_VALID")
-        volume = self._float(trigger.get("volume_ratio_5m", 0.0))
-        spread = self._float(execution.get("spread_percent", 0.0))
-        stop = self._float(risk.get("stop_distance_percent", 999.0))
+        volume = self._finite_float(trigger.get("volume_ratio_5m", 0.0))
+        spread = self._finite_float(execution.get("spread_percent", 0.0))
+        stop = self._finite_float(risk.get("stop_distance_percent", 999.0))
         rr_raw = risk.get("reward_risk")
-        rr = None if rr_raw is None else self._float(rr_raw)
-        numeric_values = (volume, spread, stop) + (() if rr is None else (rr,))
-        if not all(math.isfinite(value) for value in numeric_values) or volume < 0 or spread < 0 or stop < 0 or (rr is not None and rr < 0):
+        rr = None if rr_raw is None else self._finite_float(rr_raw)
+        numeric_values = (volume, spread, stop) + (() if rr_raw is None else (rr,))
+        if any(value is None for value in numeric_values):
+            return self._reject(mode, setup, "REJECT_DATA_UNAVAILABLE", "NON_FINITE_OR_INVALID_RISK_METRIC", passed)
+        if volume < 0 or spread < 0 or stop < 0 or (rr is not None and rr < 0):
             return self._reject(mode, setup, "REJECT_DATA_UNAVAILABLE", "NON_FINITE_OR_INVALID_RISK_METRIC", passed)
         if volume < min_volume:
             return self._reject(mode, setup, "REJECT_NO_VOLUME_CONFIRM", "VOLUME_NOT_CONFIRMING", passed)
@@ -158,6 +160,14 @@ class EntryEngineV2:
     def _mapping(cls, obj: Any, name: str) -> Mapping[str, Any]:
         value = cls._value(obj, name, {})
         return value if isinstance(value, Mapping) else {}
+
+    @staticmethod
+    def _finite_float(value: Any) -> float | None:
+        try:
+            result = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return result if math.isfinite(result) else None
 
     @staticmethod
     def _float(value: Any) -> float:
