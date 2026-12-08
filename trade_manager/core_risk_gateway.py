@@ -75,33 +75,29 @@ class CoreRiskGateway:
                 if any(float(value) < 0 for value in exposure_values):
                     return self._reject("INVALID_SYMBOL_EXPOSURE")
             correlation_score = 0.0
+            correlation_unavailable_reason = None
             correlation_enabled = (
                 self.controller.config.options.enable_correlation_control
                 and self.controller.config.correlation.enabled
             )
-            if correlation_enabled and int(getattr(portfolio, "open_positions", 0) or 0) > 0:
+            open_positions = int(getattr(portfolio, "open_positions", 0) or 0)
+            if correlation_enabled:
                 if self.correlation_provider is None:
-                    return self._reject("CORRELATION_PROVIDER_NOT_WIRED")
-                raw_correlation = self.correlation_provider.get_score(request.symbol)
-                if raw_correlation is None:
-                    return self._reject("CORRELATION_DATA_UNAVAILABLE")
-                try:
-                    correlation_score = float(raw_correlation)
-                except (TypeError, ValueError):
-                    return self._reject("CORRELATION_DATA_UNAVAILABLE")
-                if not math.isfinite(correlation_score) or abs(correlation_score) > 1.0:
-                    return self._reject("CORRELATION_DATA_UNAVAILABLE")
-            elif correlation_enabled and self.correlation_provider is not None:
-                raw_correlation = self.correlation_provider.get_score(request.symbol)
-                if raw_correlation is None:
-                    correlation_score = 0.0
+                    if open_positions > 0:
+                        correlation_unavailable_reason = "CORRELATION_PROVIDER_NOT_WIRED"
                 else:
-                    try:
-                        correlation_score = float(raw_correlation)
-                    except (TypeError, ValueError):
-                        return self._reject("CORRELATION_DATA_UNAVAILABLE")
-                    if not math.isfinite(correlation_score) or abs(correlation_score) > 1.0:
-                        return self._reject("CORRELATION_DATA_UNAVAILABLE")
+                    raw_correlation = self.correlation_provider.get_score(request.symbol)
+                    if raw_correlation is None:
+                        if open_positions > 0:
+                            correlation_unavailable_reason = "CORRELATION_DATA_UNAVAILABLE"
+                    else:
+                        try:
+                            correlation_score = float(raw_correlation)
+                        except (TypeError, ValueError, OverflowError):
+                            correlation_unavailable_reason = "CORRELATION_DATA_UNAVAILABLE"
+                        else:
+                            if not math.isfinite(correlation_score) or abs(correlation_score) > 1.0:
+                                correlation_unavailable_reason = "CORRELATION_DATA_UNAVAILABLE"
             gate = self.controller.evaluate(
                 account=portfolio,
                 symbol=request.symbol,
@@ -112,6 +108,11 @@ class CoreRiskGateway:
             )
             if gate.decision is not RiskDecision.APPROVED:
                 return self._reject(gate.reject_reason.name, metadata={**gate.metadata, "correlation_score": correlation_score})
+            # Preserve higher-priority portfolio/position-cap rejections from
+            # the risk controller; only reject for missing correlation data if
+            # every earlier hard gate would otherwise approve this entry.
+            if correlation_unavailable_reason is not None:
+                return self._reject(correlation_unavailable_reason)
 
             config = self.position_sizer.config.position_sizing
             sizing = self.position_sizer.calculate(
