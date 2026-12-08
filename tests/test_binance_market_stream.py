@@ -352,19 +352,25 @@ def test_runtime_kline_history_keeps_full_structural_stop_buffer():
     feed._seed_runtime_kline_history(
         "BTCUSDT",
         "5m",
-        [{"open_time": index, "close": 100.0} for index in range(400)],
+        [{
+            "open_time": index, "open": 100.0, "high": 101.0,
+            "low": 99.0, "close": 100.0, "volume": 1.0,
+        } for index in range(1, 401)],
         required_limit=300,
     )
     feed._seed_runtime_kline_history(
         "BTCUSDT",
         "15m",
-        [{"open_time": index, "close": 100.0} for index in range(200)],
+        [{
+            "open_time": index, "open": 100.0, "high": 101.0,
+            "low": 99.0, "close": 100.0, "volume": 1.0,
+        } for index in range(1, 201)],
         required_limit=150,
     )
 
     five_minute = feed._runtime_kline_history[("BTCUSDT", "5m")]
     assert len(five_minute) == 300
-    assert five_minute[0]["open_time"] == 100
+    assert five_minute[0]["open_time"] == 101
     assert len(feed._runtime_kline_history[("BTCUSDT", "15m")]) == 150
 
 def test_public_kline_history_accessor_returns_bounded_copy():
@@ -372,15 +378,18 @@ def test_public_kline_history_accessor_returns_bounded_copy():
     feed._seed_runtime_kline_history(
         "BTCUSDT",
         "5m",
-        [{"open_time": index, "close": float(index)} for index in range(10)],
+        [{
+            "open_time": index, "open": float(index), "high": float(index) + 1,
+            "low": float(index) - 1, "close": float(index), "volume": 1.0,
+        } for index in range(1, 11)],
         required_limit=10,
     )
 
     rows = feed.get_kline_history("BTCUSDT", "5m", 4)
 
-    assert [row["open_time"] for row in rows] == [6, 7, 8, 9]
+    assert [row["open_time"] for row in rows] == [7, 8, 9, 10]
     rows[-1]["close"] = 999.0
-    assert feed.get_kline_history("BTCUSDT", "5m", 1)[0]["close"] == 9.0
+    assert feed.get_kline_history("BTCUSDT", "5m", 1)[0]["close"] == 10.0
 
 
 
