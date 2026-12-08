@@ -12,6 +12,8 @@ import sys
 import time
 from typing import Any
 
+from trade_manager_history_record import PositionHistoryRecord
+
 
 REQUIRED_TABLES = {
     "paper_runtime_state",
@@ -123,8 +125,6 @@ def run_preflight() -> tuple[int, dict[str, Any]]:
         return 3, {"status": "BLOCKED", "reason": "PSYCOPG_NOT_INSTALLED", "read_only": True}
 
     try:
-        from trade_manager.history import PositionHistoryRecord
-
         with psycopg.connect(dsn, connect_timeout=5) as conn:
             # Must be the first statement: all following checks are read-only.
             conn.execute("SET TRANSACTION READ ONLY")
