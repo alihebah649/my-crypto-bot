@@ -369,6 +369,43 @@ class PortfolioEngine:
             normalized_fill["filled_at"] = str(normalized_fill.get("filled_at", ""))
             normalized_fills.append(normalized_fill)
 
+        quantity_tolerance = max(EPSILON, initial_quantity * 1e-9)
+        if (
+            not math.isclose(
+                current_quantity, model_quantity,
+                rel_tol=1e-9, abs_tol=EPSILON,
+            )
+            or current_quantity > initial_quantity + quantity_tolerance
+        ):
+            raise RuntimeError("Position remaining quantity does not reconcile with its original quantity.")
+
+        if fill_details_complete:
+            try:
+                recorded_quantity = math.fsum(fill["quantity"] for fill in normalized_fills)
+                recorded_gross = math.fsum(fill["gross_profit"] for fill in normalized_fills)
+                recorded_entry_fees = math.fsum(fill["entry_fee"] for fill in normalized_fills)
+                recorded_exit_fees = math.fsum(fill["exit_fee"] for fill in normalized_fills)
+            except (OverflowError, ValueError) as exc:
+                raise RuntimeError("Position fill history aggregate overflowed.") from exc
+            expected_closed_quantity = initial_quantity - current_quantity
+            aggregates = (
+                recorded_quantity,
+                recorded_gross,
+                recorded_entry_fees,
+                recorded_exit_fees,
+            )
+            if not all(math.isfinite(value) for value in aggregates):
+                raise RuntimeError("Position fill history aggregate is non-finite.")
+            if not (
+                math.isclose(recorded_quantity, expected_closed_quantity, rel_tol=1e-9, abs_tol=EPSILON)
+                and math.isclose(recorded_gross, realized_gross_profit, rel_tol=1e-9, abs_tol=EPSILON)
+                and math.isclose(recorded_entry_fees, realized_entry_fees, rel_tol=1e-9, abs_tol=EPSILON)
+                and math.isclose(recorded_exit_fees, realized_exit_fees, rel_tol=1e-9, abs_tol=EPSILON)
+            ):
+                raise RuntimeError(
+                    "Position fill history totals do not reconcile with cumulative quantity, PnL and fees."
+                )
+
         state = {
             "initial_quantity": initial_quantity,
             "entry_fee_remaining": entry_fee_remaining,
