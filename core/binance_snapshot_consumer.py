@@ -54,7 +54,7 @@ def _normalise_candle(row: dict[str, Any]) -> dict[str, Any]:
             "volume": float(row["volume"]),
             "close_time": int(row["close_time"]),
         }
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise BinanceSnapshotError("invalid kline row in snapshot") from exc
 
     prices = (candle["open"], candle["high"], candle["low"], candle["close"])
@@ -86,7 +86,7 @@ def _validate_snapshot(
 
     try:
         generated_at_ms = int(snapshot["generated_at_ms"])
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise BinanceSnapshotError("missing generated_at_ms") from exc
 
     generated_at = generated_at_ms / 1000.0
