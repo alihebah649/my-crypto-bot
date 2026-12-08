@@ -202,14 +202,14 @@ class BybitMarketStream:
                 continue
             row = {
                 "symbol": symbol,
-                "lastPrice": _float(item.get("lastPrice")),
-                "bidPrice": _float(item.get("bid1Price"), math.nan) if item.get("bid1Price") not in (None, "") else 0.0,
-                "askPrice": _float(item.get("ask1Price"), math.nan) if item.get("ask1Price") not in (None, "") else 0.0,
-                "quoteVolume": _float(item.get("turnover24h")),
-                "volume": _float(item.get("volume24h")),
-                "priceChangePercent": _float(item.get("price24hPcnt")) * 100.0,
-                "highPrice": _float(item.get("highPrice24h")),
-                "lowPrice": _float(item.get("lowPrice24h")),
+                "lastPrice": _strict_float(item.get("lastPrice"), missing_default=math.nan),
+                "bidPrice": _strict_float(item.get("bid1Price")),
+                "askPrice": _strict_float(item.get("ask1Price")),
+                "quoteVolume": _strict_float(item.get("turnover24h")),
+                "volume": _strict_float(item.get("volume24h")),
+                "priceChangePercent": _strict_float(item.get("price24hPcnt")) * 100.0,
+                "highPrice": _strict_float(item.get("highPrice24h")),
+                "lowPrice": _strict_float(item.get("lowPrice24h")),
                 "event_time": payload.get("ts"),
                 "received_at": now,
                 "market_data_source": "BYBIT",
@@ -242,12 +242,12 @@ class BybitMarketStream:
             candle = {
                 "open_time": _int(item.get("start")),
                 "close_time": _int(item.get("end")),
-                "open": _float(item.get("open")),
-                "high": _float(item.get("high")),
-                "low": _float(item.get("low")),
-                "close": _float(item.get("close")),
-                "volume": _float(item.get("volume")),
-                "quote_volume": _float(item.get("turnover")),
+                "open": _strict_float(item.get("open"), missing_default=math.nan),
+                "high": _strict_float(item.get("high"), missing_default=math.nan),
+                "low": _strict_float(item.get("low"), missing_default=math.nan),
+                "close": _strict_float(item.get("close"), missing_default=math.nan),
+                "volume": _strict_float(item.get("volume"), missing_default=math.nan),
+                "quote_volume": _strict_float(item.get("turnover")),
                 "is_closed": bool(item.get("confirm")),
                 "event_time": payload.get("ts"),
                 "received_at": now,
@@ -438,16 +438,32 @@ def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
         low_price = float(candle.get("low"))
         close_price = float(candle.get("close"))
         volume = float(candle.get("volume"))
+        raw_quote_volume = candle.get("quote_volume")
+        quote_volume = 0.0 if raw_quote_volume in (None, "") else float(raw_quote_volume)
         return (
             open_time > 0 and close_time >= open_time
             and all(math.isfinite(value) and value > 0 for value in
                     (open_price, high_price, low_price, close_price))
             and math.isfinite(volume) and volume >= 0
+            and math.isfinite(quote_volume) and quote_volume >= 0
             and high_price >= max(open_price, close_price, low_price)
             and low_price <= min(open_price, close_price, high_price)
         )
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+def _strict_float(value: Any, *, missing_default: float = 0.0) -> float:
+    """Preserve a malformed present field as NaN so the row validator rejects it."""
+    if value is None or value == "":
+        return float(missing_default)
+    if isinstance(value, bool):
+        return math.nan
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+    return result if math.isfinite(result) else math.nan
 
 
 def _float(value: Any, default: float = 0.0) -> float:
