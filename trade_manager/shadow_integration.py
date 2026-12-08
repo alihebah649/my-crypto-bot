@@ -896,10 +896,21 @@ class ShadowTradeManagerRuntime:
                 mismatches.append(mismatch)
         issues.extend(mismatches)
         state_consistent = not issues
+        state_store_required = bool(getattr(self, "_paper_state_store_required", False))
+        history_ready = bool(getattr(self, "_paper_history_persistence_ready", True))
+        history_error = getattr(self, "_paper_history_persistence_error", None)
+        state_persistence_ready = bool(
+            getattr(self, "_paper_state_persistence_ready", True)
+        )
+        history_service = getattr(getattr(self, "facade", None), "history_service", None)
+        history_repository = getattr(history_service, "repository", None)
+        get_history_records = getattr(history_repository, "get_all_records", None)
+        history_record_count = (
+            len(get_history_records()) if callable(get_history_records) else 0
+        )
         durable_state_ready = (
-            self._paper_state_persistence_ready
-            and self._paper_history_persistence_ready
-            if self._paper_state_store_required
+            state_persistence_ready and history_ready
+            if state_store_required
             else True
         )
         status = (
@@ -916,25 +927,21 @@ class ShadowTradeManagerRuntime:
             "status": status,
             "state_consistent": state_consistent,
             "ready_for_entry": state_consistent and durable_state_ready,
-            "durable_state_required": self._paper_state_store_required,
+            "durable_state_required": state_store_required,
             "durable_state_backend": (
                 "NEON_POSTGRES"
-                if self._paper_state_store_required and self.paper_state_store is not None
-                else ("UNAVAILABLE" if self._paper_state_store_required else "LOCAL_FILES_ONLY")
+                if state_store_required and getattr(self, "paper_state_store", None) is not None
+                else ("UNAVAILABLE" if state_store_required else "LOCAL_FILES_ONLY")
             ),
             "durable_state_ready": durable_state_ready,
             "durable_state_error": (
-                self._paper_state_persistence_error
-                or self._paper_history_persistence_error
+                getattr(self, "_paper_state_persistence_error", None)
+                or history_error
             ),
             "position_history_archive_ready": (
-                self._paper_history_persistence_ready
-                if self._paper_state_store_required
-                else None
+                history_ready if state_store_required else None
             ),
-            "position_history_record_count": len(
-                self.facade.history_service.repository.get_all_records()
-            ),
+            "position_history_record_count": history_record_count,
             "active_position_count": len(positions),
             "position_symbols": len(expected_by_symbol),
             "paper_asset_symbols": len(actual_by_symbol),
