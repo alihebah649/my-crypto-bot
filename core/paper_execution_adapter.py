@@ -103,16 +103,25 @@ class PaperExecutionAdapter(ExecutionAdapter):
 
         if request.side == OrderSide.BUY:
             total_cost = gross + fee
+            next_cash = self.balance.cash - total_cost
+            next_asset_quantity = self.balance.assets.get(symbol, 0.0) + quantity
+            if not all(math.isfinite(value) for value in (total_cost, next_cash, next_asset_quantity)):
+                return self._rejected(request, RejectReason.INVALID_PRICE)
             if total_cost > self.balance.cash + 1e-12:
                 return self._rejected(request, RejectReason.INSUFFICIENT_BALANCE)
-            self.balance.cash -= total_cost
-            self.balance.assets[symbol] = self.balance.assets.get(symbol, 0.0) + quantity
+            self.balance.cash = next_cash
+            self.balance.assets[symbol] = next_asset_quantity
         elif request.side == OrderSide.SELL:
             held = self.balance.assets.get(symbol, 0.0)
             if quantity > held + 1e-12:
                 return self._rejected(request, RejectReason.INSUFFICIENT_BALANCE)
-            self.balance.assets[symbol] = max(0.0, held - quantity)
-            self.balance.cash += gross - fee
+            next_asset_quantity = max(0.0, held - quantity)
+            net_proceeds = gross - fee
+            next_cash = self.balance.cash + net_proceeds
+            if not all(math.isfinite(value) for value in (next_asset_quantity, net_proceeds, next_cash)):
+                return self._rejected(request, RejectReason.INVALID_PRICE)
+            self.balance.assets[symbol] = next_asset_quantity
+            self.balance.cash = next_cash
         else:
             return self._rejected(request, RejectReason.UNKNOWN)
 
@@ -253,7 +262,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         fd, temp_path = tempfile.mkstemp(prefix="paper-state-", suffix=".tmp", dir=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_path, self.state_path)
