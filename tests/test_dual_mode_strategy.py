@@ -443,7 +443,7 @@ def test_closed_candle_helper_removes_unconfirmed_rows_even_when_newer_candle_ar
     candles = rising_series(4, 100.0)
     for index, row in enumerate(candles):
         row["open_time"] = int((captured - 1200.0 + index * 300.0) * 1000)
-        row["close_time"] = int((captured - 900.0 + index * 300.0) * 1000)
+        row["close_time"] = int((captured - 930.0 + index * 300.0) * 1000)
         row["is_closed"] = True
     candles[1]["is_closed"] = False
 
@@ -461,7 +461,7 @@ def test_closed_candle_helper_drops_latest_unconfirmed_bar_even_if_close_time_el
     candles = rising_series(2, 100.0)
     for index, row in enumerate(candles):
         row["open_time"] = int((captured - 600.0 + index * 300.0) * 1000)
-        row["close_time"] = int((captured - 300.0 + index * 300.0) * 1000)
+        row["close_time"] = int((captured - 330.0 + index * 300.0) * 1000)
         row["is_closed"] = True
     candles[-1]["is_closed"] = False
 
