@@ -327,3 +327,56 @@ def test_partial_close_rejects_exchange_overfill_without_mutating_position():
     assert unchanged.status is PositionStatus.OPEN
     assert unchanged.quantity == pytest.approx(1.0)
     assert unchanged.gross_pnl == pytest.approx(0.0)
+
+def test_binance_adapter_blocks_live_order_submission_and_cancel_by_default():
+    adapter = BinanceExecutionAdapter("placeholder", "placeholder")
+    with pytest.raises(ExchangeError, match="disabled"):
+        adapter.execute(ExecutionRequest(symbol="BTCUSDT", side=OrderSide.BUY, quantity=1.0))
+    with pytest.raises(ExchangeError, match="disabled"):
+        adapter.cancel_order("BTCUSDT", "123")
+
+
+def test_execution_engine_requires_explicit_live_authorization_for_binance():
+    adapter = BinanceExecutionAdapter("placeholder", "placeholder")
+    with pytest.raises(ValueError, match="live profile and AccountConnection"):
+        ExecutionEngine(adapter)
+
+    profile = ExecutionProfile(
+        profile_id="engine-live",
+        exchange="BINANCE",
+        account_scope=AccountScope.BINANCE_LEAD_SPOT,
+        account_ref="engine-live",
+        live_enabled=True,
+    )
+    connection = AccountConnection(
+        connection_id="engine-live",
+        profile=profile,
+        credential=CredentialReference("vault://test/engine-live"),
+        state=ConnectionState.READY,
+    )
+    with pytest.raises(ValueError, match="live order mutations"):
+        ExecutionEngine(adapter, execution_profile=profile, account_connection=connection)
+
+    enabled_adapter = BinanceExecutionAdapter(
+        "placeholder", "placeholder", live_orders_enabled=True
+    )
+    engine = ExecutionEngine(
+        enabled_adapter, execution_profile=profile, account_connection=connection
+    )
+    assert engine.adapter is enabled_adapter
+
+
+def test_binance_protection_disables_direct_order_mutations_by_default():
+    from core.binance_protection import BinanceSpotProtection, ProtectionRequest
+
+    client = SimpleNamespace(
+        create_oco_order=lambda **kwargs: pytest.fail("must not submit OCO"),
+        get_open_orders=lambda **kwargs: [],
+        cancel_order=lambda **kwargs: pytest.fail("must not cancel"),
+    )
+    protection = BinanceSpotProtection(client)
+    request = ProtectionRequest("BTCUSDT", 1.0, 110.0, 90.0, 89.0)
+    with pytest.raises(RuntimeError, match="disabled"):
+        protection.place_sell_protection(request)
+    with pytest.raises(RuntimeError, match="disabled"):
+        protection.cancel_order("BTCUSDT", "123")
