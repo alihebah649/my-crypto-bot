@@ -1,3 +1,7 @@
+from dataclasses import asdict
+
+import pytest
+
 from trade_manager.history import PositionHistoryRecord, PositionHistoryRepository
 
 
@@ -38,3 +42,41 @@ def test_position_history_upsert_does_not_duplicate_ids(tmp_path):
     records = repo.get_all_records()
     assert len(records) == 1
     assert records[0].realized_pnl == 0.5
+
+def test_empty_local_position_history_cannot_certify_incomplete_durable_archive(tmp_path):
+    path = tmp_path / "position_history.json"
+    path.write_text("[]", encoding="utf-8")
+    repo = PositionHistoryRepository(str(path))
+    durable_record = asdict(_record())
+
+    class IncompleteStore:
+        last_error = None
+
+        def __init__(self):
+            self.seed_called = False
+
+        def load_position_history_state(self):
+            return {
+                "complete": False,
+                "expected_record_count": 1,
+                "actual_record_count": 1,
+                "records": [durable_record],
+            }
+
+        def seed_position_history_archive(self, records):
+            self.seed_called = True
+            return True
+
+        def save_position_history_record(self, record):
+            return True
+
+    store = IncompleteStore()
+
+    with pytest.raises(
+        RuntimeError,
+        match="DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE_OR_ABSENT",
+    ):
+        repo.attach_durable_store(store, allow_empty_bootstrap=False)
+
+    assert store.seed_called is False
+    assert repo.get_all_records() == []
