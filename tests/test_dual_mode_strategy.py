@@ -437,3 +437,36 @@ def test_valid_dual_lane_thresholds_and_existing_buy_paths_remain_unchanged():
     assert result.get("data_status") != "INVALID_MARKET_DATA"
     assert result["scalp_signal"] in {"BUY", "HOLD"}
     assert result["swing_signal"] in {"BUY", "HOLD"}
+
+def test_closed_candle_helper_removes_unconfirmed_rows_even_when_newer_candle_arrives():
+    captured = time.time()
+    candles = rising_series(4, 100.0)
+    for index, row in enumerate(candles):
+        row["open_time"] = int((captured - 1200.0 + index * 300.0) * 1000)
+        row["close_time"] = int((captured - 900.0 + index * 300.0) * 1000)
+        row["is_closed"] = True
+    candles[1]["is_closed"] = False
+
+    closed = dual_mode_strategy._closed_candles(candles, captured_at=captured)
+
+    assert [row["open_time"] for row in closed] == [
+        candles[0]["open_time"],
+        candles[2]["open_time"],
+        candles[3]["open_time"],
+    ]
+
+
+def test_closed_candle_helper_drops_latest_unconfirmed_bar_even_if_close_time_elapsed():
+    captured = time.time()
+    candles = rising_series(2, 100.0)
+    for index, row in enumerate(candles):
+        row["open_time"] = int((captured - 600.0 + index * 300.0) * 1000)
+        row["close_time"] = int((captured - 300.0 + index * 300.0) * 1000)
+        row["is_closed"] = True
+    candles[-1]["is_closed"] = False
+
+    closed = dual_mode_strategy._closed_candles(candles, captured_at=captured)
+
+    assert len(closed) == 1
+    assert closed[0]["open_time"] == candles[0]["open_time"]
+
