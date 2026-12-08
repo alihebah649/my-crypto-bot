@@ -108,7 +108,7 @@ def test_history_validation_rejects_duplicate_ordered_identity():
     with pytest.raises(ValueError, match="duplicate history identity"):
         _validate_history_rows(cursor, set(), _FakeRecord, batch_size=1)
 
-    
+
 def test_preflight_history_model_import_does_not_load_exchange_adapters():
     result = subprocess.run(
         [
