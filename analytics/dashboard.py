@@ -36,7 +36,7 @@ class EvidenceDashboard:
         )):
             return {"edge_detected": False, "status": "REJECTED_INVALID_EVIDENCE", "reason": "Evidence aggregation overflowed"}
         
-        win_rate = sum(1 for r in executed if r.get("final_pnl", 0) > 0) / len(executed)
+        win_rate = sum(1 for pnl, _ in normalized_executed if pnl > 0) / len(normalized_executed)
         profit_factor = total_gross_profit / (total_gross_loss + total_fees + 1e-8)
         expectancy = net_pnl / len(executed)
         
