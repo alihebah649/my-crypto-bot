@@ -114,7 +114,12 @@ class PositionHistoryRepository:
                 durable_records[record.position_id] = record
 
             local_records = dict(self._records)
-            has_trusted_local_archive = self._local_file_present
+            # Existence alone is not proof of a complete archive: an empty JSON
+            # list can be recreated after an ephemeral-filesystem restart or
+            # truncated independently of the original history. On Render, only
+            # a non-empty parsed local archive can repair an absent/incomplete
+            # durable manifest unless an explicit empty bootstrap is approved.
+            has_trusted_local_archive = self._local_file_present and bool(local_records)
             if not archive_complete and not has_trusted_local_archive and not allow_empty_bootstrap:
                 raise RuntimeError("DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE_OR_ABSENT")
 
