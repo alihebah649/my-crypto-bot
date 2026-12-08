@@ -450,3 +450,41 @@ def test_neon_snapshot_skips_last_price_only_updates_and_throttles_high_water_wr
     runtime.repository.update(current)
     assert store.save_count == baseline_writes + 2
     assert store.payload["position_state"]["positions"][0]["highest_price"] == pytest.approx(102.0)
+
+def test_neon_restore_refuses_to_overwrite_newer_local_state_after_failed_persist(
+    tmp_path: Path,
+):
+    store = _MemoryPaperStateStore()
+    first = build_runtime(tmp_path, paper_state_store=store)
+    position = first.open_position("BTCUSDT", 100.0, 96.0)
+
+    assert position is not None
+    durable_before_exit = deepcopy(store.payload)
+    assert durable_before_exit is not None
+
+    # The Paper execution and local JSON writes succeed, but the matching Neon
+    # state-row update fails. The old durable row must not overwrite the newer
+    # local account/position state on the next process start.
+    store.fail_saves = True
+    closed = first.facade.close_position(position.position_id, 110.0)
+
+    assert closed is not None
+    assert closed.status is PositionStatus.CLOSED
+    assert store.payload == durable_before_exit
+
+    local_account = json.loads(
+        (tmp_path / "paper_account.json").read_text(encoding="utf-8")
+    )
+    assert local_account["assets"]["BTCUSDT"] == pytest.approx(0.0)
+
+    second = build_runtime(tmp_path, paper_state_store=store)
+    restored_local = second.repository.get(position.position_id)
+
+    assert restored_local is not None
+    assert restored_local.status is PositionStatus.CLOSED
+    assert second.execution_adapter.balance.assets.get("BTCUSDT", 0.0) == pytest.approx(0.0)
+    assert second.last_paper_state_reconciliation["ready_for_entry"] is False
+    assert "LOCAL_POSITION_STATE_CONFLICT_WITH_NEON" in (
+        second.last_paper_state_reconciliation["durable_state_error"] or ""
+    )
+    assert store.payload == durable_before_exit
