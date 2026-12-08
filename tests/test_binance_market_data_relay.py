@@ -269,7 +269,7 @@ def test_retry_after_nan_does_not_create_non_finite_sleep(monkeypatch):
     def fake_urlopen(request, timeout):
         headers = Message()
         headers["Retry-After"] = "NaN"
-        raise urllib.error.HTTPError(request.full_url, 429, "rate limited", headers, io.BytesIO(b""))
+        raise urllib.error.HTTPError(request.full_url, 503, "temporarily unavailable", headers, io.BytesIO(b""))
 
     monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
     with pytest.raises(RelayError, match="HTTP 429"):
