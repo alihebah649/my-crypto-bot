@@ -327,3 +327,23 @@ def test_selective_gate_rejects_non_finite_mtf_stop_and_score_metrics():
         _shadow(),
         trade_mode="SCALP",
     ) == "INVALID_ENTRY_V2_SCALP_SCORE"
+
+
+def test_missing_optional_rsi_keeps_bear_reclaim_candidate_advisory():
+    strategy = {
+        "mtf_net": -10.0,
+        "scalp_score": 75.0,
+    }
+    shadow = _shadow(
+        failed_gate="STRUCTURAL_RECLAIM_NOT_CONFIRMED",
+        regime="BEAR",
+        classification="BEAR_RECOVERY",
+        five_m_bias="BEARISH",
+        volume_ratio_5m=1.25,
+    )
+    shadow["stop_distance_percent"] = 0.8
+
+    # RSI is documented as optional. Missing it must not raise TypeError or
+    # silently promote this condition into a new veto.
+    assert selective_entry_veto(strategy, shadow, trade_mode="SCALP") is None
+
