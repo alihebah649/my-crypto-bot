@@ -6,6 +6,7 @@ Risk, Trade Manager, and Execution remain mandatory downstream authorities.
 """
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Dict, Optional
 
 
@@ -22,12 +23,29 @@ class BrainDecisionEngine:
     """Deterministic policy layer used as the Brain's safe decision core."""
 
     def __init__(self, min_entry_score: float = 80.0, strong_entry_score: float = 90.0):
-        self.min_entry_score = float(min_entry_score)
-        self.strong_entry_score = float(strong_entry_score)
+        try:
+            minimum = float(min_entry_score)
+            strong = float(strong_entry_score)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Brain thresholds must be finite and in [0, 100]") from exc
+        if (
+            not math.isfinite(minimum) or not math.isfinite(strong)
+            or not 0.0 <= minimum <= 100.0
+            or not minimum <= strong <= 100.0
+        ):
+            raise ValueError("Brain thresholds must be finite, ordered and in [0, 100]")
+        self.min_entry_score = minimum
+        self.strong_entry_score = strong
 
     @staticmethod
     def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
-        return max(low, min(high, float(value)))
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return low
+        if not math.isfinite(number):
+            return low
+        return max(low, min(high, number))
 
     def decide_entry(
         self,
@@ -53,7 +71,28 @@ class BrainDecisionEngine:
         requires either a confirmed 5m reversal or the independent recovery
         trigger introduced by the strategy. Swing keeps its 80-point lane.
         """
-        score = self._clamp(score)
+        try:
+            score_value = float(score)
+        except (TypeError, ValueError, OverflowError):
+            return BrainDecision("HOLD", 0.0, "INVALID_SCORE_DATA")
+        if not math.isfinite(score_value):
+            return BrainDecision("HOLD", 0.0, "INVALID_SCORE_DATA")
+        score = self._clamp(score_value)
+        for metric_name, metric_value in (
+            ("scalp_score", scalp_score),
+            ("swing_score", swing_score),
+            ("volume_ratio_5m", volume_ratio_5m),
+        ):
+            if metric_value is None:
+                continue
+            try:
+                normalized_metric = float(metric_value)
+            except (TypeError, ValueError, OverflowError):
+                return BrainDecision("HOLD", 0.0, f"INVALID_{metric_name.upper()}")
+            if not math.isfinite(normalized_metric):
+                return BrainDecision("HOLD", 0.0, f"INVALID_{metric_name.upper()}")
+            if metric_name == "volume_ratio_5m" and normalized_metric < 0:
+                return BrainDecision("HOLD", 0.0, "INVALID_VOLUME_RATIO_5M")
         signal = str(signal or "HOLD").upper()
         regime = str(market_regime or "NEUTRAL").upper()
         local_regime = str(symbol_regime or market_regime or "NEUTRAL").upper()
@@ -161,16 +200,28 @@ class BrainDecisionEngine:
         symbol_regime: Optional[str] = None,
     ) -> BrainDecision:
         """Recommend an action without overriding the authoritative exit layer."""
-        pnl_percent = float(pnl_percent)
-        recovery_score = self._clamp(recovery_score)
-        exit_signal = str(exit_signal or "HOLD").upper()
-        regime = str(market_regime or "NEUTRAL").upper()
-        local_regime = str(symbol_regime or market_regime or "NEUTRAL").upper()
-
         if hard_stop_triggered:
             return BrainDecision("SELL", 100.0, "HARD_STOP", metadata={"authoritative": True})
         if take_profit_triggered:
             return BrainDecision("SELL", 100.0, "TAKE_PROFIT", metadata={"authoritative": True})
+
+        try:
+            pnl_value = float(pnl_percent)
+            age_value = float(age_minutes)
+            recovery_value = float(recovery_score)
+        except (TypeError, ValueError, OverflowError):
+            return BrainDecision("HOLD", 0.0, "INVALID_POSITION_METRICS")
+        if (
+            not all(math.isfinite(value) for value in (pnl_value, age_value, recovery_value))
+            or age_value < 0 or recovery_value < 0
+        ):
+            return BrainDecision("HOLD", 0.0, "INVALID_POSITION_METRICS")
+        pnl_percent = pnl_value
+        age_minutes = age_value
+        recovery_score = self._clamp(recovery_value)
+        exit_signal = str(exit_signal or "HOLD").upper()
+        regime = str(market_regime or "NEUTRAL").upper()
+        local_regime = str(symbol_regime or market_regime or "NEUTRAL").upper()
 
         if exit_signal == "SELL":
             return BrainDecision("SELL", 85.0, "EXIT_POLICY_SELL_SIGNAL")
