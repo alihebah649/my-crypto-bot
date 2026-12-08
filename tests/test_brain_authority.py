@@ -534,7 +534,7 @@ def test_guarded_brain_holds_on_non_finite_strategy_score():
     strategy = {
         "signal": "BUY",
         "trade_mode": "SCALP",
-        "scalp_score": 70,
+        "scalp_score": float("nan"),
         "swing_score": 40,
         "scalp_confirmed_reversal": True,
         "scalp_structural_confirmation": True,
