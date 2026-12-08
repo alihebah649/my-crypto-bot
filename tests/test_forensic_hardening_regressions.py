@@ -8,10 +8,10 @@ import pytest
 from core.binance_market_stream import BinanceMarketStream
 from core.binance_snapshot_consumer import BinanceSnapshotError, _normalise_candle
 from core.bybit_market_stream import BybitMarketStream
-from core.execution_adapter import BinanceExecutionAdapter
+from core.execution_adapter import BinanceExecutionAdapter, ExecutionAdapter
 from core.execution_engine import ExecutionEngine
-from core.execution_exceptions import ExchangeError
-from core.execution_models import ExecutionRequest, OrderSide, OrderStatus
+from core.execution_exceptions import ExecutionError, ExchangeError, NetworkError
+from core.execution_models import ExecutionRequest, OrderSide, OrderStatus, RetryPolicy
 from core.execution_profile import AccountScope, ExecutionProfile
 from core.account_connection import AccountConnection, ConnectionState, CredentialReference
 from core.execution_validator import ExecutionValidator
@@ -476,3 +476,71 @@ def test_gateway_preserves_partial_fill_when_exchange_order_was_cancelled():
     assert mapped.outcome is ExecutionOutcome.PARTIAL
     assert mapped.executed_quantity == pytest.approx(0.4)
     assert mapped.commission == pytest.approx(0.04)
+
+
+class _TimeoutAfterAdapterSubmission(ExecutionAdapter):
+    def __init__(self):
+        super().__init__("PAPER")
+        self.connected = False
+        self.execute_calls = 0
+
+    def connect(self):
+        self.connected = True
+
+    def disconnect(self):
+        self.connected = False
+
+    def is_connected(self):
+        return self.connected
+
+    def execute(self, request):
+        self.execute_calls += 1
+        # Simulates an order request accepted by the adapter followed by a
+        # lost response / timeout. The engine cannot infer that no order exists.
+        raise NetworkError("simulated response lost after submit", request.request_id)
+
+    def cancel_order(self, symbol, order_id):
+        return False
+
+    def get_order(self, symbol, order_id):
+        return {}
+
+
+def test_execution_engine_never_retries_after_order_was_marked_submitted():
+    adapter = _TimeoutAfterAdapterSubmission()
+    engine = ExecutionEngine(adapter)
+    engine.connect()
+    request = ExecutionRequest(
+        symbol="BTCUSDT",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        retry_policy=RetryPolicy(
+            enabled=True, max_retry=3, retry_delay=0.0,
+            exponential_backoff=False, max_delay=0.0,
+        ),
+    )
+    with pytest.raises(ExecutionError) as error:
+        engine.execute_with_retry(request)
+    assert error.value.code == "EXECUTION_OUTCOME_UNKNOWN"
+    assert request.submitted is True
+    assert adapter.execute_calls == 1
+
+
+def test_gateway_does_not_mark_empty_filled_result_as_success():
+    request = TradeManagerExecutionRequest(
+        symbol="BTCUSDT", side=ExecutionSide.BUY, quantity=1.0
+    )
+    result = _core_execution_result(
+        OrderStatus.FILLED, executed_quantity=0.0, average_price=0.0
+    )
+    mapped = CoreExecutionGateway._map_result(request, result)
+    assert mapped.success is False
+    assert mapped.outcome is ExecutionOutcome.FAILED
+    assert mapped.metadata["requires_reconciliation"] is True
+
+
+def test_protection_matcher_rejects_malformed_requested_tolerances():
+    from core.binance_protection import BinanceSpotProtection
+
+    assert BinanceSpotProtection.has_active_sell_protection([], quantity="NaN") is False
+    assert BinanceSpotProtection.has_active_sell_protection([], stop_price="bad") is False
