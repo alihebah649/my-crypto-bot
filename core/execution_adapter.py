@@ -109,6 +109,7 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         api_secret: str,
         *,
         testnet: bool = False,
+        live_orders_enabled: bool = False,
     ) -> None:
 
         super().__init__("BINANCE")
@@ -116,6 +117,10 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         self._api_key = api_key
         self._api_secret = api_secret
         self._testnet = testnet
+        # Connecting and reading account state is permitted for reconciliation;
+        # order mutations are disabled unless a separately reviewed live path
+        # explicitly opts in.
+        self.live_orders_enabled = bool(live_orders_enabled)
 
         self._client: Client | None = None
 
@@ -256,6 +261,11 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         request: ExecutionRequest,
     ) -> ExecutionResult:
 
+        if not self.live_orders_enabled:
+            raise ExchangeError(
+                "Binance live order submission is disabled; explicit authorization required."
+            )
+
         client = self._require_client()
 
         params: dict[str, Any] = {
@@ -395,6 +405,11 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         symbol: str,
         order_id: str,
     ) -> bool:
+
+        if not self.live_orders_enabled:
+            raise ExchangeError(
+                "Binance live order cancellation is disabled; explicit authorization required."
+            )
 
         client = self._require_client()
 
