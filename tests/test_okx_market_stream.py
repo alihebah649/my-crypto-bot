@@ -178,3 +178,35 @@ def test_okx_stream_and_rest_publisher_reject_crossed_tickers():
         "symbol": "BTCUSDT", "lastPrice": 100,
         "bidPrice": 99, "askPrice": 101,
     }, received_at=1_700_000_001.0) is True
+
+
+def test_okx_stream_rejects_nonfinite_ticker_volume_and_kline_turnover():
+    stream = OKXMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._consume_ticker(
+        [{
+            "last": "100",
+            "bidPx": "99",
+            "askPx": "101",
+            "open24h": "99",
+            "vol24h": "10",
+            "volCcy24h": "NaN",
+            "high24h": "102",
+            "low24h": "98",
+        }],
+        "BTCUSDT",
+        1_700_000_000.0,
+        "1",
+    )
+    stream._consume_kline(
+        [[
+            "300000", "100", "101", "99", "100", "10", "10",
+            "Infinity", "1",
+        ]],
+        "BTCUSDT",
+        "candle5m",
+        1_700_000_300.0,
+        "1",
+    )
+
+    assert stream.get_latest_ticker("BTCUSDT") is None
+    assert stream.get_latest_kline("BTCUSDT", "5m") is None
