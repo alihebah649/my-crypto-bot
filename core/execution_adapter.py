@@ -272,9 +272,23 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         try:
             quantity = float(request.quantity)
         except (TypeError, ValueError, OverflowError) as exc:
-            raise ExchangeError("Binance order quantity must be finite and positive") from exc
-        if not math.isfinite(quantity) or quantity <= 0:
-            raise ExchangeError("Binance order quantity must be finite and positive")
+            raise ExchangeError("Binance order quantity must be finite and non-negative") from exc
+        if not math.isfinite(quantity) or quantity < 0:
+            raise ExchangeError("Binance order quantity must be finite and non-negative")
+
+        quote_quantity = None
+        if quantity == 0:
+            if request.side is not OrderSide.BUY or request.order_type is not OrderType.MARKET or request.quote_quantity is None:
+                raise ExchangeError("Binance order requires a positive base quantity or a market-buy quote quantity")
+            try:
+                quote_quantity = float(request.quote_quantity)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ExchangeError("Binance quote quantity must be finite and positive") from exc
+            if not math.isfinite(quote_quantity) or quote_quantity <= 0:
+                raise ExchangeError("Binance quote quantity must be finite and positive")
+        elif request.quote_quantity is not None:
+            raise ExchangeError("Specify either base quantity or quote quantity, not both")
+
         if request.price is not None:
             try:
                 price = float(request.price)
@@ -295,17 +309,12 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         params: dict[str, Any] = {
             "symbol": request.symbol,
             "side": self._convert_side(request.side),
-            "type": self._convert_order_type(
-                request.order_type
-            ),
+            "type": self._convert_order_type(request.order_type),
         }
-
-        params["quantity"] = quantity
-
-        elif request.quote_quantity is not None:
-            params["quoteOrderQty"] = (
-                request.quote_quantity
-            )
+        if quantity > 0:
+            params["quantity"] = quantity
+        else:
+            params["quoteOrderQty"] = quote_quantity
 
         if request.order_type == OrderType.LIMIT:
 
