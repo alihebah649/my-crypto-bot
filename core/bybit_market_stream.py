@@ -179,9 +179,6 @@ class BybitMarketStream:
                 return
             topic = str(raw.get("topic") or "")
             now = time.time()
-            with self._lock:
-                self._events_total += 1
-                self._last_event_at = now
             if topic.startswith("tickers."):
                 self._consume_ticker(raw, now)
             elif topic.startswith("kline."):
@@ -194,6 +191,7 @@ class BybitMarketStream:
     def _consume_ticker(self, payload: Mapping[str, Any], now: float) -> None:
         data = payload.get("data")
         items = data if isinstance(data, list) else [data]
+        accepted = False
         for item in items:
             if not isinstance(item, Mapping):
                 continue
@@ -220,6 +218,11 @@ class BybitMarketStream:
             with self._lock:
                 self._ticker_events += 1
                 self._latest_ticker[symbol] = row
+            accepted = True
+        if accepted:
+            with self._lock:
+                self._events_total += 1
+                self._last_event_at = now
 
     def _consume_kline(self, payload: Mapping[str, Any], now: float) -> None:
         topic = str(payload.get("topic") or "")
@@ -236,6 +239,7 @@ class BybitMarketStream:
             return
         data = payload.get("data")
         items = data if isinstance(data, list) else [data]
+        accepted = False
         for item in items:
             if not isinstance(item, Mapping):
                 continue
@@ -263,6 +267,11 @@ class BybitMarketStream:
                 if candle["is_closed"]:
                     self._closed_kline_events += 1
                     self._latest_closed_kline[(symbol, interval)] = dict(candle)
+            accepted = True
+        if accepted:
+            with self._lock:
+                self._events_total += 1
+                self._last_event_at = now
 
     def _merge_history_locked(
         self,
