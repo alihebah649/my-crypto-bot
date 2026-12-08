@@ -98,6 +98,8 @@ class PaperExecutionAdapter(ExecutionAdapter):
 
         gross = price * quantity
         fee = gross * self.fee_rate
+        if not math.isfinite(gross) or not math.isfinite(fee):
+            return self._rejected(request, RejectReason.INVALID_PRICE)
 
         if request.side == OrderSide.BUY:
             total_cost = gross + fee
@@ -222,8 +224,12 @@ class PaperExecutionAdapter(ExecutionAdapter):
         if not isinstance(payload, dict) or payload.get("version") != 1:
             raise ValueError("unsupported paper state version")
         persisted_fee_rate = payload.get("fee_rate")
-        if persisted_fee_rate is not None and abs(float(persisted_fee_rate) - self.fee_rate) > 1e-12:
-            raise ValueError("persisted fee_rate differs from configured fee_rate")
+        if persisted_fee_rate is not None:
+            persisted_fee_rate = float(persisted_fee_rate)
+            if not math.isfinite(persisted_fee_rate):
+                raise ValueError("persisted fee_rate must be finite")
+            if abs(persisted_fee_rate - self.fee_rate) > 1e-12:
+                raise ValueError("persisted fee_rate differs from configured fee_rate")
         cash = float(payload["cash"])
         reserved = float(payload.get("reserved", 0.0))
         assets = {str(k).upper(): float(v) for k, v in payload.get("assets", {}).items()}
