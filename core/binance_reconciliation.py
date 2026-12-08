@@ -145,7 +145,10 @@ def reconcile_account_spot_positions(
         quantity = float(asset.quantity)
         if not math.isfinite(quantity) or quantity < 0:
             raise ValueError("exchange asset quantity must be finite and non-negative")
-        exchange[symbol] = exchange.get(symbol, 0.0) + quantity
+        total_quantity = exchange.get(symbol, 0.0) + quantity
+        if not math.isfinite(total_quantity):
+            raise ValueError("aggregated exchange asset quantity overflowed")
+        exchange[symbol] = total_quantity
 
     local = tuple(local_positions)
     issues: list[ReconciliationIssue] = []
@@ -199,6 +202,8 @@ def reconcile_account_spot_positions(
             )
 
         expected_qty = sum(float(position.quantity) for position in positions)
+        if not math.isfinite(expected_qty):
+            raise ValueError("aggregated local position quantity overflowed")
         if exchange_qty <= dust_tolerance:
             issues.append(
                 ReconciliationIssue(
@@ -267,7 +272,10 @@ def reconcile_spot_positions(
         quantity = float(asset.quantity)
         if not math.isfinite(quantity) or quantity < 0:
             raise ValueError("exchange asset quantity must be finite and non-negative")
-        exchange[symbol] = exchange.get(symbol, 0.0) + quantity
+        total_quantity = exchange.get(symbol, 0.0) + quantity
+        if not math.isfinite(total_quantity):
+            raise ValueError("aggregated exchange asset quantity overflowed")
+        exchange[symbol] = total_quantity
 
     local_by_symbol: dict[str, list[LocalPositionView]] = {}
     for position in local_positions:
@@ -295,6 +303,8 @@ def reconcile_spot_positions(
                 f"{len(positions)} local positions share one Spot symbol; exchange quantity cannot be attributed by position identity",
             ))
         expected_qty = sum(float(position.quantity) for position in positions)
+        if not math.isfinite(expected_qty):
+            raise ValueError("aggregated local position quantity overflowed")
         if exchange_qty <= dust_tolerance:
             issues.append(ReconciliationIssue(
                 "LOCAL_POSITION_MISSING_ON_EXCHANGE",
