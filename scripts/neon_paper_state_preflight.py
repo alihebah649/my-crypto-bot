@@ -165,6 +165,8 @@ def run_preflight() -> tuple[int, dict[str, Any]]:
 
         complete, expected_count = bool(manifest[0]), int(manifest[1])
         actual_count = len(history_rows)
+        from trade_manager.history import PositionHistoryRecord
+
         seen_ids: set[str] = set()
         for row_id, raw_record in history_rows:
             row_id = str(row_id or "").strip()
@@ -176,6 +178,14 @@ def run_preflight() -> tuple[int, dict[str, Any]]:
                 raise ValueError("history row identity mismatch")
             if row_id in seen_ids:
                 raise ValueError("duplicate history identity")
+            normalized_record = dict(raw_record)
+            normalized_record.setdefault(
+                "entry_context",
+                dict(normalized_record.get("entry_metadata", {}).get("entry_context", {})),
+            )
+            validated_record = PositionHistoryRecord(**normalized_record)
+            if validated_record.position_id != row_id:
+                raise ValueError("validated history identity mismatch")
             seen_ids.add(row_id)
 
         if not complete or expected_count != actual_count:
