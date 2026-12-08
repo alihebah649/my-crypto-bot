@@ -5,6 +5,7 @@ against the current ATR stop model. It never changes execution or risk sizing.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import math
 from typing import Any, Mapping, Sequence
 
 LANE_STOP_TIMEFRAMES={"SCALP":("5m","15m"),"SWING":("15m","1h","4h")}
@@ -32,13 +33,20 @@ def _pivot_lows(candles:Sequence[Mapping[str,Any]],limit:int=48)->list[tuple[flo
         try:
             low=float(window[index]["low"])
             left=float(window[index-1]["low"]); right=float(window[index+1]["low"])
-        except (KeyError,TypeError,ValueError):
+        except (KeyError,TypeError,ValueError,OverflowError):
             continue
-        if low<left and low<=right:pivots.append((low,index))
+        if all(math.isfinite(value) and value > 0 for value in (low,left,right)) and low<left and low<=right:
+            pivots.append((low,index))
     return pivots
 
 def calculate_structural_stop_candidate(*,trade_mode:str,entry_price:float,candles_by_timeframe:Mapping[str,Sequence[Mapping[str,Any]]])->StructuralStopCandidate:
-    mode=str(trade_mode or "").upper(); entry=float(entry_price or 0.0)
+    mode=str(trade_mode or "").upper()
+    try:
+        entry=float(entry_price or 0.0)
+    except (TypeError,ValueError,OverflowError):
+        entry=float("nan")
+    if not math.isfinite(entry) or entry <= 0:
+        return StructuralStopCandidate(mode,None,None,None,None)
     for timeframe in LANE_STOP_TIMEFRAMES.get(mode,()):
         eligible=[(p,i) for p,i in _pivot_lows(candles_by_timeframe.get(timeframe,())) if p>0 and p<entry]
         if eligible:
