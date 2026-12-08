@@ -138,3 +138,48 @@ def test_cache_policy_rejects_non_finite_or_inverted_windows():
         CachePolicy(float("inf"), 300.0)
     with pytest.raises(ValueError, match=">="):
         CachePolicy(300.0, 75.0)
+
+
+def test_cache_policy_normalizes_numeric_strings_and_rejects_overflow():
+    import pytest
+
+    policy = CachePolicy("75", "300")
+    assert policy.fresh_ttl_seconds == 75.0
+    assert policy.stale_max_age_seconds == 300.0
+    with pytest.raises(ValueError, match="finite"):
+        CachePolicy(10**1000, 20.0)
+
+
+def test_cache_payload_isolated_from_mutation_by_caller(tmp_path: Path):
+    cache = PersistentMarketDataCache(tmp_path / "market_cache.json")
+    payload = {"lastPrice": 100.0, "nested": [{"close": 99.0}]}
+    cache.put("ticker:BTCUSDT", payload, fetched_at=1000.0, persist=False)
+
+    payload["lastPrice"] = float("nan")
+    payload["nested"][0]["close"] = float("inf")
+    first_read = cache.get("ticker:BTCUSDT")
+    assert first_read is not None
+    assert first_read.payload == {"lastPrice": 100.0, "nested": [{"close": 99.0}]}
+
+    first_read.payload["lastPrice"] = float("nan")
+    second_read = cache.get("ticker:BTCUSDT")
+    assert second_read is not None
+    assert second_read.payload["lastPrice"] == 100.0
+
+
+def test_future_dated_cache_is_not_analysis_or_entry_safe(tmp_path: Path):
+    cache = PersistentMarketDataCache(tmp_path / "market_cache.json")
+    cache.put("ticker:BTCUSDT", {"lastPrice": 100.0}, fetched_at=2000.0)
+    manager = MarketDataManager(
+        cache,
+        ticker_symbols=["BTCUSDT"],
+        policies={"ticker": CachePolicy(75.0, 300.0)},
+    )
+
+    assert manager.get_for_analysis("ticker", "ticker:BTCUSDT", now=1900.0) is None
+    assert manager.entry_data_is_fresh("ticker", "ticker:BTCUSDT", now=1900.0) is False
+    assert manager.should_refresh("ticker", "ticker:BTCUSDT", now=1900.0) is True
+    report = manager.freshness_report()["ticker"]["entries"][0]
+    assert report["future_timestamp"] is True
+    assert report["analysis_available"] is False
+    assert report["entry_safe"] is False
