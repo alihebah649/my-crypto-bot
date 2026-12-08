@@ -22,8 +22,15 @@ class TradeLedger:
 
     def add_trade(
         self,
-        trade: ClosedTrade,
+        trade: ClosedTrade | None = None,
+        **fields,
     ) -> ClosedTrade:
+        if trade is None:
+            trade = ClosedTrade(**fields)
+        elif fields:
+            raise TypeError("add_trade accepts either a ClosedTrade or keyword fields, not both")
+        if not isinstance(trade, ClosedTrade):
+            raise TypeError("trade must be a ClosedTrade")
         self.closed_trades.append(trade)
         return trade
 
