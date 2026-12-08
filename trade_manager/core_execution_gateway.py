@@ -7,6 +7,7 @@ logic inside Trade Manager.
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 from uuid import uuid4
 
@@ -40,8 +41,26 @@ class CoreExecutionGateway(ExecutionGateway):
         self.execution_profile = execution_profile or ExecutionProfile.paper()
 
     def submit(self, request: ExecutionRequest) -> ExecutionOutcomeRecord:
-        if request.quantity <= 0:
-            return self._failed(request, ExecutionOutcome.REJECTED, "quantity must be positive")
+        try:
+            quantity = float(request.quantity)
+        except (TypeError, ValueError, OverflowError):
+            return self._failed(request, ExecutionOutcome.REJECTED, "quantity must be finite and positive")
+        if not math.isfinite(quantity) or quantity <= 0:
+            return self._failed(request, ExecutionOutcome.REJECTED, "quantity must be finite and positive")
+        if request.price is not None:
+            try:
+                price = float(request.price)
+            except (TypeError, ValueError, OverflowError):
+                return self._failed(request, ExecutionOutcome.REJECTED, "price must be finite and positive")
+            if not math.isfinite(price) or price <= 0:
+                return self._failed(request, ExecutionOutcome.REJECTED, "price must be finite and positive")
+        if request.stop_price is not None:
+            try:
+                stop_price = float(request.stop_price)
+            except (TypeError, ValueError, OverflowError):
+                return self._failed(request, ExecutionOutcome.REJECTED, "stop price must be finite and positive")
+            if not math.isfinite(stop_price) or stop_price <= 0:
+                return self._failed(request, ExecutionOutcome.REJECTED, "stop price must be finite and positive")
 
         try:
             core_request = CoreExecutionRequest(
@@ -126,6 +145,20 @@ class CoreExecutionGateway(ExecutionGateway):
         # execution keeps the MARKET order price unset so the exchange remains
         # authoritative for the actual fill price.
         price = execution_price if self.source is ExecutionSource.PAPER else None
+        try:
+            normalized_quantity = float(quantity)
+        except (TypeError, ValueError, OverflowError):
+            return ExecutionOutcomeRecord(
+                success=False, outcome=ExecutionOutcome.REJECTED, symbol=symbol.upper(),
+                side=ExecutionSide.SELL, requested_quantity=0.0, executed_quantity=0.0,
+                average_price=0.0, message="close quantity must be finite and positive",
+            )
+        if not math.isfinite(normalized_quantity) or normalized_quantity <= 0:
+            return ExecutionOutcomeRecord(
+                success=False, outcome=ExecutionOutcome.REJECTED, symbol=symbol.upper(),
+                side=ExecutionSide.SELL, requested_quantity=normalized_quantity, executed_quantity=0.0,
+                average_price=0.0, message="close quantity must be finite and positive",
+            )
         return self.submit(
             ExecutionRequest(
                 symbol=symbol,
