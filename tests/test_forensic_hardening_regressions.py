@@ -200,14 +200,14 @@ def test_runtime_fails_closed_if_correlation_is_not_wired_with_existing_position
     )
     first = runtime.open_position("BTCUSDT", 100.0, 96.0)
     assert first is not None
-    runtime.risk_gateway.correlation_provider = None
+    runtime.risk_gateway.correlation_provider = SimpleNamespace(get_score=lambda symbol: None)
 
     approval = runtime.risk_gateway.approve(RiskSizingRequest(
         symbol="ETHUSDT", entry_price=100.0, stop_loss=96.0,
         account_equity=1000.0, free_balance=900.0, leverage=1.0,
     ))
     assert approval.approved is False
-    assert approval.reason == "CORRELATION_PROVIDER_NOT_WIRED"
+    assert approval.reason == "CORRELATION_DATA_UNAVAILABLE"
 
 
 def test_runtime_rejects_infinite_entry_risk_values():
