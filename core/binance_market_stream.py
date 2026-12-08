@@ -872,7 +872,8 @@ class BinanceMarketStream:
 def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
     try:
         open_time = int(candle.get("open_time"))
-        close_time = int(candle.get("close_time"))
+        raw_close_time = candle.get("close_time")
+        close_time = open_time if raw_close_time is None else int(raw_close_time)
         open_price = float(candle.get("open"))
         high_price = float(candle.get("high"))
         low_price = float(candle.get("low"))
