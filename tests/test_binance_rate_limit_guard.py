@@ -95,26 +95,38 @@ def test_kline_429_blocks_follow_up_requests_without_hammering_binance():
     assert shadow_main._market_data_guard_snapshot()["blocked"] is True
 
 
+def _valid_bar(timestamp: int, close: float = 100.0) -> dict:
+    return {
+        "open_time": timestamp,
+        "close_time": timestamp + 299_999,
+        "open": close,
+        "high": close + 1.0,
+        "low": close - 1.0,
+        "close": close,
+        "volume": 10.0,
+    }
+
+
 def test_kline_cache_avoids_second_exchange_request_when_healthy():
     reset_guard()
     calls = []
 
     def succeed(symbol, interval, limit):
         calls.append((symbol, interval, limit))
-        return [{"close": 1.0}]
+        return [_valid_bar(1_700_000_000_000)]
 
     with patch.object(shadow_main, "_original_fetch_klines", side_effect=succeed):
         first = shadow_main._guarded_fetch_klines("ADAUSDT", "5m", 60)
         second = shadow_main._guarded_fetch_klines("ADAUSDT", "5m", 60)
 
-    assert first == second == [{"close": 1.0}]
+    assert first == second == [_valid_bar(1_700_000_000_000)]
     assert calls == [("ADAUSDT", "5m", 60)]
 
 
 def test_btc_crash_guard_reuses_current_cycle_mtf_hourly_series():
     reset_guard()
     hourly = [
-        {"open_time": index, "close": 100.0 + index}
+        _valid_bar(1_700_000_000_000 + index * 3_600_000, 100.0 + index)
         for index in range(60)
     ]
 
@@ -134,9 +146,12 @@ def test_btc_crash_guard_reuses_current_cycle_mtf_hourly_series():
 
 def test_btc_crash_guard_preserves_existing_fetch_when_mtf_history_is_short():
     reset_guard()
-    short_hourly = [{"open_time": 1, "close": 100.0} for _ in range(5)]
+    short_hourly = [
+        _valid_bar(1_700_000_000_000 + index * 3_600_000, 100.0 + index)
+        for index in range(5)
+    ]
     fetched = [
-        {"open_time": index, "close": 200.0 + index}
+        _valid_bar(1_700_000_000_000 + index * 3_600_000, 200.0 + index)
         for index in range(6)
     ]
     calls = []
