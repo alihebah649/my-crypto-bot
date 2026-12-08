@@ -20,6 +20,7 @@ class _MemoryPaperStateStore:
         self.payload = None
         self.last_error = None
         self.fail_saves = False
+        self.save_count = 0
 
     def load(self):
         return deepcopy(self.payload)
@@ -30,6 +31,7 @@ class _MemoryPaperStateStore:
             return False
         self.payload = deepcopy(dict(payload))
         self.last_error = None
+        self.save_count += 1
         return True
 
 
@@ -258,3 +260,38 @@ def test_render_refuses_silent_empty_neon_bootstrap_without_local_state_files(
     trace = runtime.last_entry_diagnostics["BTCUSDT"]
     assert trace["result"] == "REJECTED_PAPER_STATE_DURABILITY"
     assert trace["risk_reason"] == "PAPER_STATE_DURABILITY_UNAVAILABLE"
+
+
+
+def test_neon_snapshot_skips_last_price_only_updates_and_throttles_high_water_writes(tmp_path: Path):
+    store = _MemoryPaperStateStore()
+    runtime = build_runtime(tmp_path, paper_state_store=store)
+    position = runtime.open_position("BTCUSDT", 100.0, 96.0)
+    assert position is not None
+
+    baseline_writes = store.save_count
+    current = runtime.repository.get(position.position_id)
+    current.current_price = 100.5
+    runtime.repository.update(current)
+    assert store.save_count == baseline_writes
+
+    current = runtime.repository.get(position.position_id)
+    current.highest_price = 101.0
+    current.max_profit_percent = 1.0
+    runtime.repository.update(current)
+    assert store.save_count == baseline_writes
+
+    # A risk-control change is not transient: persist it immediately.
+    current = runtime.repository.get(position.position_id)
+    current.stop_loss = 99.0
+    runtime.repository.update(current)
+    assert store.save_count == baseline_writes + 1
+
+    # The next high-water update becomes durable once the bounded interval elapses.
+    runtime._paper_state_last_save_at -= 31.0
+    current = runtime.repository.get(position.position_id)
+    current.highest_price = 102.0
+    current.max_profit_percent = 2.0
+    runtime.repository.update(current)
+    assert store.save_count == baseline_writes + 2
+    assert store.payload["position_state"]["positions"][0]["highest_price"] == pytest.approx(102.0)
