@@ -7,6 +7,7 @@ orders and it never changes the Legacy strategy.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Mapping, Sequence
 
 
@@ -84,9 +85,12 @@ def _pivot_highs(candles: Sequence[Mapping[str, Any]], limit: int) -> list[tuple
             high = float(window[index]["high"])
             left = [float(window[index - offset]["high"]) for offset in range(1, PIVOT_LEFT + 1)]
             right = [float(window[index + offset]["high"]) for offset in range(1, PIVOT_RIGHT + 1)]
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        if high > max(left) and high >= max(right):
+        if (
+            all(math.isfinite(value) and value > 0 for value in (high, *left, *right))
+            and high > max(left) and high >= max(right)
+        ): 
             pivots.append((high, index))
     return pivots
 
@@ -104,10 +108,16 @@ def calculate_target_rr(
     if minimum_rr is None:
         return TargetRRDecision("INVALID_TRADE_MODE", mode, float(entry_price), float(stop_loss), None, None, 0.0, 0.0, 0.0, None)
 
-    entry = float(entry_price or 0.0)
-    stop = float(stop_loss or 0.0)
+    try:
+        entry = float(entry_price or 0.0)
+        stop = float(stop_loss or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        entry = stop = float("nan")
     risk = entry - stop
-    if entry <= 0 or stop <= 0 or risk <= 0:
+    if (
+        not math.isfinite(entry) or not math.isfinite(stop)
+        or not math.isfinite(risk) or entry <= 0 or stop <= 0 or risk <= 0
+    ):
         return TargetRRDecision("INVALID_RISK_INPUT", mode, entry, stop, None, None, risk, 0.0, minimum_rr, None)
 
     timeframe_priority = {timeframe: index for index, timeframe in enumerate(LANE_TIMEFRAMES[mode])}
@@ -126,12 +136,14 @@ def calculate_target_rr(
     for candidate in candidates:
         reward = candidate.price - entry
         rr = reward / risk
-        if rr >= minimum_rr:
+        if math.isfinite(reward) and math.isfinite(rr) and rr >= minimum_rr:
             return TargetRRDecision("VALID", mode, entry, stop, candidate.price, rr, risk, reward, minimum_rr, candidate.source, tuple(candidates))
 
     nearest = candidates[0]
     reward = nearest.price - entry
     rr = reward / risk
+    if not math.isfinite(reward) or not math.isfinite(rr):
+        return TargetRRDecision("INVALID_RISK_INPUT", mode, entry, stop, None, None, risk, 0.0, minimum_rr, None, tuple(candidates))
     return TargetRRDecision("NO_TARGET_MEETS_RR", mode, entry, stop, None, rr, risk, reward, minimum_rr, None, tuple(candidates))
 
 
