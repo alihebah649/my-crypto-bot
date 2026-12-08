@@ -379,6 +379,40 @@ def _lab_kline_payload_matches_venue(payload) -> bool:
     )
 
 
+def _valid_kline_history(payload) -> bool:
+    """Validate cached candles before they can be used as market evidence."""
+    if not isinstance(payload, (list, tuple)) or not payload:
+        return False
+    previous_open_time = -1.0
+    for row in payload:
+        if not isinstance(row, dict):
+            return False
+        try:
+            open_time = float(row.get("open_time"))
+            close_time = float(row.get("close_time"))
+            open_price = float(row.get("open"))
+            high_price = float(row.get("high"))
+            low_price = float(row.get("low"))
+            close_price = float(row.get("close"))
+            volume = float(row.get("volume"))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        values = (open_time, close_time, open_price, high_price, low_price, close_price, volume)
+        if not all(math.isfinite(value) for value in values):
+            return False
+        if (
+            open_time <= 0 or close_time <= open_time
+            or open_time <= previous_open_time
+            or open_price <= 0 or high_price <= 0 or low_price <= 0 or close_price <= 0
+            or volume < 0
+            or high_price < max(open_price, low_price, close_price)
+            or low_price > min(open_price, high_price, close_price)
+        ):
+            return False
+        previous_open_time = open_time
+    return True
+
+
 def _lab_ticker_fallback(symbols: list[str]) -> dict[str, dict]:
     global _LAB_TICKER_FALLBACK_CACHE
     now = time.time()
@@ -674,7 +708,13 @@ def _lab_kline_cold_start(
             _set_okx_block(exc, f"/api/v5/market/candles:{symbol}:{interval}")
             return []
 
-    if not data:
+    if not _valid_kline_history(data):
+        _legacy.logger.warning(
+            "[MARKET-DATA-VALIDATION] rejected malformed candle history venue=%s symbol=%s interval=%s",
+            PAPER_VENUE_MODE,
+            symbol,
+            interval,
+        )
         return []
     fetched_at = time.time()
     with _kline_cache_lock:
@@ -714,11 +754,8 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
                 if isinstance(mtf_by_symbol, dict)
                 else []
             )
-            if isinstance(mtf_hourly, list) and len(mtf_hourly) >= 6:
-                return [
-                    dict(candle) if isinstance(candle, dict) else candle
-                    for candle in mtf_hourly[-6:]
-                ]
+            if isinstance(mtf_hourly, list) and len(mtf_hourly) >= 6 and _valid_kline_history(mtf_hourly[-6:]):
+                return [dict(candle) for candle in mtf_hourly[-6:]]
         except Exception:
             # A failed cache reuse must not replace the original crash-guard
             # fetch/cache fallback.
@@ -733,22 +770,24 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
     if manager is not None:
         try:
             manager_cache = manager.get_for_analysis(str(interval), cache_key, now=now)
+            if manager_cache is not None and not _valid_kline_history(manager_cache.payload):
+                manager_cache = None
         except Exception:
             manager_cache = None
 
     with _kline_cache_lock:
         cached = _kline_cache.get(key)
-        cached_timestamp = (
-            float(cached[0])
-            if cached is not None and math.isfinite(float(cached[0]))
-            else float("nan")
-        )
+        try:
+            cached_timestamp = float(cached[0]) if cached is not None else float("nan")
+        except (TypeError, ValueError, OverflowError):
+            cached_timestamp = float("nan")
         if (
             cached is not None
             and (
                 not math.isfinite(cached_timestamp)
                 or cached_timestamp <= 0.0
                 or cached_timestamp - now > 30.0
+                or not _valid_kline_history(cached[1])
             )
         ):
             _kline_cache.pop(key, None)
@@ -767,7 +806,7 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
                     try:
                         stream.seed_kline_history(symbol, interval, cached[1])
                         ws_rows = stream.get_kline_history(symbol, interval, limit)
-                        if len(ws_rows) >= int(limit):
+                        if len(ws_rows) >= int(limit) and _valid_kline_history(ws_rows):
                             _sync_bybit_ws_kline_manager_cache(manager, cache_key, ws_rows, stream)
                             return ws_rows
                     except Exception:
@@ -799,7 +838,7 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
                         try:
                             stream.seed_kline_history(symbol, interval, payload)
                             ws_rows = stream.get_kline_history(symbol, interval, limit)
-                            if len(ws_rows) >= int(limit):
+                            if len(ws_rows) >= int(limit) and _valid_kline_history(ws_rows):
                                 _sync_bybit_ws_kline_manager_cache(manager, cache_key, ws_rows, stream)
                                 return ws_rows
                         except Exception:
@@ -817,7 +856,7 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
                 ws_rows = stream.get_kline_history(symbol, interval, limit)
             except Exception:
                 ws_rows = []
-            if len(ws_rows) >= int(limit):
+            if len(ws_rows) >= int(limit) and _valid_kline_history(ws_rows):
                 _sync_bybit_ws_kline_manager_cache(manager, cache_key, ws_rows, stream)
                 return ws_rows
 
