@@ -359,7 +359,8 @@ class ShadowTradeManagerRuntime:
         self._paper_state_persistence_ready = True
         self._paper_state_bootstrap_complete = False
         self._paper_state_persistence_error: Optional[str] = None
-        self._paper_state_fingerprint: Optional[str] = None
+        self._paper_state_fingerprint_value: Optional[str] = None
+        self._paper_state_repository_hooks_installed = False
         self.last_paper_state_reconciliation: Dict[str, Any] = {
             "schema_version": 1,
             "status": "NOT_CHECKED",
@@ -396,6 +397,196 @@ class ShadowTradeManagerRuntime:
         self.market.update(symbol, **kwargs)
         if hasattr(self.execution_adapter, "set_market_price"): self.execution_adapter.set_market_price(symbol, kwargs["price"])
         self.controller.update_market_price(symbol, kwargs["price"]); self.loss_ledger.sync(self.repository.get_closed_positions())
+
+    @staticmethod
+    def _paper_state_fingerprint(payload: Dict[str, Any]) -> str:
+        canonical = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+            allow_nan=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _export_durable_paper_state(self) -> Dict[str, Any]:
+        # Retain active positions and the rolling risk-ledger window. Older
+        # closed outcomes remain in the append-only evidence store.
+        positions = self.repository.export_snapshot(
+            closed_since_epoch=time.time() - 40.0 * 24.0 * 60.0 * 60.0
+        )
+        account = self.execution_adapter.export_snapshot()
+        # Market prices are transient inputs, not account ownership. The live
+        # market-data pipeline repopulates them after startup; omitting them
+        # keeps each Neon state write small and avoids persisting stale prices.
+        account["market_prices"] = {}
+        return {
+            "schema_version": 1,
+            "position_state": positions,
+            "paper_account_state": account,
+        }
+
+    def _restore_durable_paper_state(self, payload: Dict[str, Any]) -> None:
+        if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+            raise ValueError("unsupported durable Paper runtime state version")
+        position_state = payload.get("position_state")
+        account_state = payload.get("paper_account_state")
+        if not isinstance(position_state, dict) or not isinstance(account_state, dict):
+            raise ValueError("durable Paper runtime state is incomplete")
+
+        normalized_account = dict(account_state)
+        normalized_account["market_prices"] = {}
+        # Validate both halves before mutating either live object. This avoids
+        # restoring positions while leaving the Paper account on local state.
+        temporary_repository = PositionRepository()
+        temporary_repository.restore_snapshot(position_state)
+        temporary_adapter = PaperExecutionAdapter(
+            initial_cash=0.0,
+            fee_rate=float(self.execution_adapter.fee_rate),
+        )
+        temporary_adapter.restore_snapshot(normalized_account)
+
+        self.repository.restore_snapshot(position_state)
+        self.execution_adapter.restore_snapshot(normalized_account)
+
+    def _persist_durable_paper_state(self) -> bool:
+        if not self._paper_state_store_required:
+            return True
+        store = self.paper_state_store
+        if store is None or not self._paper_state_bootstrap_complete:
+            self._paper_state_persistence_ready = False
+            self._paper_state_persistence_error = (
+                self._paper_state_persistence_error or "DURABLE_PAPER_STATE_STORE_UNAVAILABLE"
+            )
+            self.reconcile_paper_state()
+            return False
+
+        current = self.reconcile_paper_state()
+        if not current.get("state_consistent", False):
+            self._paper_state_persistence_ready = False
+            self._paper_state_persistence_error = "PAPER_POSITION_ASSET_MISMATCH"
+            self.reconcile_paper_state()
+            return False
+
+        try:
+            payload = self._export_durable_paper_state()
+            fingerprint = self._paper_state_fingerprint(payload)
+        except Exception as exc:
+            self._paper_state_persistence_ready = False
+            self._paper_state_persistence_error = f"{type(exc).__name__}: {exc}"
+            self.reconcile_paper_state()
+            return False
+
+        if (
+            fingerprint == self._paper_state_fingerprint_value
+            and getattr(store, "last_error", None) is None
+        ):
+            self._paper_state_persistence_ready = True
+            self._paper_state_persistence_error = None
+            self.reconcile_paper_state()
+            return True
+
+        if not store.save(payload):
+            self._paper_state_persistence_ready = False
+            self._paper_state_persistence_error = str(
+                getattr(store, "last_error", None) or "PAPER_STATE_SAVE_FAILED"
+            )
+            self.reconcile_paper_state()
+            return False
+
+        self._paper_state_fingerprint_value = fingerprint
+        self._paper_state_persistence_ready = True
+        self._paper_state_persistence_error = None
+        self.reconcile_paper_state()
+        return True
+
+    def _install_durable_repository_hooks(self) -> None:
+        if self._paper_state_repository_hooks_installed or not self._paper_state_store_required:
+            return
+        for method_name in ("add", "update", "clear", "prune_terminal_positions"):
+            original = getattr(self.repository, method_name, None)
+            if not callable(original):
+                continue
+
+            def persist_after_change(*args: Any, _original=original, **kwargs: Any):
+                result = _original(*args, **kwargs)
+                # A failed durable write never rolls back an already completed
+                # Paper fill. It marks the runtime not-ready and blocks the
+                # next entry until the complete state can be persisted.
+                self._persist_durable_paper_state()
+                return result
+
+            setattr(self.repository, method_name, persist_after_change)
+        self._paper_state_repository_hooks_installed = True
+
+    def _initialize_paper_state_store(self) -> None:
+        if self._paper_state_bootstrap_complete:
+            return
+        store = self.paper_state_store
+        if store is None:
+            database_url = database_url_from_env()
+            render_service_id = str(os.getenv("RENDER_SERVICE_ID", "") or "").strip()
+            if database_url:
+                state_key = (
+                    os.getenv("PAPER_RUNTIME_STATE_KEY")
+                    or render_service_id
+                    or os.getenv("PAPER_VENUE_MODE")
+                    or "MAIN"
+                )
+                try:
+                    store = PostgresPaperRuntimeStateStore(
+                        database_url,
+                        state_key=str(state_key).strip(),
+                    )
+                    self.paper_state_store = store
+                except Exception as exc:
+                    self._paper_state_store_required = True
+                    self._paper_state_persistence_ready = False
+                    self._paper_state_persistence_error = f"{type(exc).__name__}: {exc}"
+                    self.reconcile_paper_state()
+                    return
+            elif render_service_id:
+                # Render Free has no persistent disk. Do not treat its local
+                # JSON files as durable account state when Neon is absent.
+                self._paper_state_store_required = True
+                self._paper_state_persistence_ready = False
+                self._paper_state_persistence_error = "NEON_DATABASE_URL_REQUIRED_ON_RENDER"
+                self.reconcile_paper_state()
+                return
+            else:
+                # Local test/development runs may intentionally use durable
+                # local paths. Production Render instances require Neon.
+                self._paper_state_store_required = False
+                self._paper_state_persistence_ready = True
+                self._paper_state_bootstrap_complete = True
+                self.reconcile_paper_state()
+                return
+
+        self._paper_state_store_required = True
+        self._paper_state_persistence_ready = False
+        try:
+            payload = store.load()
+            if payload is not None:
+                self._restore_durable_paper_state(payload)
+                self._paper_state_fingerprint_value = self._paper_state_fingerprint(
+                    self._export_durable_paper_state()
+                )
+            else:
+                local_state = self.reconcile_paper_state()
+                if not local_state.get("state_consistent", False):
+                    raise RuntimeError("LOCAL_PAPER_STATE_MISMATCH_CANNOT_SEED_NEON")
+            self._paper_state_bootstrap_complete = True
+            self._install_durable_repository_hooks()
+            # Seed an empty Neon row or normalize a restored state. This also
+            # proves the database accepts a write before entries are enabled.
+            if not self._persist_durable_paper_state():
+                raise RuntimeError(
+                    self._paper_state_persistence_error or "PAPER_STATE_SEED_FAILED"
+                )
+        except Exception as exc:
+            self._paper_state_persistence_ready = False
+            self._paper_state_persistence_error = f"{type(exc).__name__}: {exc}"
+            self.reconcile_paper_state()
 
     def reconcile_paper_state(self) -> Dict[str, Any]:
         """Compare persisted Paper-owned assets with active Trade Manager positions.
