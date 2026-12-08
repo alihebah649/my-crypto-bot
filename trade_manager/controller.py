@@ -88,6 +88,8 @@ class PositionController:
                 client_order_id=position.client_order_id,
                 execution_price=requested_exit_price if protected_exit else None,
             )
+            if not outcome.success:
+                return None
             try:
                 executed_quantity = float(outcome.executed_quantity)
                 exit_price = float(outcome.average_price)
