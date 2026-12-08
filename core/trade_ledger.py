@@ -1,5 +1,6 @@
 from dataclasses import asdict
 from datetime import datetime
+from math import fsum, isfinite
 from typing import List, Optional
 import csv
 import json
@@ -16,6 +17,15 @@ class TradeLedger:
     def __init__(self):
         self.closed_trades: List[ClosedTrade] = []
 
+    def _validated_trades(self) -> List[ClosedTrade]:
+        for trade in self.closed_trades:
+            if not isinstance(trade, ClosedTrade):
+                raise TypeError("trade ledger contains a non-ClosedTrade record")
+            # ClosedTrade remains mutable for compatibility. Re-run its
+            # invariant before every accounting or export boundary.
+            trade.__post_init__()
+        return self.closed_trades
+
     # ==========================================================
     # إضافة صفقة
     # ==========================================================
@@ -31,6 +41,7 @@ class TradeLedger:
             raise TypeError("add_trade accepts either a ClosedTrade or keyword fields, not both")
         if not isinstance(trade, ClosedTrade):
             raise TypeError("trade must be a ClosedTrade")
+        trade.__post_init__()
         self.closed_trades.append(trade)
         return trade
 
@@ -39,27 +50,27 @@ class TradeLedger:
     # ==========================================================
 
     def total_trades(self) -> int:
-        return len(self.closed_trades)
+        return len(self._validated_trades())
 
     # ==========================================================
     # إجمالي الربح
     # ==========================================================
 
     def total_net_profit(self) -> float:
-        return sum(
-            trade.net_profit
-            for trade in self.closed_trades
-        )
+        value = fsum(trade.net_profit for trade in self._validated_trades())
+        if not isfinite(value):
+            raise ValueError("trade ledger net profit overflowed")
+        return value
 
     # ==========================================================
     # إجمالي الرسوم
     # ==========================================================
 
     def total_fees(self) -> float:
-        return sum(
-            trade.fees
-            for trade in self.closed_trades
-        )
+        value = fsum(trade.fees for trade in self._validated_trades())
+        if not isfinite(value):
+            raise ValueError("trade ledger fees overflowed")
+        return value
 
     # ==========================================================
     # الصفقات الرابحة
@@ -156,7 +167,7 @@ class TradeLedger:
         self,
         trade_id: str,
     ) -> Optional[ClosedTrade]:
-        for trade in self.closed_trades:
+        for trade in self._validated_trades():
             if trade.trade_id == trade_id:
                 return trade
         return None
@@ -177,12 +188,13 @@ class TradeLedger:
             json.dump(
                 [
                     asdict(t)
-                    for t in self.closed_trades
+                    for t in self._validated_trades()
                 ],
                 f,
                 indent=4,
                 default=str,
                 ensure_ascii=False,
+                allow_nan=False,
             )
 
     # ==========================================================
@@ -193,7 +205,8 @@ class TradeLedger:
         self,
         filename: str,
     ):
-        if not self.closed_trades:
+        trades = self._validated_trades()
+        if not trades:
             return
         with open(
             filename,
@@ -205,12 +218,12 @@ class TradeLedger:
                 f,
                 fieldnames=list(
                     asdict(
-                        self.closed_trades[0]
+                        trades[0]
                     ).keys()
                 ),
             )
             writer.writeheader()
-            for trade in self.closed_trades:
+            for trade in trades:
                 writer.writerow(
                     asdict(trade)
                 )
@@ -236,4 +249,4 @@ class TradeLedger:
     # ==========================================================
 
     def all_trades(self) -> List[ClosedTrade]:
-        return self.closed_trades
+        return list(self._validated_trades())
