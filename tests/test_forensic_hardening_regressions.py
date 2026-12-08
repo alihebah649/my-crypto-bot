@@ -172,6 +172,7 @@ def test_partial_close_pnl_and_fees_accumulate_until_final_fill():
     closed = controller.execute_exit_decision(position.position_id, decision, calculator)
     assert closed is not None
     assert closed.status is PositionStatus.CLOSED
+    assert closed.quantity == pytest.approx(10.0)
     assert closed.gross_pnl == pytest.approx(-70.0)
     assert closed.entry_fee == pytest.approx(1.0)
     assert closed.exit_fee == pytest.approx(0.93)
