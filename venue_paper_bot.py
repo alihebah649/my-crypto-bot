@@ -108,16 +108,20 @@ def _send_startup_telegram_notification(venue: str) -> bool:
     return delivered
 
 
-def _paper_cycle_loop() -> None:
-    global _last_cycle_at
+def _paper_loop_interval_seconds() -> float:
     try:
         configured_interval = float(os.getenv("PAPER_LOOP_SECONDS", "30"))
     except (TypeError, ValueError, OverflowError):
         configured_interval = float("nan")
     if not math.isfinite(configured_interval):
-        logger.warning("PAPER_LOOP_SECONDS is non-finite; using safe 30-second cycle interval")
-        configured_interval = 30.0
-    interval = max(5.0, configured_interval)
+        logger.warning("PAPER_LOOP_SECONDS is invalid; using safe 30-second cycle interval")
+        return 30.0
+    return max(5.0, configured_interval)
+
+
+def _paper_cycle_loop() -> None:
+    global _last_cycle_at
+    interval = _paper_loop_interval_seconds()
 
     while not _stop_event.is_set():
         started = time.monotonic()
