@@ -15,10 +15,33 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 from typing import Any, Callable, Iterable, Mapping
 
 from .render_egress_metrics import record_postgres_query, record_postgres_read, record_postgres_write
+
+
+_DATABASE_URL_CREDENTIALS_RE = re.compile(
+    r"(?i)\\b[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/@\\s]+@[^\\s\\\"'<>]+"
+)
+_DATABASE_SECRET_KV_RE = re.compile(
+    r"(?i)\\b(password|passwd|pwd|sslpassword|user|username)\\s*=\\s*(?:'[^']*'|\\\"[^\\\"]*\\\"|[^\\s,;]+)"
+)
+
+
+def safe_database_error(error: BaseException | str) -> str:
+    """Return a bounded database error without leaking credentials or DSNs."""
+    if isinstance(error, BaseException):
+        message = f"{type(error).__name__}: {error}"
+    else:
+        message = str(error or "Database operation failed")
+    message = _DATABASE_URL_CREDENTIALS_RE.sub("[REDACTED_DATABASE_URL]", message)
+    message = _DATABASE_SECRET_KV_RE.sub(
+        lambda match: f"{match.group(1)}=[REDACTED]",
+        message,
+    )
+    return message[:600]
 
 
 class PostgresEvidenceStore:
@@ -274,7 +297,7 @@ class PostgresEvidenceStore:
             self._validate_finite_json(prepared)
             json.dumps(prepared, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError, OverflowError) as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
+            self.last_error = safe_database_error(exc)
             return False
         with self._lock:
             for attempt in range(2):
@@ -305,7 +328,7 @@ class PostgresEvidenceStore:
                     self.last_error = None
                     return bool(getattr(result, "rowcount", 0) or 0)
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
@@ -323,7 +346,7 @@ class PostgresEvidenceStore:
                 self._validate_finite_json(record, f"$[{index}]")
                 json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError, OverflowError) as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
+            self.last_error = safe_database_error(exc)
             return 0
         with self._lock:
             for attempt in range(2):
@@ -357,7 +380,7 @@ class PostgresEvidenceStore:
                     self._maybe_compact_after_append(conn, inserted)
                     return inserted
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
@@ -430,7 +453,7 @@ class PostgresEvidenceStore:
                         return None
                     return self._restore_storage_record(dict(row[0]))
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
@@ -478,7 +501,7 @@ class PostgresEvidenceStore:
                     self.last_error = None
                     return found
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     found = set()
@@ -520,7 +543,7 @@ class PostgresEvidenceStore:
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     rows_out = []
@@ -567,7 +590,7 @@ class PostgresEvidenceStore:
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     rows_out = []
@@ -597,7 +620,7 @@ class PostgresEvidenceStore:
                     self.last_error = None
                     return records
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
@@ -651,7 +674,7 @@ class PostgresEvidenceStore:
                     self.last_error = None
                     return records
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
@@ -679,7 +702,7 @@ class PostgresEvidenceStore:
                     self.last_error = None
                     return count
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
@@ -707,4 +730,4 @@ def database_url_from_env() -> str | None:
     return value or None
 
 
-__all__ = ["PostgresEvidenceStore", "database_url_from_env"]
+__all__ = ["PostgresEvidenceStore", "database_url_from_env", "safe_database_error"]
