@@ -143,6 +143,37 @@ def test_rest_refresh_merge_does_not_overwrite_newer_live_candle():
 
 
 
+@pytest.mark.parametrize(
+    "event_age_seconds,expected_price,expect_websocket",
+    [
+        (10.0, "99.5", True),
+        (60.0, "101.0", False),
+    ],
+)
+def test_rest_refresh_preserves_only_fresh_websocket_tickers(
+    event_age_seconds, expected_price, expect_websocket
+):
+    state = RelayState(token="t" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    old = _snapshot(rows_per_interval=5)
+    fresh = _snapshot(rows_per_interval=5)
+    symbol = SYMBOLS[0]
+    now_ms = int(time.time() * 1000)
+
+    old["symbols"][symbol]["ticker"].update({
+        "lastPrice": "99.5",
+        "_relay_transport": "WEBSOCKET",
+        "_relay_event_time_ms": now_ms - int(event_age_seconds * 1000),
+    })
+    fresh["symbols"][symbol]["ticker"]["lastPrice"] = "101.0"
+    state.snapshot = old
+
+    state._merge_rest_snapshot(fresh)
+
+    ticker = state.snapshot["symbols"][symbol]["ticker"]
+    assert ticker["lastPrice"] == expected_price
+    assert (ticker.get("_relay_transport") == "WEBSOCKET") is expect_websocket
+
+
 def test_live_candle_update_does_not_reset_rest_refresh_clock():
     state = RelayState(token="r" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
     state._merge_rest_snapshot(_snapshot(rows_per_interval=320))
