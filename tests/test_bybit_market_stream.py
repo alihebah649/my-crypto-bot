@@ -132,3 +132,25 @@ def test_bybit_rest_ticker_mode_subscribes_to_klines_only_and_accepts_polled_tic
     assert snapshot["ticker_transport"] == "REST_POLL"
     assert snapshot["ticker_rest_updates"] == 1
     assert snapshot["coverage_ticker_percent"] == 50.0
+
+def test_bybit_stream_and_rest_publisher_reject_crossed_tickers():
+    stream = BybitMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._consume_ticker(
+        {"data": {
+            "symbol": "BTCUSDT", "lastPrice": "100",
+            "bid1Price": "101", "ask1Price": "99",
+            "turnover24h": "1000", "volume24h": "10",
+            "price24hPcnt": "0.01",
+        }},
+        now=1_700_000_000.0,
+    )
+    assert stream.get_latest_ticker("BTCUSDT") is None
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT", "lastPrice": 100,
+        "bidPrice": 101, "askPrice": 99,
+    }) is False
+
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT", "lastPrice": 100,
+        "bidPrice": 99, "askPrice": 101,
+    }, received_at=1_700_000_001.0) is True
