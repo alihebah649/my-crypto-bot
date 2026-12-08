@@ -104,27 +104,54 @@ class PositionController:
             commission_estimated = not math.isfinite(commission) or commission <= 0
             if commission_estimated:
                 commission = 0.0
-            executed_qty = min(float(position.quantity), executed_quantity)
+            current_quantity = float(position.quantity)
+            quantity_tolerance = max(1e-12, current_quantity * 1e-9)
+            if executed_quantity > current_quantity + quantity_tolerance:
+                return None
+            executed_qty = min(current_quantity, executed_quantity)
             outcome_metadata = getattr(outcome, "metadata", {}) or {}
             prior_exit_metadata = dict(position.exit_metadata or {})
-            cumulative_closed_qty = float(prior_exit_metadata.get("cumulative_closed_quantity", 0.0) or 0.0)
+            try:
+                cumulative_closed_qty = float(
+                    prior_exit_metadata.get("cumulative_closed_quantity", 0.0) or 0.0
+                )
+                original_total_qty = float(
+                    prior_exit_metadata.get("original_quantity", current_quantity + cumulative_closed_qty)
+                )
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if (
+                not math.isfinite(cumulative_closed_qty) or cumulative_closed_qty < 0
+                or not math.isfinite(original_total_qty) or original_total_qty <= 0
+            ):
+                return None
 
-            if executed_qty < position.quantity:
+            if executed_qty < current_quantity:
+                entry_fee = position.entry_fee
                 if not position.metadata.get("entry_fee_is_actual"):
-                    original_total_qty = float(position.quantity) + cumulative_closed_qty
-                    position.entry_fee = original_total_qty * position.entry_price * calculator.entry_fee_rate
-                    position.metadata["entry_fee_is_actual"] = False
+                    entry_fee = original_total_qty * position.entry_price * calculator.entry_fee_rate
                 partial_gross = (exit_price - position.entry_price) * executed_qty
                 partial_exit_fee = (
                     commission
                     if commission > 0
                     else executed_qty * exit_price * calculator.exit_fee_rate
                 )
-                position.gross_pnl += partial_gross
-                position.exit_fee += partial_exit_fee
-                position.total_fees = position.entry_fee + position.exit_fee
-                position.realized_pnl = position.gross_pnl - position.total_fees
-                position.quantity = float(position.quantity) - executed_qty
+                gross_total = position.gross_pnl + partial_gross
+                exit_fee_total = position.exit_fee + partial_exit_fee
+                fees_total = entry_fee + exit_fee_total
+                realized_total = gross_total - fees_total
+                if not all(math.isfinite(value) for value in (
+                    entry_fee, partial_gross, partial_exit_fee,
+                    gross_total, exit_fee_total, fees_total, realized_total,
+                )):
+                    return None
+
+                position.entry_fee = entry_fee
+                position.gross_pnl = gross_total
+                position.exit_fee = exit_fee_total
+                position.total_fees = fees_total
+                position.realized_pnl = realized_total
+                position.quantity = current_quantity - executed_qty
                 position.current_price = exit_price
                 partial_records = list(prior_exit_metadata.get("partial_exit_records", []))
                 partial_records.append({
@@ -143,6 +170,7 @@ class PositionController:
                     "partial_exit_time": time.time(),
                     "execution_order_id": outcome.exchange_order_id,
                     "partial_exit_records": partial_records,
+                    "original_quantity": original_total_qty,
                     "cumulative_closed_quantity": cumulative_closed_qty + executed_qty,
                 }
                 if "paper_cash_after" in outcome_metadata:
@@ -150,21 +178,39 @@ class PositionController:
                 position.status = PositionStatus.OPEN
                 self.repository.update(position)
                 return position
-            position.status=PositionStatus.CLOSED;position.closed_at=time.time();position.current_price=exit_price
+
+            # Calculate the final tranche before mutating lifecycle state so an
+            # overflow or invalid calculation cannot leave a half-closed record.
+            result = calculator.calculate(position, exit_price)
+            entry_fee = position.entry_fee
+            if not position.metadata.get("entry_fee_is_actual"):
+                entry_fee = original_total_qty * position.entry_price * calculator.entry_fee_rate
+            final_exit_fee = commission if commission > 0 else result.exit_fee
+            gross_total = position.gross_pnl + result.gross_pnl
+            exit_fee_total = position.exit_fee + final_exit_fee
+            fees_total = entry_fee + exit_fee_total
+            realized_total = gross_total - fees_total
+            if not all(math.isfinite(value) for value in (
+                entry_fee, final_exit_fee, gross_total, exit_fee_total, fees_total, realized_total,
+            )):
+                return None
+
             reason_map={PositionExitReason.STOP_LOSS:PositionCloseReason.STOP_LOSS,PositionExitReason.TAKE_PROFIT:PositionCloseReason.TAKE_PROFIT,
                         PositionExitReason.TRAILING_STOP:PositionCloseReason.TRAILING_STOP,PositionExitReason.BREAK_EVEN:PositionCloseReason.BREAK_EVEN,
                         PositionExitReason.REVIEW_REQUIRED:PositionCloseReason.REVIEW_EXIT,PositionExitReason.RECOVERY_FAILED:PositionCloseReason.RECOVERY_FAILED}
+            position.status=PositionStatus.CLOSED
+            position.closed_at=time.time()
+            position.current_price=exit_price
             position.close_reason=reason_map.get(decision.reason,PositionCloseReason.MANUAL)
-            result=calculator.calculate(position,exit_price)
-            position.gross_pnl += result.gross_pnl
-            if not position.metadata.get("entry_fee_is_actual"):
-                original_total_qty = float(position.quantity) + cumulative_closed_qty
-                position.entry_fee = original_total_qty * position.entry_price * calculator.entry_fee_rate
-                position.metadata["entry_fee_is_actual"] = False
-            final_exit_fee = commission if commission > 0 else result.exit_fee
-            position.exit_fee += final_exit_fee
-            position.total_fees = position.entry_fee + position.exit_fee
-            position.realized_pnl = position.gross_pnl - position.total_fees
+            position.entry_fee = entry_fee
+            position.gross_pnl = gross_total
+            position.exit_fee = exit_fee_total
+            position.total_fees = fees_total
+            position.realized_pnl = realized_total
+            # Closed-position history represents the full original trade size,
+            # not just the final remaining tranche after partial exits.
+            position.quantity = original_total_qty
+            position.metadata["entry_fee_is_actual"] = bool(position.metadata.get("entry_fee_is_actual"))
             existing_trace = dict(position.metadata.get("exit_decision_trace", {}))
             existing_trace.update({
                 "execution_outcome": "CLOSED",
