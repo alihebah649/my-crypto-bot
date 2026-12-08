@@ -12,7 +12,7 @@ services:
     healthCheckPath: /health/paper
     # Keep manual deployment: applying this Blueprint must not redeploy a
     # running Paper service merely because a commit landed on GitHub.
-    autoDeployTrigger: off
+    autoDeployTrigger: "off"
     envVars:
       # The existing service is configured to use Neon. Never replace that
       # connection with the former Render PostgreSQL resource on Blueprint sync.
