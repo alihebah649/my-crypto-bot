@@ -76,8 +76,8 @@ def test_store_rejects_non_finite_numbers_before_persisting(tmp_path):
 def test_store_skips_legacy_jsonl_rows_containing_non_finite_numbers(tmp_path):
     path = tmp_path / "captures.jsonl"
     path.write_text(
-        json.dumps(_record("ADAUSDT", approved=True)) + "\\n"
-        + '{"symbol":"BROKEN","metric":NaN}\\n',
+        json.dumps(_record("ADAUSDT", approved=True)) + "\n"
+        + '{"symbol":"BROKEN","metric":NaN}\n',
         encoding="utf-8",
     )
 
