@@ -450,12 +450,16 @@ def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
         return False
 
 
-def _float(value: Any) -> float:
+def _float(value: Any, default: float = 0.0) -> float:
     try:
         result = float(value)
-        return result if math.isfinite(result) else 0.0
-    except (TypeError, ValueError):
-        return 0.0
+        return result if math.isfinite(result) else float(default)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            fallback = float(default)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return fallback if math.isfinite(fallback) else 0.0
 
 
 def _int(value: Any) -> int:
