@@ -76,6 +76,8 @@ class QuantBacktestEngine:
         low = df["low"].to_numpy()
         ema = df["ema"].to_numpy()
         rsi = df["rsi"].to_numpy()
+        if not np.isfinite(ema).all() or not np.isfinite(rsi).all():
+            raise ValueError("Backtest indicator outputs must be finite")
         timestamps = df["timestamp"].to_numpy()
         
         n = len(df)
@@ -95,6 +97,10 @@ class QuantBacktestEngine:
                 # حساب مستويات الخروج بدقة
                 tp_price = entry_price * (1.0 + tp_pct)
                 sl_price = entry_price * (1.0 - sl_pct)
+                if not all(math.isfinite(value) and value > 0 for value in (
+                    entry_price, tp_price, sl_price
+                )):
+                    raise ValueError("Backtest entry and target prices overflowed")
                 
                 exit_idx = n - 1
                 exit_price = close[-1]
@@ -117,6 +123,8 @@ class QuantBacktestEngine:
                 # حساب العائد الإجمالي والصافي بعد خصم الرسوم (دخول وخروج)
                 gross_return = (exit_price - entry_price) / entry_price
                 net_return = gross_return - (self.fee_rate * 2.0)
+                if not math.isfinite(gross_return) or not math.isfinite(net_return):
+                    raise ValueError("Backtest return calculation overflowed")
                 
                 duration = exit_idx - entry_idx
                 
