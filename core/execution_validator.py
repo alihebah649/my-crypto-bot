@@ -109,6 +109,8 @@ class ExecutionValidator:
 
         self._validate_side(request, report)
 
+        self._validate_order_type(request, report)
+
         self._validate_quantity(request, report)
 
         self._validate_price(request, report)
@@ -148,7 +150,7 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        symbol = request.symbol.strip()
+        symbol = str(request.symbol or "").strip()
 
         if not symbol:
             report.add_error("Symbol is empty.")
@@ -177,6 +179,14 @@ class ExecutionValidator:
     def _validate_side(self, request: ExecutionRequest, report: ValidationReport) -> None:
         if request.side not in (OrderSide.BUY, OrderSide.SELL):
             report.add_error("Order side must be BUY or SELL.")
+
+    # ======================================================
+    # Order Type
+    # ======================================================
+
+    def _validate_order_type(self, request: ExecutionRequest, report: ValidationReport) -> None:
+        if request.order_type not in tuple(OrderType):
+            report.add_error("Order type must be MARKET, LIMIT, STOP_MARKET or STOP_LIMIT.")
 
     # ======================================================
     # Quantity
@@ -351,7 +361,7 @@ class ExecutionValidator:
         if self.allow_empty_client_id:
             return
 
-        if not request.client_order_id.strip():
+        if not str(request.client_order_id or "").strip():
             report.add_error(
                 "Client order id is required."
             )
