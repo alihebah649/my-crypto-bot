@@ -23,10 +23,10 @@ from .render_egress_metrics import record_postgres_query, record_postgres_read, 
 
 
 _DATABASE_URL_CREDENTIALS_RE = re.compile(
-    r"(?i)\\b[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/@\\s]+@[^\\s\\\"'<>]+"
+    r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/@\s]+@[^\s\"'<>]+"
 )
 _DATABASE_SECRET_KV_RE = re.compile(
-    r"(?i)\\b(password|passwd|pwd|sslpassword|user|username)\\s*=\\s*(?:'[^']*'|\\\"[^\\\"]*\\\"|[^\\s,;]+)"
+    r"(?i)\b(password|passwd|pwd|sslpassword|user|username)\s*=\s*(?:'[^']*'|\"[^\"]*\"|[^\s,;]+)"
 )
 
 
