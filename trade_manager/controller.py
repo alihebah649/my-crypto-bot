@@ -206,6 +206,66 @@ class PositionController:
                     list(raw_fill_records) if isinstance(raw_fill_records, list) else []
                 )
                 exit_fill_records.append(dict(partial_fill_record))
+                partial_fill_history_complete = False
+                partial_weighted_average_exit_price = None
+                try:
+                    numeric_partial_fills = []
+                    for fill in exit_fill_records:
+                        if not isinstance(fill, dict):
+                            raise ValueError("invalid partial exit fill record")
+                        values = {
+                            "quantity": float(fill["quantity"]),
+                            "price": float(fill["price"]),
+                            "gross_pnl": float(fill["gross_pnl"]),
+                            "commission": float(fill["commission"]),
+                        }
+                        if (
+                            not all(math.isfinite(value) for value in values.values())
+                            or values["quantity"] <= 0
+                            or values["price"] <= 0
+                            or values["commission"] < 0
+                        ):
+                            raise ValueError("invalid partial exit fill values")
+                        numeric_partial_fills.append(values)
+                    recorded_quantity = math.fsum(
+                        fill["quantity"] for fill in numeric_partial_fills
+                    )
+                    recorded_gross = math.fsum(
+                        fill["gross_pnl"] for fill in numeric_partial_fills
+                    )
+                    recorded_fees = math.fsum(
+                        fill["commission"] for fill in numeric_partial_fills
+                    )
+                    recorded_weighted_price = (
+                        math.fsum(
+                            fill["quantity"] * fill["price"]
+                            for fill in numeric_partial_fills
+                        ) / recorded_quantity
+                        if recorded_quantity > 0 else math.nan
+                    )
+                    partial_fill_history_complete = (
+                        math.isfinite(recorded_quantity)
+                        and math.isfinite(recorded_gross)
+                        and math.isfinite(recorded_fees)
+                        and math.isfinite(recorded_weighted_price)
+                        and math.isclose(
+                            recorded_quantity, cumulative_closed_qty + executed_qty,
+                            rel_tol=1e-9, abs_tol=1e-8,
+                        )
+                        and math.isclose(
+                            recorded_gross, gross_total,
+                            rel_tol=1e-9, abs_tol=1e-8,
+                        )
+                        and math.isclose(
+                            recorded_fees, exit_fee_total,
+                            rel_tol=1e-9, abs_tol=1e-8,
+                        )
+                    )
+                    if partial_fill_history_complete:
+                        partial_weighted_average_exit_price = recorded_weighted_price
+                except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+                    partial_fill_history_complete = False
+                    partial_weighted_average_exit_price = None
                 position.exit_metadata = {
                     **prior_exit_metadata,
                     "partial_exit_quantity": executed_qty,
@@ -214,7 +274,8 @@ class PositionController:
                     "execution_order_id": outcome.exchange_order_id,
                     "partial_exit_records": partial_records,
                     "exit_fill_records": exit_fill_records,
-                    "exit_fill_history_complete": True,
+                    "exit_fill_history_complete": partial_fill_history_complete,
+                    "partial_weighted_average_exit_price": partial_weighted_average_exit_price,
                     "original_quantity": original_total_qty,
                     "cumulative_closed_quantity": cumulative_closed_qty + executed_qty,
                 }
