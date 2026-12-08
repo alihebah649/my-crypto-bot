@@ -258,8 +258,8 @@ class CoreExecutionGateway(ExecutionGateway):
             and fees >= 0
             and executed_quantity <= requested_quantity + max(1e-12, requested_quantity * 1e-9)
             and (
-                executed_quantity == 0
-                or average_price > 0
+                (executed_quantity == 0 and outcome not in (ExecutionOutcome.SUCCESS, ExecutionOutcome.PARTIAL))
+                or (executed_quantity > 0 and average_price > 0)
             )
         )
         if not fill_valid:
