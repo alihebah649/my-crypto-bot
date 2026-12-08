@@ -1,3 +1,4 @@
+import math
 import threading
 from datetime import datetime, timezone
 from typing import Dict, Optional
@@ -20,16 +21,27 @@ from core.trade_ledger import (
 EPSILON = 1e-8
 
 def is_zero(x: float) -> bool:
-    """التحقق مما إذا كانت القيمة تقترب من الصفر ضمن هامش Binance"""
-    return abs(x) < EPSILON
+    """Return True only for finite values inside the configured epsilon."""
+    try:
+        value = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(value) and abs(value) < EPSILON
 
 def is_positive(x: float) -> bool:
-    """التحقق مما إذا كانت القيمة موجبة وحقيقية فوق هامش Binance"""
-    return x > EPSILON
+    """Return True only for finite positive values above epsilon."""
+    try:
+        value = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(value) and value > EPSILON
 
 def safe_round(x: float) -> float:
-    """تقريب داخلي لـ 10 خانات للحفاظ على الدقة وتجنب التشتت الثنائي"""
-    return round(float(x), 10)
+    """Round a finite value without permitting NaN/Infinity into accounting."""
+    value = float(x)
+    if not math.isfinite(value):
+        raise ValueError("portfolio accounting values must be finite")
+    return round(value, 10)
 
 
 # ==========================================================
@@ -43,7 +55,13 @@ class PortfolioEngine:
     """
 
     def __init__(self, initial_balance: float):
-        self.initial_balance = float(initial_balance)
+        try:
+            initial_balance = float(initial_balance)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("initial_balance must be finite and non-negative") from exc
+        if not math.isfinite(initial_balance) or initial_balance < 0:
+            raise ValueError("initial_balance must be finite and non-negative")
+        self.initial_balance = initial_balance
         self.balance = self.initial_balance
         self.fee_rate = 0.001  # 0.1%
 
@@ -75,6 +93,10 @@ class PortfolioEngine:
         1. إذا نزل الرصيد تحت الصفر وتجاوز EPSILON -> استثناء فوري.
         2. إذا كان قريباً جداً من الصفر -> تصفير لحسم الكسر الثنائي.
         """
+        if not all(math.isfinite(float(value)) for value in (
+            self.snapshot.balance, self.snapshot.free_balance
+        )):
+            raise RuntimeError("Critical Accounting Error: Non-finite balance detected.")
         if self.snapshot.balance < -EPSILON:
             raise RuntimeError(
                 f"Critical Accounting Error: Negative balance detected ({self.snapshot.balance})."
@@ -109,27 +131,44 @@ class PortfolioEngine:
     # ==========================================================
     def open_position(self, position: Position):
         if not is_positive(position.entry_price) or not is_positive(position.quantity):
-            raise ValueError("Entry price and quantity must be greater than zero.")
+            raise ValueError("Entry price and quantity must be finite and greater than zero.")
+        entry_price = float(position.entry_price)
+        quantity = float(position.quantity)
 
         with self._lock:
             if position.symbol in self.positions:
                 raise ValueError(f"Position for symbol '{position.symbol}' already exists.")
 
-            # حساب كامل بدون تقريب بيني لعدم تشويه الأرقام
-            entry_fee = position.entry_price * position.quantity * self.fee_rate
-            cost = position.entry_price * position.quantity
+            # Preserve the existing fee and sizing formula, but validate every
+            # derived value before mutating portfolio state.
+            if not math.isfinite(float(self.snapshot.free_balance)) or self.snapshot.free_balance < 0:
+                raise RuntimeError("Portfolio free balance is invalid.")
+            entry_fee = entry_price * quantity * self.fee_rate
+            cost = entry_price * quantity
             total_required = cost + entry_fee
+            if not all(math.isfinite(value) for value in (entry_fee, cost, total_required)):
+                raise ValueError("Position cost calculation overflowed.")
 
             if total_required > self.snapshot.free_balance:
                 raise ValueError("Insufficient balance including entry fees.")
 
             self.positions[position.symbol] = position
 
-            position.runtime.remaining_quantity = position.quantity
-            position.runtime.average_entry_price = position.entry_price
+            position.entry_price = entry_price
+            position.quantity = quantity
+            position.runtime.remaining_quantity = quantity
+            position.runtime.average_entry_price = entry_price
             position.runtime.highest_price_seen = position.entry_price
             position.runtime.last_price = position.entry_price
             position.fees_paid = entry_fee
+            position.runtime.metadata.update({
+                "accounting_version": 1,
+                "initial_quantity": quantity,
+                "entry_fee_remaining": entry_fee,
+                "realized_entry_fees": 0.0,
+                "realized_exit_fees": 0.0,
+                "realized_gross_profit": 0.0,
+            })
             position.runtime.entry_completed = True
             position.runtime.last_update = datetime.now(timezone.utc)
 
@@ -161,6 +200,7 @@ class PortfolioEngine:
     def update_position_price(self, symbol: str, current_price: float):
         if not is_positive(current_price):
             return
+        current_price = float(current_price)
 
         with self._lock:
             position = self.positions.get(symbol)
@@ -200,27 +240,37 @@ class PortfolioEngine:
         reserved = 0.0
 
         for position in self.positions.values():
-            rem_qty = position.runtime.remaining_quantity
-            invested_cost += position.entry_price * rem_qty
-            
-            current_price = getattr(position.runtime, 'last_price', position.entry_price)
+            try:
+                rem_qty = float(position.runtime.remaining_quantity)
+                entry_price = float(position.entry_price)
+                current_price = float(getattr(position.runtime, "last_price", entry_price))
+                unrealized_profit = float(position.unrealized_profit)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError("Invalid open-position accounting state.") from exc
+            if (
+                not all(math.isfinite(value) for value in (
+                    rem_qty, entry_price, current_price, unrealized_profit
+                ))
+                or rem_qty < 0 or entry_price <= 0 or current_price <= 0
+            ):
+                raise RuntimeError("Non-finite or invalid open-position accounting state.")
+            invested_cost += entry_price * rem_qty
             market_value += current_price * rem_qty
-            unrealized += position.unrealized_profit
-
+            unrealized += unrealized_profit
             if position.recovery_mode:
-                reserved += position.entry_price * rem_qty
+                reserved += entry_price * rem_qty
 
-        # تخزين الأرقام النهائية مقربة لـ 10 خانات لحماية السناب شوت
+        if not all(math.isfinite(value) for value in (
+            invested_cost, market_value, unrealized, reserved,
+            float(self.snapshot.balance), float(self.snapshot.realized_profit),
+        )):
+            raise RuntimeError("Portfolio snapshot calculation overflowed.")
+
         self.snapshot.invested = safe_round(invested_cost)
-        try:
-            self.snapshot.market_value = safe_round(market_value)
-        except AttributeError:
-            pass
-
+        self.snapshot.market_value = safe_round(market_value)
         self.snapshot.unrealized_profit = safe_round(unrealized)
         self.snapshot.reserved_for_recovery = safe_round(reserved)
         self.snapshot.equity = safe_round(self.snapshot.balance + market_value)
-        
         self.snapshot.free_balance = self.snapshot.balance if self.snapshot.balance > 0.0 else 0.0
         self.balance = self.snapshot.balance
 
