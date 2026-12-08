@@ -11,7 +11,7 @@ from core.bybit_market_stream import BybitMarketStream
 from core.execution_adapter import BinanceExecutionAdapter
 from core.execution_engine import ExecutionEngine
 from core.execution_exceptions import ExchangeError
-from core.execution_models import ExecutionRequest, OrderSide
+from core.execution_models import ExecutionRequest, OrderSide, OrderStatus
 from core.execution_profile import AccountScope, ExecutionProfile
 from core.account_connection import AccountConnection, ConnectionState, CredentialReference
 from core.execution_validator import ExecutionValidator
@@ -19,10 +19,12 @@ from core.okx_market_stream import OKXMarketStream
 from core.paper_execution_adapter import PaperExecutionAdapter
 from trade_manager.calculator import PositionCalculator
 from trade_manager.controller import PositionController
+from trade_manager.core_execution_gateway import CoreExecutionGateway
 from trade_manager.integration_contracts import (
     ExecutionOutcome,
     ExecutionOutcomeRecord,
     ExecutionSide,
+    ExecutionRequest as TradeManagerExecutionRequest,
     RiskSizingRequest,
 )
 from trade_manager.models import Position, PositionSide, PositionStatus
@@ -429,3 +431,48 @@ def test_shadow_market_state_rejects_crossed_bid_ask_without_mutation():
             spread_percent=0.02, atr=2.0, volume_usdt=1000.0, ema100=90.0,
         )
     assert market.price == {}
+
+
+def _core_execution_result(status, *, executed_quantity, average_price, commission=0.0):
+    return SimpleNamespace(
+        status=status,
+        symbol="BTCUSDT",
+        executed_quantity=executed_quantity,
+        average_price=average_price,
+        exchange_order_id="EX-1",
+        client_order_id="TM-1",
+        fees=SimpleNamespace(total=commission),
+        message="",
+        raw_response=None,
+    )
+
+
+def test_gateway_rejects_non_finite_or_overfilled_execution_result():
+    request = TradeManagerExecutionRequest(
+        symbol="BTCUSDT", side=ExecutionSide.BUY, quantity=1.0
+    )
+    invalid_results = [
+        _core_execution_result(OrderStatus.FILLED, executed_quantity=float("nan"), average_price=100.0),
+        _core_execution_result(OrderStatus.FILLED, executed_quantity=1.5, average_price=100.0),
+        _core_execution_result(OrderStatus.FILLED, executed_quantity=1.0, average_price=float("inf")),
+        _core_execution_result(OrderStatus.FILLED, executed_quantity=1.0, average_price=100.0, commission=float("nan")),
+    ]
+    for result in invalid_results:
+        mapped = CoreExecutionGateway._map_result(request, result)
+        assert mapped.success is False
+        assert mapped.outcome is ExecutionOutcome.FAILED
+        assert mapped.metadata["requires_reconciliation"] is True
+
+
+def test_gateway_preserves_partial_fill_when_exchange_order_was_cancelled():
+    request = TradeManagerExecutionRequest(
+        symbol="BTCUSDT", side=ExecutionSide.BUY, quantity=1.0
+    )
+    result = _core_execution_result(
+        OrderStatus.CANCELLED, executed_quantity=0.4, average_price=100.0, commission=0.04
+    )
+    mapped = CoreExecutionGateway._map_result(request, result)
+    assert mapped.success is True
+    assert mapped.outcome is ExecutionOutcome.PARTIAL
+    assert mapped.executed_quantity == pytest.approx(0.4)
+    assert mapped.commission == pytest.approx(0.04)
