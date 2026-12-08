@@ -1,6 +1,7 @@
 """8.1 - Core position models and enums."""
 from dataclasses import dataclass, field
 from enum import Enum, auto
+import math
 import time
 from typing import Any, Dict, Optional
 
@@ -67,28 +68,56 @@ class Position:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        required_values = {
+            "quantity": self.quantity,
+            "entry_price": self.entry_price,
+            "current_price": self.current_price,
+            "stop_loss": self.stop_loss,
+            "gross_pnl": self.gross_pnl,
+            "realized_pnl": self.realized_pnl,
+            "total_fees": self.total_fees,
+            "entry_fee": self.entry_fee,
+            "exit_fee": self.exit_fee,
+            "max_profit_percent": self.max_profit_percent,
+            "max_drawdown_percent": self.max_drawdown_percent,
+        }
+        for name, raw_value in required_values.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
         if self.quantity <= 0 or self.entry_price <= 0:
             raise ValueError("quantity and entry_price must be positive")
-        if self.current_price <= 0:
-            raise ValueError("current_price must be positive")
-        if self.highest_price <= 0:
+        if self.current_price <= 0 or self.stop_loss <= 0:
+            raise ValueError("current_price and stop_loss must be positive")
+        if self.take_profit is not None:
+            if not math.isfinite(float(self.take_profit)) or self.take_profit <= 0:
+                raise ValueError("take_profit must be finite and positive")
+        if self.total_fees < 0 or self.entry_fee < 0 or self.exit_fee < 0:
+            raise ValueError("fees must be non-negative")
+        if not math.isfinite(float(self.highest_price)) or self.highest_price <= 0:
             self.highest_price = self.entry_price
-        if self.lowest_price <= 0:
+        if not math.isfinite(float(self.lowest_price)) or self.lowest_price <= 0:
             self.lowest_price = self.entry_price
 
     def update_highest_price(self, price: float) -> bool:
+        price = self._validated_price(price)
         if price > self.highest_price:
             self.highest_price = price
             return True
         return False
 
     def update_lowest_price(self, price: float) -> bool:
+        price = self._validated_price(price)
         if price < self.lowest_price:
             self.lowest_price = price
             return True
         return False
 
     def update_max_profit(self, price: float) -> bool:
+        price = self._validated_price(price)
         pct = ((price - self.entry_price) / self.entry_price) * 100.0
         if pct > self.max_profit_percent:
             self.max_profit_percent = pct
@@ -96,8 +125,19 @@ class Position:
         return False
 
     def update_max_drawdown(self, price: float) -> bool:
+        price = self._validated_price(price)
         pct = ((self.entry_price - price) / self.entry_price) * 100.0
         if pct > self.max_drawdown_percent:
             self.max_drawdown_percent = pct
             return True
         return False
+
+    @staticmethod
+    def _validated_price(price: float) -> float:
+        try:
+            value = float(price)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("market price must be finite and positive") from exc
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("market price must be finite and positive")
+        return value
