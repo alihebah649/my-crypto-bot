@@ -272,6 +272,6 @@ def test_retry_after_nan_does_not_create_non_finite_sleep(monkeypatch):
         raise urllib.error.HTTPError(request.full_url, 503, "temporarily unavailable", headers, io.BytesIO(b""))
 
     monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
-    with pytest.raises(RelayError, match="HTTP 429"):
+    with pytest.raises(RelayError, match="HTTP 503"):
         relay._request_json("/api/v3/ping", {}, attempts=2)
     assert sleeps == [5.0]
