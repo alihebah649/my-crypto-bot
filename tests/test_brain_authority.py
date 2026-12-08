@@ -529,3 +529,41 @@ def test_main_paper_trial_flag_does_not_change_swing_brain_authority():
     assert record.allowed is True
     assert record.context["paper_trial_seller_pressure_veto_enabled"] is True
     assert record.context["paper_trial_seller_pressure_veto_applied"] is False
+
+def test_guarded_brain_holds_on_non_finite_strategy_score():
+    strategy = {
+        "signal": "BUY",
+        "trade_mode": "SCALP",
+        "scalp_score": 70,
+        "swing_score": 40,
+        "scalp_confirmed_reversal": True,
+        "scalp_structural_confirmation": True,
+        "volume_ratio_5m": 1.2,
+        "mtf_net": 8,
+        "mtf_weighted_bull": 20,
+        "mtf_weighted_bear": 12,
+        "score": float("nan"),
+    }
+    record = GuardedBrainAuthority().evaluate_entry(
+        "TESTUSDT", strategy, trade_mode="SCALP", market_regime="BULL"
+    )
+    assert record.allowed is False
+    assert record.brain_action == "HOLD"
+    assert record.brain_reason == "INVALID_STRATEGY_NUMERIC_INPUT"
+
+
+def test_position_observation_holds_on_non_finite_metrics_but_preserves_hard_stop():
+    authority = GuardedBrainAuthority()
+    strategy = {"trade_mode": "SCALP", "score": 70}
+    invalid = authority.evaluate_position(
+        "TESTUSDT", strategy, pnl_percent=float("nan"),
+        recovery_score=50, age_minutes=10,
+    )
+    assert invalid.brain_action == "HOLD"
+    assert invalid.brain_reason == "INVALID_POSITION_METRICS"
+
+    hard_stop = authority.evaluate_position(
+        "TESTUSDT", strategy, pnl_percent=float("nan"),
+        recovery_score=50, age_minutes=10, hard_stop_triggered=True,
+    )
+    assert hard_stop.brain_action == "SELL"
