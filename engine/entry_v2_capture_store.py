@@ -12,17 +12,36 @@ import os
 import tempfile
 import threading
 from pathlib import Path
+import math
 from typing import Any, Iterable, Mapping
 
 
 class EntryV2CaptureStore:
     """Append-only JSONL persistence with bounded record retention."""
 
+    @staticmethod
+    def _contains_only_finite_numbers(value: Any) -> bool:
+        if isinstance(value, float):
+            return math.isfinite(value)
+        if isinstance(value, Mapping):
+            return all(
+                EntryV2CaptureStore._contains_only_finite_numbers(key)
+                and EntryV2CaptureStore._contains_only_finite_numbers(item)
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return all(EntryV2CaptureStore._contains_only_finite_numbers(item) for item in value)
+        return True
+
     def __init__(self, path: str | os.PathLike[str], *, max_records: int = 10_000) -> None:
-        if max_records <= 0:
-            raise ValueError("max_records must be positive")
+        try:
+            normalized_max_records = int(max_records)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("max_records must be a positive integer") from exc
+        if normalized_max_records <= 0 or normalized_max_records != max_records:
+            raise ValueError("max_records must be a positive integer")
         self.path = Path(path)
-        self.max_records = int(max_records)
+        self.max_records = normalized_max_records
         self._lock = threading.RLock()
         self._record_count = self._count_records()
         self.last_error: str | None = None
@@ -36,10 +55,11 @@ class EntryV2CaptureStore:
                 for line in handle:
                     if line.strip():
                         try:
-                            json.loads(line)
-                        except json.JSONDecodeError:
+                            parsed = json.loads(line)
+                        except (json.JSONDecodeError, ValueError):
                             continue
-                        count += 1
+                        if isinstance(parsed, dict) and self._contains_only_finite_numbers(parsed):
+                            count += 1
         except OSError:
             return 0
         return count
@@ -51,7 +71,11 @@ class EntryV2CaptureStore:
                 return {str(k): convert(v) for k, v in value.items()}
             if isinstance(value, (list, tuple)):
                 return [convert(v) for v in value]
-            if isinstance(value, (str, int, float, bool)) or value is None:
+            if isinstance(value, float):
+                if not math.isfinite(value):
+                    raise ValueError("Entry v2 capture records must not contain NaN or Infinity")
+                return value
+            if isinstance(value, (str, int, bool)) or value is None:
                 return value
             return str(value)
         return convert(record)
@@ -63,12 +87,14 @@ class EntryV2CaptureStore:
         prepared = [self._safe(record) for record in records]
         if not prepared:
             return 0
+        if not all(self._contains_only_finite_numbers(record) for record in prepared):
+            raise ValueError("Entry v2 capture records must contain only finite numbers")
         with self._lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 with self.path.open("a", encoding="utf-8") as handle:
                     for record in prepared:
-                        handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                        handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
                     handle.flush()
                     os.fsync(handle.fileno())
                 self._record_count += len(prepared)
@@ -88,7 +114,7 @@ class EntryV2CaptureStore:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 for record in records:
-                    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_name, self.path)
@@ -114,7 +140,7 @@ class EntryV2CaptureStore:
                         value = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(value, dict):
+                    if isinstance(value, dict) and self._contains_only_finite_numbers(value):
                         records.append(value)
         except OSError as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
