@@ -57,7 +57,7 @@ def confirmed_order():
 
 def test_filled_buy_reaches_protected_only_after_exact_exchange_confirmation():
     client = FakeProtectionClient([confirmed_order()])
-    flow = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True)
+    flow = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True)
 
     result = flow.protect_filled_buy(buy_filled=True, request=request())
 
@@ -71,7 +71,7 @@ def test_filled_buy_stays_protecting_when_exchange_protection_is_not_confirmed()
     order = confirmed_order()
     order["stopPrice"] = "0.2170"
     client = FakeProtectionClient([order])
-    flow = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True)
+    flow = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True)
 
     result = flow.protect_filled_buy(buy_filled=True, request=request())
 
@@ -83,7 +83,7 @@ def test_filled_buy_stays_protecting_when_exchange_protection_is_not_confirmed()
 def test_filled_buy_stays_unprotected_when_protection_submission_fails():
     client = FakeProtectionClient([])
     client.fail_create = True
-    flow = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True)
+    flow = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True)
 
     result = flow.protect_filled_buy(buy_filled=True, request=request())
 
@@ -95,7 +95,7 @@ def test_filled_buy_stays_unprotected_when_protection_submission_fails():
 def test_filled_buy_stays_protecting_when_confirmation_read_fails():
     client = FakeProtectionClient([])
     client.fail_read = True
-    flow = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True)
+    flow = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True)
 
     result = flow.protect_filled_buy(buy_filled=True, request=request())
 
@@ -106,7 +106,7 @@ def test_filled_buy_stays_protecting_when_confirmation_read_fails():
 
 def test_unfilled_buy_never_creates_exchange_protection():
     client = FakeProtectionClient([confirmed_order()])
-    flow = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True)
+    flow = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True)
 
     result = flow.protect_filled_buy(buy_filled=False, request=request())
 
@@ -117,7 +117,7 @@ def test_unfilled_buy_never_creates_exchange_protection():
 
 def test_paper_mode_does_not_call_exchange_protection():
     client = FakeProtectionClient([])
-    flow = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=False)
+    flow = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=False)
 
     result = flow.protect_filled_buy(buy_filled=True, request=request())
 
