@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 import time
 from typing import Any, Iterable, Mapping
@@ -31,9 +32,31 @@ _INTERVAL_MS = {
 _HISTORY_LIMITS = {"5m": 300, "15m": 150, "1h": 60, "4h": 60}
 
 
+def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
+    try:
+        open_time = int(candle.get("open_time"))
+        close_time = int(candle.get("close_time"))
+        open_price = float(candle.get("open"))
+        high_price = float(candle.get("high"))
+        low_price = float(candle.get("low"))
+        close_price = float(candle.get("close"))
+        volume = float(candle.get("volume"))
+        return (
+            open_time > 0 and close_time >= open_time
+            and all(math.isfinite(value) and value > 0 for value in
+                    (open_price, high_price, low_price, close_price))
+            and math.isfinite(volume) and volume >= 0
+            and high_price >= max(open_price, close_price, low_price)
+            and low_price <= min(open_price, close_price, high_price)
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _float(value: Any, default: float = 0.0) -> float:
     try:
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else float(default)
     except (TypeError, ValueError):
         return float(default)
 
@@ -337,6 +360,8 @@ class OKXMarketStream:
                 "market_data_source": "OKX",
                 "market_data_transport": "WEBSOCKET",
             }
+            if row["lastPrice"] <= 0:
+                continue
             with self._lock:
                 self._ticker_events += 1
                 self._latest_ticker[symbol] = row
@@ -383,6 +408,8 @@ class OKXMarketStream:
                 "market_data_source": "OKX",
                 "market_data_transport": "WEBSOCKET",
             }
+            if not _valid_ohlcv(candle):
+                continue
             with self._lock:
                 self._kline_events += 1
                 self._latest_kline[(symbol, interval)] = candle
@@ -399,7 +426,7 @@ class OKXMarketStream:
     ) -> None:
         key = (symbol, interval)
         open_time = _int(candle.get("open_time"))
-        if open_time <= 0:
+        if open_time <= 0 or not _valid_ohlcv(candle):
             return
         history = self._runtime_kline_history.setdefault(key, [])
         replacement = dict(candle)
