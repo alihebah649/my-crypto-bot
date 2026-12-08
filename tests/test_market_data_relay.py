@@ -501,9 +501,9 @@ def test_relay_drops_invalid_ticker_and_candle_events_before_freshness_or_broadc
     bad_ticker = {
         "stream": f"{symbol.lower()}@ticker",
         "data": {"e": "24hrTicker", "E": int(time.time() * 1000),
-                 "s": symbol, "c": "NaN", "b": "99", "a": "101", "q": "1000", "P": "1"},
+                 "s": symbol, "c": float("nan"), "b": "99", "a": "101", "q": "1000", "P": "1"},
     }
-    asyncio.run(state.handle_upstream_message(json.dumps(bad_ticker, allow_nan=False).replace('"c":"NaN"', '"c":NaN')))
+    asyncio.run(state.handle_upstream_message(json.dumps(bad_ticker)))
     assert state.last_event_at is None
     assert state._message_count == 0
     assert sent == []
