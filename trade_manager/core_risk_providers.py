@@ -6,6 +6,7 @@ objects already owned by core into the exact fields required by Part 6.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Callable, Optional
 
 from .part6_risk import MarketContext, PortfolioSnapshot, SymbolExposure
@@ -65,16 +66,18 @@ class CallableSymbolExposureProvider:
 class CallableCorrelationProvider:
     """Explicit boundary for the existing correlation-risk calculation owner."""
 
-    loader: Callable[[str], float]
+    loader: Callable[[str], float | None]
 
-    def get_score(self, symbol: str) -> float:
+    def get_score(self, symbol: str) -> float | None:
         value = self.loader(symbol)
+        if value is None:
+            return None
         try:
             score = float(value)
-        except (TypeError, ValueError):
-            return 0.0
-        if not (-1.0 <= score <= 1.0):
-            raise ValueError("correlation score must be within [-1, 1]")
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(score) or not -1.0 <= score <= 1.0:
+            return None
         return score
 
 
@@ -87,7 +90,7 @@ class KlineCorrelationProvider:
     lookback_candles: int = 200
     minimum_observations: int = 30
 
-    def get_score(self, symbol: str) -> float:
+    def get_score(self, symbol: str) -> float | None:
         import pandas as pd
 
         target = str(symbol).upper()
@@ -106,27 +109,29 @@ class KlineCorrelationProvider:
 
         target_series = self._close_series(target)
         if target_series is None:
-            return 0.0
+            return None
 
         best_score = 0.0
         for other in sorted(active_symbols):
             other_series = self._close_series(other)
             if other_series is None:
-                continue
+                return None
             aligned = pd.concat(
                 [target_series.rename("target"), other_series.rename("other")],
                 axis=1,
                 join="inner",
             ).dropna()
             if len(aligned) < self.minimum_observations:
-                continue
+                return None
             returns = aligned.pct_change().dropna().tail(self.lookback_candles)
             if len(returns) < max(2, self.minimum_observations - 1):
-                continue
+                return None
             correlation = returns["target"].corr(returns["other"])
             if pd.isna(correlation):
-                continue
+                return None
             value = float(correlation)
+            if not math.isfinite(value) or abs(value) > 1.0:
+                return None
             if abs(value) > abs(best_score):
                 best_score = value
         return best_score
@@ -143,9 +148,9 @@ class KlineCorrelationProvider:
             try:
                 open_time = int(row.get("open_time"))
                 close = float(row.get("close"))
-            except (AttributeError, TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError, OverflowError):
                 continue
-            if open_time <= 0 or close <= 0:
+            if open_time <= 0 or not math.isfinite(close) or close <= 0:
                 continue
             points[open_time] = close
         if len(points) < self.minimum_observations:
