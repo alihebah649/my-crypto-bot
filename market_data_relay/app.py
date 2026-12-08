@@ -32,10 +32,20 @@ from tools.binance_market_data_relay import (
 )
 
 LOG = logging.getLogger("binance-market-data-relay")
+
+
+def _env_seconds(name: str, default: float, minimum: float) -> float:
+    raw = os.getenv(name, str(default))
+    value = _finite_float(raw)
+    if value is None:
+        raise ValueError(f"{name} must be a finite number of seconds")
+    return max(float(minimum), value)
+
+
 LIVE_WS_BASE = os.getenv("BINANCE_WS_BASE", "wss://stream.binance.com:9443/stream").rstrip("/")
-REST_REFRESH_AFTER_SECONDS = max(60.0, float(os.getenv("RELAY_REST_REFRESH_AFTER_SECONDS", "900")))
-EVENT_STALE_AFTER_SECONDS = max(10.0, float(os.getenv("RELAY_EVENT_STALE_AFTER_SECONDS", "45")))
-PERSIST_INTERVAL_SECONDS = max(1.0, float(os.getenv("RELAY_PERSIST_INTERVAL_SECONDS", "3")))
+REST_REFRESH_AFTER_SECONDS = _env_seconds("RELAY_REST_REFRESH_AFTER_SECONDS", 900.0, 60.0)
+EVENT_STALE_AFTER_SECONDS = _env_seconds("RELAY_EVENT_STALE_AFTER_SECONDS", 45.0, 10.0)
+PERSIST_INTERVAL_SECONDS = _env_seconds("RELAY_PERSIST_INTERVAL_SECONDS", 3.0, 1.0)
 # Preserve the full 24-hour structural-stop horizon plus a 1-hour restart buffer.
 CLIENT_HISTORY_LIMITS = {"5m": 300, "15m": 150, "1h": 60, "4h": 60}
 BOOTSTRAP_MAX_AGE_SECONDS = 10 * 365 * 24 * 60 * 60
@@ -893,7 +903,12 @@ def main() -> None:
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    port = int(os.getenv("PORT", "8080"))
+    try:
+        port = int(os.getenv("PORT", "8080"))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("PORT must be a valid TCP port") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT must be in the range 1..65535")
     web.run_app(create_app(), host="0.0.0.0", port=port, print=None)
 
 
