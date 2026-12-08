@@ -70,3 +70,13 @@ def test_ledger_rejects_total_profit_overflow():
     ))
     with pytest.raises((OverflowError, ValueError)):
         ledger.total_net_profit()
+
+def test_largest_loss_and_last_trade_revalidate_mutable_records():
+    ledger = TradeLedger()
+    trade = ledger.add_trade(_trade())
+    trade.net_profit = float("nan")
+
+    with pytest.raises(ValueError, match="net_profit must be finite"):
+        ledger.largest_loss()
+    with pytest.raises(ValueError, match="net_profit must be finite"):
+        ledger.last_trade()
