@@ -108,3 +108,26 @@ def test_close_rejects_non_finite_exit_price_without_removing_position():
     assert engine.get_position("BTCUSDT") is not None
     assert engine.total_open_positions() == 1
     assert engine.trade_ledger.total_trades() == 0
+
+def test_portfolio_engine_rejects_non_finite_partial_exit_without_mutation():
+    engine = PortfolioEngine(2000.0)
+    engine.open_position(_position())
+    before_balance = engine.available_balance()
+    before_quantity = engine.get_position("BTCUSDT").quantity
+
+    assert engine.partial_close("BTCUSDT", float("inf"), 90.0) is None
+    assert engine.partial_close("BTCUSDT", 1.0, float("nan")) is None
+    assert engine.available_balance() == pytest.approx(before_balance)
+    assert engine.get_position("BTCUSDT").quantity == pytest.approx(before_quantity)
+    assert engine.trade_ledger.total_trades() == 0
+
+
+def test_trade_ledger_keyword_add_trade_builds_closed_trade():
+    engine = PortfolioEngine(2000.0)
+    engine.open_position(_position())
+    closed = engine.close_position("BTCUSDT", 110.0)
+    assert closed is not None
+    trade = engine.trade_ledger.last_trade()
+    assert trade is not None
+    assert trade.symbol == "BTCUSDT"
+    assert trade.quantity == pytest.approx(10.0)
