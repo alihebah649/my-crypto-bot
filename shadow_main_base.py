@@ -732,13 +732,28 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
     cache_key = f"{str(interval)}:{str(symbol).upper()}:{int(limit)}"
     if manager is not None:
         try:
-            manager_cache = manager.cache.get(cache_key)
+            manager_cache = manager.get_for_analysis(str(interval), cache_key, now=now)
         except Exception:
             manager_cache = None
 
     with _kline_cache_lock:
         cached = _kline_cache.get(key)
-        cached_age = None if cached is None else max(0.0, now - cached[0])
+        cached_timestamp = (
+            float(cached[0])
+            if cached is not None and math.isfinite(float(cached[0]))
+            else float("nan")
+        )
+        if (
+            cached is not None
+            and (
+                not math.isfinite(cached_timestamp)
+                or cached_timestamp <= 0.0
+                or cached_timestamp - now > 30.0
+            )
+        ):
+            _kline_cache.pop(key, None)
+            cached = None
+        cached_age = None if cached is None else max(0.0, now - cached_timestamp)
         if PAPER_VENUE_LAB and cached is not None and not _lab_kline_payload_matches_venue(cached[1]):
             # A service may be switched from Binance to OKX while its state
             # directory survives. Never seed or return another venue's candles.
@@ -767,9 +782,17 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
 
     if manager_cache is not None:
         try:
-            manager_age = max(0.0, now - float(manager_cache.fetched_at))
-            payload = manager_cache.payload
-            if manager_age < ttl:
+            manager_fetched_at = float(manager_cache.fetched_at)
+            if (
+                not math.isfinite(manager_fetched_at)
+                or manager_fetched_at <= 0.0
+                or manager_fetched_at - now > 30.0
+            ):
+                manager_cache = None
+            else:
+                manager_age = max(0.0, now - manager_fetched_at)
+            payload = manager_cache.payload if manager_cache is not None else None
+            if manager_cache is not None and manager_age < ttl:
                 if PAPER_VENUE_LAB:
                     stream = _lab_stream_for_mode()
                     if stream is not None:
@@ -822,12 +845,18 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
             if manager_cache is None:
                 return cached[1] if cached is not None else []
             try:
-                stale_age = max(0.0, now - float(manager_cache.fetched_at))
-                stale_max = float(
-                    manager.policies[str(interval)].stale_max_age_seconds
-                )
-                if stale_age <= stale_max:
-                    return manager_cache.payload
+                manager_fetched_at = float(manager_cache.fetched_at)
+                stale_max = float(manager.policies[str(interval)].stale_max_age_seconds)
+                if (
+                    math.isfinite(manager_fetched_at)
+                    and manager_fetched_at > 0.0
+                    and manager_fetched_at - now <= 30.0
+                    and math.isfinite(stale_max)
+                    and stale_max > 0.0
+                ):
+                    stale_age = max(0.0, now - manager_fetched_at)
+                    if stale_age <= stale_max:
+                        return manager_cache.payload
             except (KeyError, TypeError, ValueError, AttributeError):
                 pass
             return cached[1] if cached is not None else []
