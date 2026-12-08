@@ -163,3 +163,19 @@ def test_replication_planner_rejects_overflowed_follower_target_before_execution
     follower = FollowerAccount("user-large", 1e308)
     with pytest.raises(ValueError, match="finite"):
         TradeReplicationPlanner.plan(intent, [follower])
+
+@pytest.mark.parametrize("enabled", ["false", "0", 0, 1, None])
+def test_follower_account_rejects_non_boolean_enabled(enabled):
+    with pytest.raises(ValueError, match="enabled must be a boolean"):
+        FollowerAccount("user-typed", 350.0, enabled=enabled)
+
+
+def test_follower_account_rejects_non_string_connection_id():
+    with pytest.raises(ValueError, match="connection_id must be a non-empty string"):
+        FollowerAccount(None, 350.0)
+
+
+def test_follower_account_rejects_boolean_capital_basis():
+    with pytest.raises(ValueError, match="capital_basis"):
+        FollowerAccount("user-typed", True)
+
