@@ -663,15 +663,15 @@ class StrategyEngine:
         if not self._latest_finite(
             indicators,
             ("trend_strength", "momentum_score", "atr", "ema20", "ema50", "ema200",
-             "adx", "relative_volume", "roc", "macd_hist", "rsi"),
+             "adx", "relative_volume", "roc", "macd_hist", "rsi", "supertrend_trend"),
         ):
             return self._hold_invalid_data()
         if not self._latest_finite(
-            btc_indicators, ("ema50", "ema200", "adx", "rsi")
+            btc_indicators, ("ema50", "ema200", "adx", "rsi", "supertrend_trend")
         ) or not self._latest_finite(
-            fast_tf, ("ema20", "ema50")
+            fast_tf, ("ema20", "ema50", "supertrend_trend")
         ) or not self._latest_finite(
-            slow_tf, ("ema20", "ema50")
+            slow_tf, ("ema20", "ema50", "supertrend_trend")
         ):
             return self._hold_invalid_data()
         try:
