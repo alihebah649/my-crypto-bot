@@ -297,12 +297,8 @@ class OKXMarketStream:
                             break
                         if message == "ping":
                             await websocket.send("pong")
-                            with self._lock:
-                                self._last_event_at = time.time()
                             continue
                         if message == "pong":
-                            with self._lock:
-                                self._last_event_at = time.time()
                             continue
                         self._consume_message(message)
             except Exception as exc:
@@ -345,8 +341,7 @@ class OKXMarketStream:
 
     def _consume_message(self, message: str | bytes) -> None:
         if message == "pong":
-            with self._lock:
-                self._last_event_at = time.time()
+            # Transport keepalive proves socket liveness, not fresh market data.
             return
         try:
             raw = json.loads(message)
@@ -355,8 +350,6 @@ class OKXMarketStream:
             now = time.time()
             if str(raw.get("event") or "").lower() == "error":
                 with self._lock:
-                    self._events_total += 1
-                    self._last_event_at = now
                     self._last_error = f"OKX WS error code={raw.get('code')} msg={raw.get('msg')}"
                 return
             arg = raw.get("arg")
@@ -369,9 +362,6 @@ class OKXMarketStream:
             symbol = _symbol_from_inst_id(inst_id)
             if symbol not in self.symbols:
                 return
-            with self._lock:
-                self._events_total += 1
-                self._last_event_at = now
             if channel == "tickers":
                 self._consume_ticker(data, symbol, now, raw.get("ts"))
             else:
@@ -382,6 +372,7 @@ class OKXMarketStream:
                 self._last_error = f"{type(exc).__name__}: {exc}"
 
     def _consume_ticker(self, data: list[Any], symbol: str, now: float, event_time: Any) -> None:
+        accepted = False
         for item in data:
             if not isinstance(item, Mapping):
                 continue
@@ -413,6 +404,11 @@ class OKXMarketStream:
             with self._lock:
                 self._ticker_events += 1
                 self._latest_ticker[symbol] = row
+            accepted = True
+        if accepted:
+            with self._lock:
+                self._events_total += 1
+                self._last_event_at = now
 
     def _consume_kline(
         self,
@@ -429,6 +425,7 @@ class OKXMarketStream:
         if interval is None:
             return
         interval_ms = _INTERVAL_MS[interval]
+        accepted = False
         for item in data:
             if not isinstance(item, (list, tuple)) or len(item) < 6:
                 continue
@@ -467,6 +464,11 @@ class OKXMarketStream:
                 if closed:
                     self._closed_kline_events += 1
                     self._latest_closed_kline[(symbol, interval)] = dict(candle)
+            accepted = True
+        if accepted:
+            with self._lock:
+                self._events_total += 1
+                self._last_event_at = now
 
     def _merge_history_locked(
         self,
