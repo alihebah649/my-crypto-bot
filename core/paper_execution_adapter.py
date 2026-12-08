@@ -246,8 +246,26 @@ class PaperExecutionAdapter(ExecutionAdapter):
                 raise ValueError("persisted fee_rate differs from configured fee_rate")
         cash = float(payload["cash"])
         reserved = float(payload.get("reserved", 0.0))
-        assets = {str(k).upper(): float(v) for k, v in payload.get("assets", {}).items()}
-        prices = {str(k).upper(): float(v) for k, v in payload.get("market_prices", {}).items()}
+
+        raw_assets = payload.get("assets", {})
+        raw_prices = payload.get("market_prices", {})
+        if not isinstance(raw_assets, dict) or not isinstance(raw_prices, dict):
+            raise ValueError("persisted Paper assets and market prices must be objects")
+
+        assets: dict[str, float] = {}
+        for raw_symbol, raw_quantity in raw_assets.items():
+            symbol = str(raw_symbol or "").strip().upper()
+            if not symbol or symbol in assets:
+                raise ValueError("persisted Paper assets contain an empty or duplicate normalized symbol")
+            assets[symbol] = float(raw_quantity)
+
+        prices: dict[str, float] = {}
+        for raw_symbol, raw_price in raw_prices.items():
+            symbol = str(raw_symbol or "").strip().upper()
+            if not symbol or symbol in prices:
+                raise ValueError("persisted Paper market prices contain an empty or duplicate normalized symbol")
+            prices[symbol] = float(raw_price)
+
         numeric_values = [cash, reserved, *assets.values(), *prices.values(), self.fee_rate]
         if not all(math.isfinite(value) for value in numeric_values):
             raise ValueError("persisted Paper balances and prices must be finite")
