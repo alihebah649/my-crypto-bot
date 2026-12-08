@@ -1439,6 +1439,14 @@ def test_hosted_lab_part6_sees_main_lane_caps_per_independent_account():
                 metadata={"trade_mode": "SWING"},
             ))
 
+        # Each manually seeded lifecycle record must have the matching
+        # paper-owned asset quantity, just as a successful Paper BUY would.
+        for position in lab.repository.get_open_positions():
+            lab.runtime.execution_adapter.balance.assets[position.symbol] = (
+                lab.runtime.execution_adapter.balance.assets.get(position.symbol, 0.0)
+                + position.quantity
+            )
+
         account = lab.runtime.portfolio_provider.snapshot()
         assert account.open_positions == 25
         assert account.scalp_open_positions == 15
