@@ -17,6 +17,7 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -35,10 +36,21 @@ from trade_manager.shadow_integration import ShadowTradeManagerRuntime
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("ShadowMain")
 
-INITIAL_CASH = float(os.getenv("PAPER_INITIAL_CASH", "1000.0"))
-FEE_RATE = float(os.getenv("PAPER_FEE_RATE", "0.001"))
+def _finite_env_float(name: str, default: str, *, minimum: float = 0.0) -> float:
+    raw = os.getenv(name, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(value) or value < minimum:
+        raise ValueError(f"{name} must be finite and >= {minimum}")
+    return value
+
+
+INITIAL_CASH = _finite_env_float("PAPER_INITIAL_CASH", "1000.0", minimum=0.0)
+FEE_RATE = _finite_env_float("PAPER_FEE_RATE", "0.001", minimum=0.0)
 PAPER_STATE_DIR = os.getenv("PAPER_STATE_DIR", "data/paper")
-LOOP_SECONDS = float(os.getenv("PAPER_LOOP_SECONDS", "30"))
+LOOP_SECONDS = _finite_env_float("PAPER_LOOP_SECONDS", "30", minimum=0.0)
 REPORT_TIMEZONE = ZoneInfo(os.getenv("PAPER_REPORT_TIMEZONE", "Asia/Aden"))
 # Public market-data traffic is deliberately separated from the exchange
 # trading endpoint. Binance recommends data-api.binance.vision for public
@@ -129,6 +141,70 @@ def _binance_get(path: str, params: Optional[dict] = None, timeout: float = 12.0
 _TICKER_SYMBOL_BATCH_SIZE = 20
 
 
+def _finite_market_number(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _valid_ticker_row(item: object, expected_symbol: str | None = None) -> bool:
+    if not isinstance(item, dict):
+        return False
+    symbol = str(item.get("symbol") or "").upper()
+    if expected_symbol is not None and symbol != expected_symbol.upper():
+        return False
+    last = _finite_market_number(item.get("lastPrice", item.get("c")))
+    if last is None or last <= 0:
+        return False
+    optional: dict[str, float] = {}
+    for field in ("bidPrice", "askPrice", "quoteVolume", "volume", "priceChangePercent"):
+        if item.get(field) is None:
+            continue
+        value = _finite_market_number(item[field])
+        if value is None:
+            return False
+        if field != "priceChangePercent" and value < 0:
+            return False
+        optional[field] = value
+    bid, ask = optional.get("bidPrice"), optional.get("askPrice")
+    if bid is not None and ask is not None and bid > 0 and ask > 0 and bid > ask:
+        return False
+    return True
+
+
+def _normalize_kline_row(row: object) -> dict | None:
+    if not isinstance(row, (list, tuple)) or len(row) < 7:
+        return None
+    try:
+        open_time = int(row[0])
+        close_time = int(row[6])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    values = [_finite_market_number(row[index]) for index in (1, 2, 3, 4, 5)]
+    if any(value is None for value in values):
+        return None
+    open_price, high_price, low_price, close_price, volume = values
+    if (
+        open_time <= 0 or close_time <= open_time
+        or open_price <= 0 or high_price <= 0 or low_price <= 0 or close_price <= 0
+        or volume < 0
+        or high_price < max(open_price, low_price, close_price)
+        or low_price > min(open_price, high_price, close_price)
+    ):
+        return None
+    return {
+        "open_time": open_time,
+        "open": open_price,
+        "high": high_price,
+        "low": low_price,
+        "close": close_price,
+        "volume": volume,
+        "close_time": close_time,
+    }
+
+
 def fetch_24h_tickers(symbols: Optional[Iterable[str]] = None) -> dict[str, dict]:
     """Fetch 24h tickers for a requested symbol subset using bounded Binance batches."""
     requested = [
@@ -142,10 +218,12 @@ def fetch_24h_tickers(symbols: Optional[Iterable[str]] = None) -> dict[str, dict
             continue
         symbols_json = json.dumps(batch, separators=(",", ":"))
         data = _binance_get("/api/v3/ticker/24hr", {"symbols": symbols_json})
+        if not isinstance(data, list):
+            continue
         for item in data:
-            symbol = item.get("symbol")
-            if symbol in batch:
-                tickers[symbol] = item
+            symbol = str(item.get("symbol") or "").upper() if isinstance(item, dict) else ""
+            if symbol in batch and _valid_ticker_row(item, symbol):
+                tickers[symbol] = dict(item)
     return tickers
 
 def fetch_klines(symbol: str, interval: str, limit: int) -> list[dict]:
@@ -153,19 +231,16 @@ def fetch_klines(symbol: str, interval: str, limit: int) -> list[dict]:
         "/api/v3/klines",
         {"symbol": symbol, "interval": interval, "limit": limit},
     )
+    if not isinstance(raw, list):
+        raise ValueError("Binance Kline response must be a list")
     candles = []
     for row in raw:
-        candles.append(
-            {
-                "open_time": int(row[0]),
-                "open": float(row[1]),
-                "high": float(row[2]),
-                "low": float(row[3]),
-                "close": float(row[4]),
-                "volume": float(row[5]),
-                "close_time": int(row[6]),
-            }
-        )
+        normalized = _normalize_kline_row(row)
+        if normalized is None:
+            # Reject the whole series, not only one bar: dropping an interior
+            # candle would silently join two non-consecutive time periods.
+            raise ValueError(f"Binance returned invalid OHLCV for {symbol} {interval}")
+        candles.append(normalized)
     return candles
 
 
