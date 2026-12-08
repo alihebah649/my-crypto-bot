@@ -84,7 +84,7 @@ def test_all_venue_streams_drop_non_finite_candles():
          "volume": "1", "confirm": True}]},
         now=1_700_000_000.0,
     )
-    assert bybit.get_latest_kline("BTCUSDT", "5m") is None
+    assert bybit.get_kline_history("BTCUSDT", "5m", 5) == []
 
     okx = OKXMarketStream(["BTCUSDT"], intervals=("5m",))
     okx._consume_kline(
@@ -242,13 +242,18 @@ def test_account_snapshot_and_registered_capital_reject_non_finite_values():
     from core.account_risk_gate import AccountExecutionSnapshot
     from core.account_connection import AccountConnection, CredentialReference
     from core.account_registry import AccountRole, RegisteredAccount
-    from core.execution_profile import ExecutionProfile
+    from core.execution_profile import AccountScope, ExecutionProfile
 
     with pytest.raises(ValueError, match="finite"):
         AccountExecutionSnapshot(float("inf"), 100.0)
     connection = AccountConnection(
         connection_id="non-finite-capital",
-        profile=ExecutionProfile.paper(),
+        profile=ExecutionProfile(
+            profile_id="non-finite-capital",
+            exchange="BINANCE",
+            account_scope=AccountScope.USER_SPOT,
+            live_enabled=False,
+        ),
         credential=CredentialReference("vault://test/non-finite-capital"),
     )
     with pytest.raises(ValueError, match="finite"):
