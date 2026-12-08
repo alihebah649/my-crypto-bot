@@ -296,6 +296,11 @@ def test_neon_runtime_restores_full_position_history_on_new_instance(tmp_path: P
     assert runtime2.facade.history_service.get_all_closed_positions()[0].position_id == (
         position.position_id
     )
+    restored_metrics = runtime2.facade.metrics.get_metrics()
+    assert restored_metrics.total_positions == 1
+    assert restored_metrics.net_pnl == pytest.approx(closed.realized_pnl)
+    assert runtime2.last_paper_state_reconciliation["position_history_archive_ready"] is True
+    assert runtime2.last_paper_state_reconciliation["position_history_record_count"] == 1
     assert runtime2.last_paper_state_reconciliation["ready_for_entry"] is True
 
 
