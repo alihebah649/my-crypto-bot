@@ -43,7 +43,7 @@ def req() -> ProtectionRequest:
 
 def test_filled_buy_is_protected_only_after_exchange_confirmation():
     client = FakeClient(confirm=True)
-    result = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True).protect_filled_buy(
+    result = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True).protect_filled_buy(
         buy_filled=True, request=req()
     )
     assert result.state is ProtectionState.PROTECTED
@@ -53,7 +53,7 @@ def test_filled_buy_is_protected_only_after_exchange_confirmation():
 
 def test_missing_confirmation_never_reports_protected():
     client = FakeClient(confirm=False)
-    result = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True).protect_filled_buy(
+    result = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True).protect_filled_buy(
         buy_filled=True, request=req()
     )
     assert result.state is ProtectionState.PROTECTING
@@ -62,7 +62,7 @@ def test_missing_confirmation_never_reports_protected():
 
 def test_submission_failure_is_unprotected():
     client = FakeClient(fail_place=RuntimeError("429"))
-    result = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True).protect_filled_buy(
+    result = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True).protect_filled_buy(
         buy_filled=True, request=req()
     )
     assert result.state is ProtectionState.UNPROTECTED
@@ -73,7 +73,7 @@ def test_submission_failure_is_unprotected():
 
 def test_418_submission_failure_is_also_unprotected():
     client = FakeClient(fail_place=RuntimeError("418"))
-    result = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True).protect_filled_buy(
+    result = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True).protect_filled_buy(
         buy_filled=True, request=req()
     )
     assert result.state is ProtectionState.UNPROTECTED
@@ -81,7 +81,7 @@ def test_418_submission_failure_is_also_unprotected():
 
 def test_confirmation_failure_keeps_protecting_state():
     client = FakeClient(fail_read=TimeoutError("timeout"))
-    result = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True).protect_filled_buy(
+    result = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True).protect_filled_buy(
         buy_filled=True, request=req()
     )
     assert result.state is ProtectionState.PROTECTING
@@ -90,7 +90,7 @@ def test_confirmation_failure_keeps_protecting_state():
 
 def test_unfilled_buy_does_not_touch_exchange():
     client = FakeClient()
-    result = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=True).protect_filled_buy(
+    result = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=True).protect_filled_buy(
         buy_filled=False, request=req()
     )
     assert result.state is ProtectionState.UNPROTECTED
@@ -99,7 +99,7 @@ def test_unfilled_buy_does_not_touch_exchange():
 
 def test_paper_mode_never_touches_exchange():
     client = FakeClient()
-    result = LiveProtectionFlow(BinanceSpotProtection(client), live_mode=False).protect_filled_buy(
+    result = LiveProtectionFlow(BinanceSpotProtection(client, live_orders_enabled=True), live_mode=False).protect_filled_buy(
         buy_filled=True, request=req()
     )
     assert result.state is ProtectionState.PROTECTED
