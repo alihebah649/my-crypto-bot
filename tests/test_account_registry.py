@@ -111,3 +111,35 @@ def test_registry_does_not_store_market_data_fields():
 
     assert not hasattr(registry.followers()[0], "price")
     assert not hasattr(registry.followers()[0], "klines")
+
+@pytest.mark.parametrize("copy_enabled", ["false", "0", 0, 1, None])
+def test_registered_account_rejects_non_boolean_copy_authorization(copy_enabled):
+    with pytest.raises(ValueError, match="copy_enabled must be a boolean"):
+        RegisteredAccount(
+            _user("typed-copy"),
+            AccountRole.FOLLOWER,
+            350.0,
+            copy_enabled=copy_enabled,
+        )
+
+
+@pytest.mark.parametrize("role", ["FOLLOWER", "MASTER", None])
+def test_registered_account_rejects_untyped_role(role):
+    with pytest.raises(ValueError, match="role must be an AccountRole"):
+        RegisteredAccount(_user("typed-role"), role, 350.0)
+
+
+def test_registered_account_rejects_untyped_settlement_policy():
+    with pytest.raises(ValueError, match="SettlementTradingPolicy"):
+        RegisteredAccount(
+            _user("typed-settlement"),
+            AccountRole.FOLLOWER,
+            350.0,
+            settlement_policy="CURRENT",
+        )
+
+
+def test_registered_account_rejects_boolean_capital_basis():
+    with pytest.raises(ValueError, match="capital_basis"):
+        RegisteredAccount(_user("boolean-capital"), AccountRole.FOLLOWER, True)
+
