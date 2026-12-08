@@ -1,6 +1,7 @@
 """Part-6 risk gateway used by the application composition layer."""
 from __future__ import annotations
 from dataclasses import dataclass
+import math
 from typing import Any, Optional, Protocol
 from .integration_contracts import RiskSizingApproval, RiskSizingRequest
 from .part6_risk import MarketContext, PositionSizeCalculator, RiskController, RiskDecision, RiskRejectReason, SymbolExposure
@@ -24,16 +25,73 @@ class CoreRiskGateway:
 
     def approve(self, request: RiskSizingRequest) -> RiskSizingApproval:
         try:
-            if request.leverage != 1.0: return self._reject("LEVERAGE_NOT_ALLOWED_SPOT")
+            request_values = {
+                "leverage": request.leverage,
+                "account_equity": request.account_equity,
+                "free_balance": request.free_balance,
+                "entry_price": request.entry_price,
+                "stop_loss": request.stop_loss,
+                "estimated_fee": request.estimated_fee,
+                "maintenance_margin": request.maintenance_margin,
+            }
+            for name, raw_value in request_values.items():
+                try:
+                    value = float(raw_value)
+                except (TypeError, ValueError):
+                    return self._reject(f"INVALID_{name.upper()}")
+                if not math.isfinite(value):
+                    return self._reject(f"INVALID_{name.upper()}")
+                if name in {"estimated_fee", "maintenance_margin"} and value < 0:
+                    return self._reject(f"INVALID_{name.upper()}")
+            if float(request.leverage) != 1.0: return self._reject("LEVERAGE_NOT_ALLOWED_SPOT")
             if request.account_equity <= 0 or request.free_balance <= 0: return self._reject("INVALID_ACCOUNT")
             if request.entry_price <= 0 or request.stop_loss <= 0: return self._reject("INVALID_MARKET_DATA")
             if request.entry_price == request.stop_loss: return self._reject("INVALID_STOP_DISTANCE")
             portfolio = self.portfolio_provider.snapshot()
             market = self.market_provider.get_context(request.symbol)
+            portfolio_values = (
+                portfolio.account_equity,
+                portfolio.free_margin,
+                portfolio.used_margin,
+                portfolio.account_balance,
+            )
+            if not all(math.isfinite(float(value)) for value in portfolio_values):
+                return self._reject("INVALID_ACCOUNT_SNAPSHOT")
+            market_values = (
+                market.last_price, market.bid, market.ask, market.spread_percent,
+                market.atr, market.volume, market.volatility,
+            )
+            if not all(math.isfinite(float(value)) for value in market_values):
+                return self._reject("INVALID_MARKET_DATA")
             exposure = self.exposure_provider.get_exposure(request.symbol) if self.exposure_provider is not None else None
             correlation_score = 0.0
-            if self.correlation_provider is not None:
-                correlation_score = float(self.correlation_provider.get_score(request.symbol))
+            correlation_enabled = (
+                self.controller.config.options.enable_correlation_control
+                and self.controller.config.correlation.enabled
+            )
+            if correlation_enabled and int(getattr(portfolio, "open_positions", 0) or 0) > 0:
+                if self.correlation_provider is None:
+                    return self._reject("CORRELATION_PROVIDER_NOT_WIRED")
+                raw_correlation = self.correlation_provider.get_score(request.symbol)
+                if raw_correlation is None:
+                    return self._reject("CORRELATION_DATA_UNAVAILABLE")
+                try:
+                    correlation_score = float(raw_correlation)
+                except (TypeError, ValueError):
+                    return self._reject("CORRELATION_DATA_UNAVAILABLE")
+                if not math.isfinite(correlation_score):
+                    return self._reject("CORRELATION_DATA_UNAVAILABLE")
+            elif correlation_enabled and self.correlation_provider is not None:
+                raw_correlation = self.correlation_provider.get_score(request.symbol)
+                if raw_correlation is None:
+                    correlation_score = 0.0
+                else:
+                    try:
+                        correlation_score = float(raw_correlation)
+                    except (TypeError, ValueError):
+                        return self._reject("CORRELATION_DATA_UNAVAILABLE")
+                    if not math.isfinite(correlation_score):
+                        return self._reject("CORRELATION_DATA_UNAVAILABLE")
             gate = self.controller.evaluate(
                 account=portfolio,
                 symbol=request.symbol,
