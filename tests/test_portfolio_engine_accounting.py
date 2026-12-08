@@ -196,3 +196,26 @@ def test_closed_trade_rejects_inconsistent_fill_aggregate():
             ],
             fill_details_complete=True,
         )
+
+def test_corrupt_cumulative_fill_totals_are_rejected_before_balance_mutation():
+    engine = PortfolioEngine(2000.0)
+    engine.open_position(_position())
+    position = engine.partial_close("BTCUSDT", 4.0, 90.0)
+    assert position is not None
+
+    metadata = position.runtime.metadata
+    metadata["realized_gross_profit"] += 5.0
+    balance_before = engine.available_balance()
+    quantity_before = position.runtime.remaining_quantity
+    realized_before = engine.snapshot.realized_profit
+    fills_before = list(metadata["fill_details"])
+
+    with pytest.raises(RuntimeError, match="fill history totals do not reconcile"):
+        engine.partial_close("BTCUSDT", 1.0, 95.0)
+
+    assert engine.available_balance() == pytest.approx(balance_before)
+    assert position.runtime.remaining_quantity == pytest.approx(quantity_before)
+    assert position.quantity == pytest.approx(quantity_before)
+    assert engine.snapshot.realized_profit == pytest.approx(realized_before)
+    assert metadata["fill_details"] == fills_before
+    assert engine.trade_ledger.total_trades() == 0
