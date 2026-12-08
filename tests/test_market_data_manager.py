@@ -186,3 +186,52 @@ def test_future_dated_cache_is_not_analysis_or_entry_safe(tmp_path: Path):
     assert report["future_timestamp"] is True
     assert report["analysis_available"] is False
     assert report["entry_safe"] is False
+
+def test_cache_put_rolls_back_memory_when_persistence_fails(monkeypatch, tmp_path):
+    import pytest
+
+    cache = PersistentMarketDataCache(tmp_path / "market_cache.json")
+    cache.put(
+        "ticker:BTCUSDT",
+        {"lastPrice": 100.0},
+        fetched_at=1000.0,
+        persist=False,
+    )
+
+    def fail_save():
+        raise OSError("simulated cache disk failure")
+
+    monkeypatch.setattr(cache, "_save", fail_save)
+    with pytest.raises(OSError, match="cache disk failure"):
+        cache.put(
+            "ticker:BTCUSDT",
+            {"lastPrice": 110.0},
+            fetched_at=1100.0,
+            persist=True,
+        )
+
+    restored = cache.get("ticker:BTCUSDT")
+    assert restored is not None
+    assert restored.fetched_at == 1000.0
+    assert restored.payload == {"lastPrice": 100.0}
+
+
+def test_cache_put_removes_uncommitted_key_when_persistence_fails(monkeypatch, tmp_path):
+    import pytest
+
+    cache = PersistentMarketDataCache(tmp_path / "market_cache.json")
+
+    def fail_save():
+        raise OSError("simulated cache disk failure")
+
+    monkeypatch.setattr(cache, "_save", fail_save)
+    with pytest.raises(OSError, match="cache disk failure"):
+        cache.put(
+            "ticker:NEW",
+            {"lastPrice": 110.0},
+            fetched_at=1100.0,
+            persist=True,
+        )
+
+    assert cache.get("ticker:NEW") is None
+
