@@ -17,6 +17,7 @@ from core.render_egress_metrics import (
     record_postgres_read,
     record_postgres_write,
 )
+from core.postgres_evidence_store import safe_database_error
 
 
 class PostgresPaperRuntimeStateStore:
@@ -190,7 +191,7 @@ class PostgresPaperRuntimeStateStore:
                     )
                     return payload
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     try:
                         if self._conn is not None:
                             self._conn.rollback()
@@ -229,7 +230,7 @@ class PostgresPaperRuntimeStateStore:
                 self.last_error = None
                 return True
             except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.last_error = safe_database_error(exc)
                 try:
                     if self._conn is not None:
                         self._conn.rollback()
@@ -309,7 +310,7 @@ class PostgresPaperRuntimeStateStore:
                     )
                     return state
                 except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    self.last_error = safe_database_error(exc)
                     try:
                         if self._conn is not None:
                             self._conn.rollback()
@@ -390,7 +391,7 @@ class PostgresPaperRuntimeStateStore:
                 self.last_error = None
                 return True
             except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.last_error = safe_database_error(exc)
                 try:
                     if self._conn is not None:
                         self._conn.rollback()
@@ -479,7 +480,7 @@ class PostgresPaperRuntimeStateStore:
                 self.last_error = None
                 return True
             except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.last_error = safe_database_error(exc)
                 try:
                     if self._conn is not None:
                         self._conn.rollback()
