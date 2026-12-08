@@ -39,7 +39,7 @@ class RollingCorrelationFilter:
         if not isinstance(prices_df, pd.DataFrame) or prices_df.empty:
             raise ValueError("price history is unavailable")
         numeric = prices_df.apply(pd.to_numeric, errors="coerce")
-        if not numeric.map(lambda column: column.map(math.isfinite).all()).all():
+        if not numeric.applymap(math.isfinite).all().all():
             raise ValueError("price history contains non-finite values")
         if (numeric <= 0).any().any():
             raise ValueError("price history must contain positive prices")
