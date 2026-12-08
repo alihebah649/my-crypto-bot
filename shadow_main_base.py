@@ -1510,6 +1510,10 @@ def _home():
         "scalp_max_open_positions": runtime.risk_config.exposure.max_scalp_positions,
         "swing_max_open_positions": runtime.risk_config.exposure.max_swing_positions,
         "metrics": getattr(metrics, "__dict__", str(metrics)),
+        "paper_state_reconciliation": runtime.last_paper_state_reconciliation,
+        "paper_state_ready_for_entry": bool(
+            runtime.last_paper_state_reconciliation.get("ready_for_entry", False)
+        ),
         "score_threshold": SWING_SCORE_THRESHOLD,
         "scalp_score_threshold": SCALP_SCORE_THRESHOLD,
         "swing_score_threshold": SWING_SCORE_THRESHOLD,
@@ -1570,6 +1574,7 @@ def _diagnostics():
         "scores": rows,
         "score_errors": getattr(_legacy, "last_score_diagnostics", {}),
         "market_data_guard": _market_data_guard_snapshot(),
+        "paper_state_reconciliation": runtime.last_paper_state_reconciliation,
         "entry_diagnostics": runtime.last_entry_diagnostics,
     }
     # Keep the core diagnostics route fast and bounded. Do not execute the
