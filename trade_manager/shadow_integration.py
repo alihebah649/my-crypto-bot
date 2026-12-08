@@ -8,6 +8,8 @@ execution is delegated to the existing core execution adapter through
 from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
+import json
 import math
 import os
 import sys
@@ -21,6 +23,8 @@ from core.execution_adapter import ExecutionAdapter
 from core.execution_profile import ExecutionProfile
 from core.execution_models import ExecutionSource
 from core.paper_execution_adapter import PaperExecutionAdapter
+from core.postgres_evidence_store import database_url_from_env
+from core.postgres_paper_runtime_state_store import PostgresPaperRuntimeStateStore
 from core.brain_market_regime import derive_market_breadth
 
 from .calculator import PositionCalculator
@@ -288,7 +292,8 @@ class ShadowTradeManagerRuntime:
                  execution_profile: Optional[ExecutionProfile] = None,
                  account_connection: Optional[AccountConnection] = None,
                  correlation_provider: Any = None,
-                 position_repository: Optional[PositionRepository] = None) -> None:
+                 position_repository: Optional[PositionRepository] = None,
+                 paper_state_store: Any = None) -> None:
         self.market = ShadowMarketState(); self.persistence_dir = persistence_dir
 
         if account_connection is not None:
@@ -349,10 +354,17 @@ class ShadowTradeManagerRuntime:
             facade=self.facade,
             brain_market_regime_provider=self._brain_market_regime,
         )
+        self.paper_state_store = paper_state_store
+        self._paper_state_store_required = False
+        self._paper_state_persistence_ready = True
+        self._paper_state_bootstrap_complete = False
+        self._paper_state_persistence_error: Optional[str] = None
+        self._paper_state_fingerprint: Optional[str] = None
         self.last_paper_state_reconciliation: Dict[str, Any] = {
             "schema_version": 1,
             "status": "NOT_CHECKED",
             "ready_for_entry": False,
+            "state_consistent": False,
             "issues": [],
         }
         # The repository and Paper account are separate atomic files. A process
@@ -378,6 +390,7 @@ class ShadowTradeManagerRuntime:
 
         if hasattr(self.execution_adapter, "connect"): self.execution_adapter.connect()
         self.loss_ledger.sync(self.repository.get_closed_positions())
+        self._initialize_paper_state_store()
 
     def update_market(self, symbol: str, **kwargs: Any) -> None:
         self.market.update(symbol, **kwargs)
