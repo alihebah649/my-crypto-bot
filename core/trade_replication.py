@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import math
 from typing import Any
 from uuid import uuid4
 
@@ -45,15 +46,49 @@ class MasterTradeIntent:
             raise ValueError("intent_id must not be empty")
         if not str(self.symbol).strip():
             raise ValueError("symbol must not be empty")
-        if self.reference_capital <= 0.0:
+        if not isinstance(self.side, OrderSide):
+            raise ValueError("side must be a supported OrderSide")
+        if not isinstance(self.action, ReplicationAction):
+            raise ValueError("action must be a supported ReplicationAction")
+
+        numeric_fields = {
+            "reference_capital": self.reference_capital,
+            "target_position_value": self.target_position_value,
+            "close_fraction": self.close_fraction,
+        }
+        if self.reference_entry_price is not None:
+            numeric_fields["reference_entry_price"] = self.reference_entry_price
+        if self.reference_close_price is not None:
+            numeric_fields["reference_close_price"] = self.reference_close_price
+        if self.stop_loss_price is not None:
+            numeric_fields["stop_loss_price"] = self.stop_loss_price
+
+        normalized = {}
+        for name, raw_value in numeric_fields.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            normalized[name] = value
+
+        if normalized["reference_capital"] <= 0.0:
             raise ValueError("reference_capital must be positive")
         if self.action is ReplicationAction.OPEN:
-            if self.target_position_value <= 0.0:
+            if normalized["target_position_value"] <= 0.0:
                 raise ValueError("OPEN intent requires a positive target_position_value")
-            if self.reference_entry_price is None or self.reference_entry_price <= 0.0:
+            if self.reference_entry_price is None or normalized["reference_entry_price"] <= 0.0:
                 raise ValueError("OPEN intent requires a positive reference_entry_price")
-        if self.action is ReplicationAction.CLOSE and not 0.0 < self.close_fraction <= 1.0:
-            raise ValueError("CLOSE intent close_fraction must be in (0, 1]")
+        if self.action is ReplicationAction.CLOSE and not 0.0 < normalized["close_fraction"] <= 1.0:
+            raise ValueError("CLOSE intent close_fraction must be finite and in (0, 1]")
+        for name in ("reference_close_price", "stop_loss_price"):
+            if name in normalized and normalized[name] <= 0.0:
+                raise ValueError(f"{name} must be positive")
+
+        for name, value in normalized.items():
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "symbol", str(self.symbol).strip().upper())
 
     @property
     def target_allocation_percent(self) -> float:
@@ -132,8 +167,13 @@ class FollowerAccount:
     def __post_init__(self) -> None:
         if not str(self.connection_id).strip():
             raise ValueError("connection_id must not be empty")
-        if self.capital_basis <= 0.0:
-            raise ValueError("capital_basis must be positive")
+        try:
+            capital_basis = float(self.capital_basis)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("capital_basis must be finite and positive") from exc
+        if not math.isfinite(capital_basis) or capital_basis <= 0.0:
+            raise ValueError("capital_basis must be finite and positive")
+        object.__setattr__(self, "capital_basis", capital_basis)
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +194,42 @@ class ReplicaInstruction:
     strategy_snapshot_id: str = ""
     master_position_id: str | None = None
     metadata: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not str(self.intent_id).strip() or not str(self.connection_id).strip() or not str(self.symbol).strip():
+            raise ValueError("replica instruction identity fields must not be empty")
+        if not isinstance(self.side, OrderSide) or not isinstance(self.action, ReplicationAction):
+            raise ValueError("replica instruction side and action must be supported enums")
+        numeric_fields = {
+            "target_quote_value": self.target_quote_value,
+            "close_fraction": self.close_fraction,
+        }
+        for name in ("reference_entry_price", "reference_close_price", "stop_loss_price"):
+            value = getattr(self, name)
+            if value is not None:
+                numeric_fields[name] = value
+        normalized = {}
+        for name, raw_value in numeric_fields.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            normalized[name] = value
+        if self.action is ReplicationAction.OPEN:
+            if normalized["target_quote_value"] <= 0.0:
+                raise ValueError("OPEN replica target must be finite and positive")
+            if "reference_entry_price" not in normalized or normalized["reference_entry_price"] <= 0.0:
+                raise ValueError("OPEN replica reference price must be finite and positive")
+        elif not 0.0 < normalized["close_fraction"] <= 1.0:
+            raise ValueError("CLOSE replica fraction must be finite and in (0, 1]")
+        for name in ("reference_entry_price", "reference_close_price", "stop_loss_price"):
+            if name in normalized and normalized[name] <= 0.0:
+                raise ValueError(f"{name} must be positive")
+        for name, value in normalized.items():
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "symbol", str(self.symbol).strip().upper())
 
 
 class TradeReplicationPlanner:
