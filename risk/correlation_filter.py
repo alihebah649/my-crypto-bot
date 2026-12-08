@@ -1,3 +1,4 @@
+import math
 import pandas as pd
 
 
@@ -12,8 +13,17 @@ class RollingCorrelationFilter:
         window: int = 100,
         threshold: float = 0.75,
     ):
-        self.window = window
-        self.threshold = threshold
+        try:
+            normalized_window = int(window)
+            normalized_threshold = float(threshold)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("correlation window and threshold must be valid") from exc
+        if normalized_window <= 1 or normalized_window != window:
+            raise ValueError("correlation window must be an integer greater than one")
+        if not math.isfinite(normalized_threshold) or not -1.0 <= normalized_threshold <= 1.0:
+            raise ValueError("correlation threshold must be finite and in [-1, 1]")
+        self.window = normalized_window
+        self.threshold = normalized_threshold
 
     # ---------------------------------------------------------
 
@@ -26,11 +36,16 @@ class RollingCorrelationFilter:
         وليس الأسعار الخام.
         """
 
-        returns = prices_df.pct_change().dropna()
-
-        returns = returns.tail(self.window)
-
-        return returns.corr()
+        if not isinstance(prices_df, pd.DataFrame) or prices_df.empty:
+            raise ValueError("price history is unavailable")
+        numeric = prices_df.apply(pd.to_numeric, errors="coerce")
+        if not numeric.map(lambda column: column.map(math.isfinite).all()).all():
+            raise ValueError("price history contains non-finite values")
+        if (numeric <= 0).any().any():
+            raise ValueError("price history must contain positive prices")
+        returns = numeric.pct_change().dropna().tail(self.window)
+        matrix = returns.corr()
+        return matrix
 
     # ---------------------------------------------------------
 
@@ -50,23 +65,22 @@ class RollingCorrelationFilter:
         if not open_symbols:
             return True, "OK"
 
+        if not isinstance(correlation_matrix, pd.DataFrame):
+            return False, "CORRELATION_DATA_UNAVAILABLE"
         for other in open_symbols:
-
             if (
                 symbol not in correlation_matrix.columns
                 or other not in correlation_matrix.columns
             ):
-                continue
-
-            corr = correlation_matrix.loc[symbol, other]
-
+                return False, f"CORRELATION_DATA_UNAVAILABLE: {symbol}/{other}"
+            try:
+                corr = float(correlation_matrix.loc[symbol, other])
+            except (TypeError, ValueError, KeyError, OverflowError):
+                return False, f"CORRELATION_DATA_UNAVAILABLE: {symbol}/{other}"
+            if not math.isfinite(corr) or abs(corr) > 1.0:
+                return False, f"CORRELATION_DATA_UNAVAILABLE: {symbol}/{other}"
             if corr >= self.threshold:
-
-                return (
-                    False,
-                    f"High Correlation ({corr:.2f}) with {other}",
-                )
-
+                return False, f"High Correlation ({corr:.2f}) with {other}"
         return True, "OK"
 
     # ---------------------------------------------------------
@@ -87,4 +101,10 @@ class RollingCorrelationFilter:
         ):
             return None
 
-        return matrix.loc[symbol_a, symbol_b]
+        try:
+            value = float(matrix.loc[symbol_a, symbol_b])
+        except (TypeError, ValueError, KeyError, OverflowError):
+            return None
+        if not math.isfinite(value) or abs(value) > 1.0:
+            return None
+        return value
