@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Optional
+from uuid import uuid4
 
 
 class TradeSignal(str, Enum):
@@ -133,6 +134,36 @@ class RecoveryInfo:
     started_at: Optional[datetime] = None
     last_update: Optional[datetime] = None
     note: str = ""
+
+
+@dataclass
+class ClosedTrade:
+    symbol: str
+    entry_time: datetime
+    exit_time: datetime
+    entry_price: float
+    exit_price: float
+    quantity: float
+    gross_profit: float
+    fees: float
+    net_profit: float
+    exit_reason: str = ""
+    strategy_version: str = ""
+    run_id: str = ""
+    trade_id: str = field(default_factory=lambda: uuid4().hex)
+
+    def __post_init__(self) -> None:
+        for name in ("entry_price", "exit_price", "quantity", "gross_profit", "fees", "net_profit"):
+            try:
+                value = float(getattr(self, name))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            import math
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            setattr(self, name, value)
+        if self.entry_price <= 0 or self.exit_price <= 0 or self.quantity <= 0 or self.fees < 0:
+            raise ValueError("closed trade prices/quantity must be positive and fees non-negative")
 
 
 @dataclass
