@@ -19,6 +19,7 @@ class _MemoryPaperStateStore:
     def __init__(self):
         self.payload = None
         self.history = {}
+        self.history_manifest = {"complete": False, "record_count": 0}
         self.last_error = None
         self.fail_saves = False
         self.fail_history_saves = False
@@ -36,15 +37,37 @@ class _MemoryPaperStateStore:
         self.save_count += 1
         return True
 
-    def load_position_history(self):
-        return [deepcopy(record) for _, record in sorted(self.history.items())]
+    def load_position_history_state(self):
+        records = [deepcopy(record) for _, record in sorted(self.history.items())]
+        return {
+            "complete": bool(self.history_manifest["complete"]),
+            "expected_record_count": int(self.history_manifest["record_count"]),
+            "actual_record_count": len(records),
+            "records": records,
+        }
+
+    def seed_position_history_archive(self, records):
+        if self.fail_history_saves:
+            self.last_error = "forced Neon position-history seed failure"
+            return False
+        normalized = [deepcopy(dict(record)) for record in records]
+        self.history = {record["position_id"]: record for record in normalized}
+        self.history_manifest = {"complete": True, "record_count": len(normalized)}
+        self.last_error = None
+        return True
 
     def save_position_history_record(self, record):
         if self.fail_history_saves:
             self.last_error = "forced Neon position-history write failure"
             return False
+        if not self.history_manifest["complete"]:
+            self.last_error = "archive manifest missing"
+            return False
         normalized = deepcopy(dict(record))
-        self.history[normalized["position_id"]] = normalized
+        position_id = normalized["position_id"]
+        if position_id not in self.history:
+            self.history_manifest["record_count"] += 1
+        self.history[position_id] = normalized
         self.last_error = None
         return True
 
@@ -319,6 +342,9 @@ def test_render_blocks_when_durable_position_history_and_local_archive_are_absen
     assert position is not None
     assert store.payload is not None
     assert store.history == {}
+    # The account snapshot predates the history archive bootstrap: an empty
+    # local file and no complete DB manifest must be treated as unknown.
+    store.history_manifest = {"complete": False, "record_count": 0}
 
     monkeypatch.setenv("RENDER_SERVICE_ID", "srv-paper-history-test")
     second = build_runtime(tmp_path / "fresh-render-instance", paper_state_store=store)
@@ -360,6 +386,9 @@ def test_render_restart_backfills_recent_closed_position_missing_from_history_ta
     # Simulate the narrow crash window: the 40-day combined position snapshot
     # committed, but the second independent archive insert did not survive.
     store.history.pop(eth.position_id)
+    # The archive remains complete through the last committed insert; the
+    # closed ETH position is the intervening write that startup must backfill.
+    store.history_manifest = {"complete": True, "record_count": len(store.history)}
     monkeypatch.setenv("RENDER_SERVICE_ID", "srv-paper-history-backfill")
 
     restored = build_runtime(tmp_path / "fresh-render-instance", paper_state_store=store)
