@@ -1,5 +1,6 @@
 """8.3 - Spot P&L, fees and break-even calculations."""
 from dataclasses import dataclass
+import math
 from .models import Position
 
 
@@ -27,13 +28,21 @@ class PositionCalculator:
 
     def calculate(self, position: Position, exit_price: float | None = None) -> PositionCalculationResult:
         price = position.current_price if exit_price is None else exit_price
-        if price <= 0:
-            raise ValueError("exit price must be positive")
-        cost = position.quantity * position.entry_price
-        value = position.quantity * price
+        quantity = float(position.quantity)
+        entry_price = float(position.entry_price)
+        if (
+            not math.isfinite(price) or price <= 0
+            or not math.isfinite(quantity) or quantity <= 0
+            or not math.isfinite(entry_price) or entry_price <= 0
+        ):
+            raise ValueError("position quantity and prices must be finite and positive")
+        cost = quantity * entry_price
+        value = quantity * price
         entry_fee = cost * self.entry_fee_rate
         exit_fee = value * self.exit_fee_rate
         gross = value - cost
+        if not all(math.isfinite(item) for item in (cost, value, entry_fee, exit_fee, gross)):
+            raise ValueError("position calculation overflowed")
         net = gross - entry_fee - exit_fee
         gross_pct = gross / cost * 100.0 if cost else 0.0
         net_pct = net / cost * 100.0 if cost else 0.0
@@ -48,6 +57,8 @@ class PositionCalculator:
 
     def _calculate_break_even(self, entry_price: float) -> float:
         # Solves: sell_value*(1-exit_fee) = buy_cost*(1+entry_fee).
+        if not math.isfinite(entry_price) or entry_price <= 0:
+            raise ValueError("entry price must be finite and positive")
         return entry_price * (1 + self.entry_fee_rate) / (1 - self.exit_fee_rate)
 
     def break_even_price(self, position: Position) -> float:
