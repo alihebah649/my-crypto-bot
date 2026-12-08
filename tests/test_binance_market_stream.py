@@ -379,9 +379,9 @@ def test_public_kline_history_accessor_returns_bounded_copy():
         "BTCUSDT",
         "5m",
         [{
-            "open_time": index, "open": float(index), "high": float(index) + 1,
-            "low": float(index) - 1, "close": float(index), "volume": 1.0,
-        } for index in range(1, 11)],
+            "open_time": index + 1, "open": float(index + 100), "high": float(index) + 101,
+            "low": float(index) + 99, "close": float(index + 100), "volume": 1.0,
+        } for index in range(10)],
         required_limit=10,
     )
 
