@@ -33,6 +33,16 @@ class RegisteredAccount:
     settlement_policy: SettlementTradingPolicy = SettlementTradingPolicy(SettlementState.CURRENT)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.connection, AccountConnection):
+            raise ValueError("connection must be an AccountConnection")
+        if not isinstance(self.role, AccountRole):
+            raise ValueError("role must be an AccountRole value")
+        if not isinstance(self.copy_enabled, bool):
+            raise ValueError("copy_enabled must be a boolean")
+        if not isinstance(self.settlement_policy, SettlementTradingPolicy):
+            raise ValueError("settlement_policy must be a SettlementTradingPolicy")
+        if isinstance(self.capital_basis, bool):
+            raise ValueError("capital_basis must be a finite positive number")
         try:
             capital_basis = float(self.capital_basis)
         except (TypeError, ValueError, OverflowError) as exc:
