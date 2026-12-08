@@ -250,7 +250,11 @@ def compact_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         compact_klines: dict[str, list[dict[str, Any]]] = {}
         for interval, limit in CLIENT_HISTORY_LIMITS.items():
             rows = klines.get(interval)
-            if not isinstance(rows, list) or any(not _valid_candle(row) for row in rows):
+            now_ms = int(time.time() * 1000)
+            if (
+                not isinstance(rows, list)
+                or any(not _valid_candle(row, require_closed_before_ms=now_ms) for row in rows)
+            ):
                 raise ValueError(f"invalid {symbol} {interval} history")
             compact_klines[interval] = [dict(row) for row in rows[-limit:]]
         symbols_out[symbol] = {"ticker": dict(ticker), "klines": compact_klines}
@@ -719,13 +723,18 @@ class RelayState:
         try:
             await asyncio.to_thread(self._write_snapshot_atomic, payload)
             self._snapshot_dirty = False
-        except OSError as exc:
-            LOG.error("snapshot persistence failed: %s", exc)
+        except (OSError, ValueError) as exc:
+            LOG.error("snapshot persistence failed validation or I/O: %s", exc)
 
     def _write_snapshot_atomic(self, payload: dict[str, Any]) -> None:
+        if not _snapshot_is_valid(payload):
+            raise ValueError("refusing to persist invalid market-data snapshot")
         self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.snapshot_path.with_suffix(self.snapshot_path.suffix + ".tmp")
-        temp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        temp.write_text(
+            json.dumps(payload, separators=(",", ":"), allow_nan=False),
+            encoding="utf-8",
+        )
         os.replace(temp, self.snapshot_path)
 
     def health_payload(self) -> dict[str, Any]:
