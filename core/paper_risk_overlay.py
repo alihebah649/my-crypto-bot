@@ -366,7 +366,10 @@ def record_profit_protection_net_floor_shadow(
     existing = metadata.get("paper_profit_protection_shadow")
     created = not isinstance(existing, dict)
     stamp = observed_at or datetime.now(timezone.utc).isoformat()
-    if float(getattr(position, "exit_fee", 0.0) or 0.0) > 0.0:
+    existing_exit_fee = _finite_float(getattr(position, "exit_fee", 0.0) or 0.0)
+    if existing_exit_fee is None:
+        return False
+    if existing_exit_fee > 0.0:
         previous_first_seen = (
             existing.get("first_observed_at")
             if isinstance(existing, dict) else stamp
@@ -390,15 +393,28 @@ def record_profit_protection_net_floor_shadow(
         if status in {"TRIGGERED", "SKIPPED_PARTIAL_EXIT"}:
             return False
 
-    entry = float(getattr(position, "entry_price", 0.0) or 0.0)
-    current = float(getattr(position, "current_price", 0.0) or 0.0)
-    highest = float(getattr(position, "highest_price", 0.0) or 0.0)
-    quantity = float(getattr(position, "quantity", 0.0) or 0.0)
-    entry_fee_rate = float(getattr(calculator, "entry_fee_rate", 0.001) or 0.0)
-    exit_fee_rate = float(getattr(calculator, "exit_fee_rate", 0.001) or 0.0)
-    entry_fee_paid = float(getattr(position, "entry_fee", 0.0) or 0.0)
-    if entry_fee_paid <= 0.0 and entry > 0.0 and quantity > 0.0:
+    entry = _finite_float(getattr(position, "entry_price", 0.0) or 0.0)
+    current = _finite_float(getattr(position, "current_price", 0.0) or 0.0)
+    highest = _finite_float(getattr(position, "highest_price", 0.0) or 0.0)
+    quantity = _finite_float(getattr(position, "quantity", 0.0) or 0.0)
+    entry_fee_rate = _finite_float(getattr(calculator, "entry_fee_rate", 0.001))
+    exit_fee_rate = _finite_float(getattr(calculator, "exit_fee_rate", 0.001))
+    entry_fee_paid = _finite_float(getattr(position, "entry_fee", 0.0) or 0.0)
+    max_profit = _finite_float(getattr(position, "max_profit_percent", 0.0) or 0.0)
+    if any(value is None for value in (
+        entry, current, highest, quantity, entry_fee_rate, exit_fee_rate,
+        entry_fee_paid, max_profit,
+    )):
+        return False
+    if (
+        entry <= 0 or current <= 0 or highest <= 0 or quantity <= 0
+        or entry_fee_rate < 0 or not 0 <= exit_fee_rate < 1 or entry_fee_paid < 0
+    ):
+        return False
+    if entry_fee_paid <= 0.0:
         entry_fee_paid = entry * quantity * entry_fee_rate
+        if not isfinite(entry_fee_paid):
+            return False
 
     if not isinstance(existing, dict):
         existing = {
@@ -417,7 +433,7 @@ def record_profit_protection_net_floor_shadow(
         entry_price=entry,
         current_price=current,
         highest_price=highest,
-        max_profit_percent=float(getattr(position, "max_profit_percent", 0.0) or 0.0),
+        max_profit_percent=max_profit,
         quantity=quantity,
         entry_fee_paid=entry_fee_paid,
         exit_fee_rate=exit_fee_rate,
@@ -459,22 +475,40 @@ def profit_protection_trigger(
 
 
 def btc_recovery_eligible(score: dict[str, Any], *, btc_crashing: bool, pnl_percent: float, max_drawdown_percent: float = BTC_RECOVERY_MAX_DRAWDOWN_PERCENT) -> bool:
-    if btc_crashing or pnl_percent >= 0.0 or abs(pnl_percent) > max_drawdown_percent:
+    pnl = _finite_float(pnl_percent)
+    max_drawdown = _finite_float(max_drawdown_percent)
+    if (
+        not isinstance(score, dict) or btc_crashing or pnl is None or max_drawdown is None
+        or max_drawdown <= 0 or pnl >= 0.0 or abs(pnl) > max_drawdown
+    ):
+        return False
+    swing_score = _finite_float(score.get("swing_score", 0.0) or 0.0)
+    rsi5m = _finite_float(score.get("rsi5m", 100.0) or 100.0)
+    if swing_score is None or rsi5m is None:
         return False
     return bool(
-        float(score.get("swing_score", 0.0) or 0.0) >= 80.0
+        swing_score >= 80.0
         and score.get("swing_signal") == "BUY"
-        and float(score.get("rsi5m", 100.0) or 100.0) <= 45.0
+        and rsi5m <= 45.0
         and ("EMA100_TREND" in set(score.get("swing_reasons", []) or []) or bool(score.get("mtf_aligned_bullish")))
     )
 
 
 def btc_recovery_stop(entry_price: float, *, max_drawdown_percent: float = BTC_RECOVERY_MAX_DRAWDOWN_PERCENT) -> float:
-    return float(entry_price) * (1.0 - float(max_drawdown_percent) / 100.0)
+    entry = _finite_float(entry_price)
+    drawdown = _finite_float(max_drawdown_percent)
+    if entry is None or drawdown is None or entry <= 0 or not 0 < drawdown < 100:
+        raise ValueError("BTC recovery stop requires finite positive entry and drawdown in (0, 100)")
+    result = entry * (1.0 - drawdown / 100.0)
+    if not isfinite(result) or result <= 0:
+        raise ValueError("BTC recovery stop calculation is invalid")
+    return result
 
 
 def paper_stop_fill_price(stop_price: float, current_price: float) -> float:
     """Use the configured stop as the Paper fill when polling detects a breach."""
-    if stop_price <= 0 or current_price <= 0:
-        return float(current_price)
-    return float(stop_price) if current_price < stop_price else float(current_price)
+    stop = _finite_float(stop_price)
+    current = _finite_float(current_price)
+    if stop is None or current is None or stop <= 0 or current <= 0:
+        raise ValueError("Paper stop fill requires finite positive prices")
+    return stop if current < stop else current
