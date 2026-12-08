@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -110,9 +111,13 @@ def _send_startup_telegram_notification(venue: str) -> bool:
 def _paper_cycle_loop() -> None:
     global _last_cycle_at
     try:
-        interval = max(5.0, float(os.getenv("PAPER_LOOP_SECONDS", "30")))
-    except (TypeError, ValueError):
-        interval = 30.0
+        configured_interval = float(os.getenv("PAPER_LOOP_SECONDS", "30"))
+    except (TypeError, ValueError, OverflowError):
+        configured_interval = float("nan")
+    if not math.isfinite(configured_interval):
+        logger.warning("PAPER_LOOP_SECONDS is non-finite; using safe 30-second cycle interval")
+        configured_interval = 30.0
+    interval = max(5.0, configured_interval)
 
     while not _stop_event.is_set():
         started = time.monotonic()
