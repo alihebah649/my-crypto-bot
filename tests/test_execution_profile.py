@@ -160,3 +160,38 @@ def test_live_gateway_rejects_account_connection_not_ready():
             adapter, source=ExecutionSource.LIVE,
             execution_profile=profile, account_connection=connection,
         )
+
+@pytest.mark.parametrize("scope", ["PAPER", "BINANCE_LEAD_SPOT", None])
+def test_execution_profile_rejects_untyped_account_scope(scope):
+    with pytest.raises(ValueError, match="account_scope must be an AccountScope"):
+        ExecutionProfile(
+            profile_id="untyped-scope",
+            exchange="BINANCE",
+            account_scope=scope,
+            live_enabled=True,
+        )
+
+
+def test_execution_profile_rejects_non_boolean_live_authorization():
+    with pytest.raises(ValueError, match="live_enabled must be a boolean"):
+        ExecutionProfile(
+            profile_id="string-authorization",
+            exchange="BINANCE",
+            account_scope=AccountScope.BINANCE_LEAD_SPOT,
+            live_enabled="false",
+        )
+
+
+def test_account_connection_rejects_untyped_connection_state():
+    profile = ExecutionProfile.paper()
+    with pytest.raises(ValueError, match="state must be a ConnectionState"):
+        AccountConnection(
+            connection_id="bad-state",
+            profile=profile,
+            state="READY",
+        )
+
+
+def test_credential_reference_rejects_non_string_value():
+    with pytest.raises(ValueError, match="credential reference must be a non-empty string"):
+        CredentialReference(123)
