@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from core.postgres_evidence_store import PostgresEvidenceStore
+from core.postgres_evidence_store import PostgresEvidenceStore, safe_database_error
 from core import render_egress_metrics
 
 
@@ -600,3 +600,22 @@ def test_postgres_store_continues_accepting_finite_numeric_evidence():
     }) is True
     assert store.last_error is None
     assert len(db.rows) == 1
+
+
+
+def test_safe_database_error_redacts_embedded_connection_urls_and_key_value_secrets():
+    error = RuntimeError(
+        'invalid channel_binding value: "require://paper_user:supersecret@ep-neon.example/neondb"'
+    )
+
+    sanitized = safe_database_error(error)
+
+    assert "supersecret" not in sanitized
+    assert "paper_user" not in sanitized
+    assert "[REDACTED_DATABASE_URL]" in sanitized
+
+    key_value = safe_database_error("OperationalError: password=secret user=paper")
+    assert "secret" not in key_value
+    assert "paper" not in key_value
+    assert "password=[REDACTED]" in key_value
+    assert "user=[REDACTED]" in key_value
