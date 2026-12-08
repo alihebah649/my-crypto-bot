@@ -177,11 +177,11 @@ def test_closed_trade_rejects_inconsistent_fill_aggregate():
             entry_time=datetime.now(timezone.utc),
             exit_time=datetime.now(timezone.utc),
             entry_price=100.0,
-            exit_price=110.0,
+            exit_price=111.0,
             quantity=2.0,
             gross_profit=20.0,
-            fees=0.4,
-            net_profit=19.6,
+            fees=0.42,
+            net_profit=19.58,
             fill_details=[
                 {
                     "quantity": 1.0, "price": 90.0, "gross_profit": -10.0,
