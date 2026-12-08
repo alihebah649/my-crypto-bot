@@ -62,6 +62,7 @@ def test_legacy_risk_engine_rejects_non_finite_derived_position_size():
     kwargs["equity"] = 1e308
     kwargs["free_balance"] = 1e308
     kwargs["min_notional"] = 1e307
+    kwargs["current_market_value_exposure"] = 1.79e308
     result = RiskEngine().evaluate_trade(**kwargs)
     assert result.allowed is False
     assert result.position_size == 0.0
