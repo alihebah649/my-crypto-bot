@@ -6,7 +6,7 @@ execution is delegated to the existing core execution adapter through
 ``CoreExecutionGateway``.
 """
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -362,6 +362,8 @@ class ShadowTradeManagerRuntime:
         self._paper_state_bootstrap_complete = not self._paper_state_store_enabled
         self._paper_state_persistence_error: Optional[str] = None
         self._paper_state_fingerprint_value: Optional[str] = None
+        self._paper_state_last_save_at = 0.0
+        self._paper_state_transient_dirty = False
         self._paper_state_repository_hooks_installed = False
         self.last_paper_state_reconciliation: Dict[str, Any] = {
             "schema_version": 1,
@@ -485,6 +487,8 @@ class ShadowTradeManagerRuntime:
         ):
             self._paper_state_persistence_ready = True
             self._paper_state_persistence_error = None
+            self._paper_state_last_save_at = time.time()
+            self._paper_state_transient_dirty = False
             self.reconcile_paper_state()
             return True
 
@@ -499,8 +503,66 @@ class ShadowTradeManagerRuntime:
         self._paper_state_fingerprint_value = fingerprint
         self._paper_state_persistence_ready = True
         self._paper_state_persistence_error = None
+        self._paper_state_last_save_at = time.time()
+        self._paper_state_transient_dirty = False
         self.reconcile_paper_state()
         return True
+
+    @staticmethod
+    def _paper_position_stable_projection(position: Position | None) -> dict[str, Any] | None:
+        if position is None:
+            return None
+        payload = asdict(position)
+        # Live price and high-water observations are volatile. The live market
+        # feed refreshes them after restart; stop/quantity/status/PnL/metadata
+        # remain in the durable projection and trigger immediate writes.
+        for field_name in (
+            "current_price",
+            "highest_price",
+            "lowest_price",
+            "max_profit_percent",
+            "max_drawdown_percent",
+        ):
+            payload.pop(field_name, None)
+        return payload
+
+    @staticmethod
+    def _paper_position_high_water_projection(position: Position | None) -> tuple[Any, ...] | None:
+        if position is None:
+            return None
+        return (
+            position.highest_price,
+            position.lowest_price,
+            position.max_profit_percent,
+            position.max_drawdown_percent,
+        )
+
+    def _persist_paper_state_update(self, *, critical_change: bool, high_water_change: bool) -> None:
+        if not self._paper_state_store_required:
+            return
+        if critical_change:
+            # Entries, exits, stop moves, fees, quantities and lifecycle changes
+            # are committed immediately to the atomic Neon state row.
+            self._persist_durable_paper_state()
+            return
+        if not high_water_change:
+            # A last-price-only tick is transient; the market stream repopulates
+            # it after restart and it must not create a database write.
+            return
+
+        self._paper_state_transient_dirty = True
+        try:
+            interval = float(
+                os.getenv("PAPER_RUNTIME_STATE_HIGH_WATER_SAVE_INTERVAL_SECONDS", "30")
+            )
+        except (TypeError, ValueError, OverflowError):
+            interval = 30.0
+        if not math.isfinite(interval):
+            interval = 30.0
+        interval = max(5.0, min(300.0, interval))
+        now = time.time()
+        if now - self._paper_state_last_save_at >= interval:
+            self._persist_durable_paper_state()
 
     def _install_durable_repository_hooks(self) -> None:
         if self._paper_state_repository_hooks_installed or not self._paper_state_store_required:
@@ -508,6 +570,27 @@ class ShadowTradeManagerRuntime:
         for method_name in ("add", "update", "clear", "prune_terminal_positions"):
             original = getattr(self.repository, method_name, None)
             if not callable(original):
+                continue
+
+            if method_name == "update":
+                def persist_after_update(position: Position, _original=original):
+                    previous = self.repository.get(position.position_id)
+                    previous_stable = self._paper_position_stable_projection(previous)
+                    next_stable = self._paper_position_stable_projection(position)
+                    previous_high_water = self._paper_position_high_water_projection(previous)
+                    next_high_water = self._paper_position_high_water_projection(position)
+                    result = _original(position)
+                    critical_change = (
+                        previous is None or previous_stable != next_stable
+                    )
+                    high_water_change = previous_high_water != next_high_water
+                    self._persist_paper_state_update(
+                        critical_change=critical_change,
+                        high_water_change=high_water_change,
+                    )
+                    return result
+
+                setattr(self.repository, method_name, persist_after_update)
                 continue
 
             def persist_after_change(*args: Any, _original=original, **kwargs: Any):
