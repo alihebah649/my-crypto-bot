@@ -44,21 +44,99 @@ class PositionHistoryRepository:
         self._records: Dict[str, PositionHistoryRecord] = {}
         self._lock = threading.RLock()
         self.path = path or os.path.join("data", "position_history.json")
+        self._local_file_present = os.path.isfile(self.path)
+        self._load_error: Optional[str] = None
+        self._durable_store = None
         self._load()
 
     def _load(self) -> None:
         with self._lock:
+            if not self._local_file_present:
+                return
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     payload = json.load(f)
                 if not isinstance(payload, list):
-                    return
+                    raise ValueError("position history archive must contain a JSON list")
                 for item in payload:
-                    item.setdefault("entry_context", dict(item.get("entry_metadata", {}).get("entry_context", {})))
-                    record = PositionHistoryRecord(**item)
+                    if not isinstance(item, dict):
+                        raise ValueError("position history archive contains a non-object record")
+                    normalized = dict(item)
+                    normalized.setdefault(
+                        "entry_context",
+                        dict(normalized.get("entry_metadata", {}).get("entry_context", {})),
+                    )
+                    record = PositionHistoryRecord(**normalized)
+                    if not record.position_id:
+                        raise ValueError("position history archive contains an empty position_id")
+                    if record.position_id in self._records:
+                        raise ValueError("position history archive contains duplicate position_id")
                     self._records[record.position_id] = record
-            except (FileNotFoundError, OSError, json.JSONDecodeError, TypeError, ValueError):
-                return
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                self._load_error = f"{type(exc).__name__}: {exc}"
+
+    def attach_durable_store(self, store: Any, *, allow_empty_bootstrap: bool = False) -> None:
+        """Attach the authoritative archive store, seeding it only from a known local file."""
+        with self._lock:
+            if self._load_error:
+                raise RuntimeError(f"LOCAL_POSITION_HISTORY_INVALID: {self._load_error}")
+            loader = getattr(store, "load_position_history", None)
+            saver = getattr(store, "save_position_history_record", None)
+            if not callable(loader) or not callable(saver):
+                raise RuntimeError("DURABLE_POSITION_HISTORY_STORE_UNSUPPORTED")
+
+            raw_records = loader()
+            if not isinstance(raw_records, list):
+                raise RuntimeError("DURABLE_POSITION_HISTORY_INVALID_RESPONSE")
+            durable_records: Dict[str, PositionHistoryRecord] = {}
+            for item in raw_records:
+                if not isinstance(item, dict):
+                    raise RuntimeError("DURABLE_POSITION_HISTORY_INVALID_RECORD")
+                normalized = dict(item)
+                normalized.setdefault(
+                    "entry_context",
+                    dict(normalized.get("entry_metadata", {}).get("entry_context", {})),
+                )
+                record = PositionHistoryRecord(**normalized)
+                if not record.position_id or record.position_id in durable_records:
+                    raise RuntimeError("DURABLE_POSITION_HISTORY_DUPLICATE_OR_EMPTY_ID")
+                durable_records[record.position_id] = record
+
+            local_records = dict(self._records)
+            if durable_records:
+                # The database is authoritative for matching identities. A
+                # disagreement is not silently resolved because it may hide
+                # a stale or truncated archive.
+                for position_id, local_record in local_records.items():
+                    durable_record = durable_records.get(position_id)
+                    if durable_record is not None and durable_record != local_record:
+                        raise RuntimeError(
+                            f"POSITION_HISTORY_CONFLICT:{position_id}"
+                        )
+                    if durable_record is None:
+                        if not saver(asdict(local_record)):
+                            raise RuntimeError(
+                                "DURABLE_POSITION_HISTORY_SEED_FAILED:"
+                                + str(getattr(store, "last_error", None) or "unknown")
+                            )
+                        durable_records[position_id] = local_record
+            else:
+                # On Render, an absent local file plus an empty DB is an
+                # unknown/lost archive, not proof that no closed trades exist.
+                if not self._local_file_present and not allow_empty_bootstrap:
+                    raise RuntimeError("POSITION_HISTORY_ARCHIVE_ABSENT")
+                for record in local_records.values():
+                    if not saver(asdict(record)):
+                        raise RuntimeError(
+                            "DURABLE_POSITION_HISTORY_SEED_FAILED:"
+                            + str(getattr(store, "last_error", None) or "unknown")
+                        )
+                    durable_records[record.position_id] = record
+
+            self._records = durable_records
+            self._durable_store = store
+
+
 
     def _persist(self) -> None:
         directory = os.path.dirname(self.path)
@@ -72,6 +150,21 @@ class PositionHistoryRepository:
 
     def add_record(self, record: PositionHistoryRecord) -> None:
         with self._lock:
+            if self._durable_store is not None:
+                saver = getattr(self._durable_store, "save_position_history_record", None)
+                if not callable(saver) or not saver(asdict(record)):
+                    raise RuntimeError(
+                        "DURABLE_POSITION_HISTORY_WRITE_FAILED:"
+                        + str(getattr(self._durable_store, "last_error", None) or "unknown")
+                    )
+                self._records[record.position_id] = record
+                # Neon is authoritative once attached; local JSON remains a
+                # best-effort recovery copy and cannot invalidate a committed DB write.
+                try:
+                    self._persist()
+                except OSError:
+                    pass
+                return
             self._records[record.position_id] = record
             self._persist()
 
