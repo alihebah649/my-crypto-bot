@@ -79,7 +79,7 @@ class TradeLedger:
     def winning_trades(self) -> int:
         return sum(
             1
-            for trade in self.closed_trades
+            for trade in self._validated_trades()
             if trade.net_profit > 0
         )
 
@@ -90,7 +90,7 @@ class TradeLedger:
     def losing_trades(self) -> int:
         return sum(
             1
-            for trade in self.closed_trades
+            for trade in self._validated_trades()
             if trade.net_profit <= 0
         )
 
@@ -116,7 +116,7 @@ class TradeLedger:
             return 0.0
         return max(
             trade.net_profit
-            for trade in self.closed_trades
+            for trade in self._validated_trades()
         )
 
     # ==========================================================
@@ -138,7 +138,7 @@ class TradeLedger:
     def average_win(self) -> float:
         wins = [
             trade.net_profit
-            for trade in self.closed_trades
+            for trade in self._validated_trades()
             if trade.net_profit > 0
         ]
         if not wins:
@@ -152,7 +152,7 @@ class TradeLedger:
     def average_loss(self) -> float:
         losses = [
             trade.net_profit
-            for trade in self.closed_trades
+            for trade in self._validated_trades()
             if trade.net_profit <= 0
         ]
         if not losses:
