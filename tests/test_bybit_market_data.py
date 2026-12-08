@@ -61,8 +61,8 @@ def test_bybit_ticker_normalization(monkeypatch):
 
 def test_bybit_kline_normalization_reverses_response_and_derives_close_time(monkeypatch):
     rows = [
-        ["300000", "3", "3.2", "2.9", "3.1", "30", "unused"],
-        ["0", "1", "1.2", "0.9", "1.1", "10", "unused"],
+        ["300000", "3", "3.2", "2.9", "3.1", "30", "93.5"],
+        ["0", "1", "1.2", "0.9", "1.1", "10", "11.5"],
     ]
 
     def fake_get(url, params=None, headers=None, timeout=None):
@@ -82,6 +82,8 @@ def test_bybit_kline_normalization_reverses_response_and_derives_close_time(monk
     assert candles[0]["close"] == 1.1
     assert candles[0]["close_time"] == 299999
     assert candles[1]["volume"] == 30.0
+    assert candles[0]["quote_volume"] == pytest.approx(11.5)
+    assert candles[1]["quote_volume"] == pytest.approx(93.5)
 
 
 def test_bybit_rate_limit_raises_market_data_error(monkeypatch):
@@ -192,3 +194,39 @@ def test_bybit_rest_ticker_and_klines_reject_non_finite_values(monkeypatch):
     candles = client.fetch_klines("FETUSDT", "5m", 3)
     assert len(candles) == 1
     assert candles[0]["open_time"] == 900000
+
+
+
+def test_bybit_rest_rejects_nonfinite_ticker_volumes_and_candle_turnover(monkeypatch):
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/v5/market/tickers"):
+            return FakeResponse({
+                "retCode": 0,
+                "result": {"list": [{
+                    "symbol": "FETUSDT",
+                    "lastPrice": "0.2382",
+                    "bid1Price": "0.2380",
+                    "ask1Price": "0.2383",
+                    "price24hPcnt": "0.0125",
+                    "turnover24h": "Infinity",
+                    "volume24h": "50000",
+                    "highPrice24h": "0.25",
+                    "lowPrice24h": "0.22",
+                }]},
+            })
+        return FakeResponse({
+            "retCode": 0,
+            "result": {"list": [
+                ["300000", "3", "3.2", "2.9", "3.1", "NaN", "93.5"],
+                ["600000", "3", "3.2", "2.9", "3.1", "30", "Infinity"],
+                ["900000", "3", "3.2", "2.9", "3.1", "30", "93.5"],
+            ]},
+        })
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    client = BybitMarketDataClient()
+    assert client.fetch_tickers(["FETUSDT"]) == {}
+    candles = client.fetch_klines("FETUSDT", "5m", 3)
+    assert len(candles) == 1
+    assert candles[0]["open_time"] == 900000
+    assert candles[0]["quote_volume"] == pytest.approx(93.5)
