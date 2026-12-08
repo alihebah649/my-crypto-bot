@@ -102,7 +102,9 @@ class PersistentMarketDataCache:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._data: dict[str, dict[str, Any]] = {}
+        self._persisted_data: dict[str, dict[str, Any]] = {}
         self._load()
+        self._persisted_data = deepcopy(self._data)
 
     def _load(self) -> None:
         try:
@@ -131,6 +133,7 @@ class PersistentMarketDataCache:
         with temporary.open("w", encoding="utf-8") as handle:
             json.dump(self._data, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         os.replace(temporary, self.path)
+        self._persisted_data = deepcopy(self._data)
 
     def put(
         self,
@@ -167,7 +170,14 @@ class PersistentMarketDataCache:
     def flush(self) -> None:
         """Persist the current in-memory cache snapshot atomically."""
         with self._lock:
-            self._save()
+            try:
+                self._save()
+            except Exception:
+                # Deferred puts are a batch. If the durable flush fails,
+                # restore the last fully committed cache rather than leaving
+                # an unpersisted batch visible only until the next restart.
+                self._data = deepcopy(self._persisted_data)
+                raise
 
     def get(self, key: str) -> CacheSnapshot | None:
         with self._lock:
