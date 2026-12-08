@@ -128,7 +128,7 @@ class TradeLedger:
             return 0.0
         return min(
             trade.net_profit
-            for trade in self.closed_trades
+            for trade in self._validated_trades()
         )
 
     # ==========================================================
@@ -241,9 +241,10 @@ class TradeLedger:
     # ==========================================================
 
     def last_trade(self) -> Optional[ClosedTrade]:
-        if not self.closed_trades:
+        trades = self._validated_trades()
+        if not trades:
             return None
-        return self.closed_trades[-1]
+        return trades[-1]
 
     # ==========================================================
     # جميع الصفقات
