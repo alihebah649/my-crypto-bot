@@ -18,8 +18,10 @@ MARKET = dict(bid=99.99, ask=100.01, spread_percent=0.02, atr=2.0, volume_usdt=1
 class _MemoryPaperStateStore:
     def __init__(self):
         self.payload = None
+        self.history = {}
         self.last_error = None
         self.fail_saves = False
+        self.fail_history_saves = False
         self.save_count = 0
 
     def load(self):
@@ -32,6 +34,18 @@ class _MemoryPaperStateStore:
         self.payload = deepcopy(dict(payload))
         self.last_error = None
         self.save_count += 1
+        return True
+
+    def load_position_history(self):
+        return [deepcopy(record) for _, record in sorted(self.history.items())]
+
+    def save_position_history_record(self, record):
+        if self.fail_history_saves:
+            self.last_error = "forced Neon position-history write failure"
+            return False
+        normalized = deepcopy(dict(record))
+        self.history[normalized["position_id"]] = normalized
+        self.last_error = None
         return True
 
 
@@ -261,6 +275,70 @@ def test_render_refuses_silent_empty_neon_bootstrap_without_local_state_files(
     assert trace["result"] == "REJECTED_PAPER_STATE_DURABILITY"
     assert trace["risk_reason"] == "PAPER_STATE_DURABILITY_UNAVAILABLE"
 
+
+
+def test_neon_runtime_restores_full_position_history_on_new_instance(tmp_path: Path):
+    store = _MemoryPaperStateStore()
+    runtime1 = build_runtime(tmp_path / "first-instance", paper_state_store=store)
+    position = runtime1.open_position("BTCUSDT", 100.0, 96.0)
+    assert position is not None
+
+    closed = runtime1.facade.close_position(position.position_id, 110.0)
+    assert closed is not None
+    assert closed.status is PositionStatus.CLOSED
+    assert position.position_id in store.history
+
+    runtime2 = build_runtime(tmp_path / "second-instance", paper_state_store=store)
+    restored_records = runtime2.facade.history_service.repository.get_all_records()
+    assert len(restored_records) == 1
+    assert restored_records[0].position_id == position.position_id
+    assert restored_records[0].realized_pnl == pytest.approx(closed.realized_pnl)
+    assert runtime2.facade.history_service.get_all_closed_positions()[0].position_id == (
+        position.position_id
+    )
+    assert runtime2.last_paper_state_reconciliation["ready_for_entry"] is True
+
+
+def test_render_blocks_when_durable_position_history_and_local_archive_are_absent(
+    tmp_path: Path,
+    monkeypatch,
+):
+    store = _MemoryPaperStateStore()
+    first = build_runtime(tmp_path / "first-instance", paper_state_store=store)
+    position = first.open_position("BTCUSDT", 100.0, 96.0)
+    assert position is not None
+    assert store.payload is not None
+    assert store.history == {}
+
+    monkeypatch.setenv("RENDER_SERVICE_ID", "srv-paper-history-test")
+    second = build_runtime(tmp_path / "fresh-render-instance", paper_state_store=store)
+
+    assert second._paper_state_bootstrap_complete is True
+    assert second._paper_history_persistence_ready is False
+    assert "POSITION_HISTORY_ARCHIVE_ABSENT" in (
+        second._paper_history_persistence_error or ""
+    )
+    assert second.last_paper_state_reconciliation["ready_for_entry"] is False
+    orders_before = len(second.execution_adapter.orders)
+    assert second.open_position("ETHUSDT", 100.0, 96.0, trade_mode="SCALP") is None
+    assert len(second.execution_adapter.orders) == orders_before
+
+
+def test_position_history_database_write_failure_blocks_following_entries(tmp_path: Path):
+    store = _MemoryPaperStateStore()
+    runtime = build_runtime(tmp_path, paper_state_store=store)
+    position = runtime.open_position("BTCUSDT", 100.0, 96.0)
+    assert position is not None
+
+    store.fail_history_saves = True
+    with pytest.raises(RuntimeError, match="DURABLE_POSITION_HISTORY_WRITE_FAILED"):
+        runtime.facade.close_position(position.position_id, 110.0)
+
+    assert runtime._paper_history_persistence_ready is False
+    assert runtime.last_paper_state_reconciliation["ready_for_entry"] is False
+    orders_before = len(runtime.execution_adapter.orders)
+    assert runtime.open_position("ETHUSDT", 100.0, 96.0, trade_mode="SCALP") is None
+    assert len(runtime.execution_adapter.orders) == orders_before
 
 
 def test_neon_snapshot_skips_last_price_only_updates_and_throttles_high_water_writes(tmp_path: Path):
