@@ -44,12 +44,17 @@ class PaperExecutionAdapter(ExecutionAdapter):
     def __init__(self, initial_cash: float = 1000.0, fee_rate: float = 0.001,
                  state_path: Optional[str] = None) -> None:
         super().__init__("PAPER")
-        if not math.isfinite(float(initial_cash)) or initial_cash < 0:
+        try:
+            normalized_cash = float(initial_cash)
+            normalized_fee_rate = float(fee_rate)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("initial_cash and fee_rate must be finite numbers") from exc
+        if not math.isfinite(normalized_cash) or normalized_cash < 0:
             raise ValueError("initial_cash must be a finite non-negative number")
-        if not math.isfinite(float(fee_rate)) or fee_rate < 0:
+        if not math.isfinite(normalized_fee_rate) or normalized_fee_rate < 0:
             raise ValueError("fee_rate must be a finite non-negative number")
-        self.fee_rate = float(fee_rate)
-        self.balance = PaperBalance(cash=float(initial_cash))
+        self.fee_rate = normalized_fee_rate
+        self.balance = PaperBalance(cash=normalized_cash)
         self.orders: dict[str, ExecutionResult] = {}
         self.market_prices: dict[str, float] = {}
         self.state_path = state_path
@@ -69,7 +74,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
     def set_market_price(self, symbol: str, price: float) -> None:
         try:
             price = float(price)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("market price must be finite and positive") from exc
         if not math.isfinite(price) or price <= 0:
             raise ValueError("market price must be finite and positive")
@@ -88,7 +93,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
         try:
             quantity = float(request.quantity)
             price = float(price)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return self._rejected(request, RejectReason.INVALID_PRICE)
 
         if not math.isfinite(quantity) or quantity <= 0:
