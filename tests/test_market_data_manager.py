@@ -235,3 +235,56 @@ def test_cache_put_removes_uncommitted_key_when_persistence_fails(monkeypatch, t
 
     assert cache.get("ticker:NEW") is None
 
+def test_cache_flush_rolls_back_all_deferred_updates_when_persistence_fails(
+    monkeypatch, tmp_path
+):
+    import pytest
+
+    cache = PersistentMarketDataCache(tmp_path / "market_cache.json")
+    cache.put(
+        "ticker:BTCUSDT",
+        {"lastPrice": 100.0},
+        fetched_at=1000.0,
+    )
+    cache.put(
+        "ticker:BTCUSDT",
+        {"lastPrice": 110.0},
+        fetched_at=1100.0,
+        persist=False,
+    )
+    cache.put(
+        "ticker:ETHUSDT",
+        {"lastPrice": 200.0},
+        fetched_at=1100.0,
+        persist=False,
+    )
+
+    def fail_save():
+        raise OSError("simulated cache flush failure")
+
+    monkeypatch.setattr(cache, "_save", fail_save)
+    with pytest.raises(OSError, match="cache flush failure"):
+        cache.flush()
+
+    btc = cache.get("ticker:BTCUSDT")
+    assert btc is not None
+    assert btc.fetched_at == 1000.0
+    assert btc.payload == {"lastPrice": 100.0}
+    assert cache.get("ticker:ETHUSDT") is None
+
+
+def test_cache_successful_flush_commits_deferred_batch(tmp_path):
+    path = tmp_path / "market_cache.json"
+    cache = PersistentMarketDataCache(path)
+    cache.put(
+        "ticker:BTCUSDT",
+        {"lastPrice": 100.0},
+        fetched_at=1000.0,
+        persist=False,
+    )
+
+    cache.flush()
+
+    restored = PersistentMarketDataCache(path)
+    assert restored.get("ticker:BTCUSDT").payload == {"lastPrice": 100.0}
+
