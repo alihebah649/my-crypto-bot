@@ -191,4 +191,4 @@ def test_bybit_stream_rejects_nonfinite_ticker_volume_and_kline_turnover():
     )
 
     assert stream.get_latest_ticker("BTCUSDT") is None
-    assert stream.get_latest_kline("BTCUSDT", "5m") is None
+    assert stream.get_kline_history("BTCUSDT", "5m", 60) == []
