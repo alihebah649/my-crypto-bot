@@ -69,7 +69,21 @@ def _closed_candles(candles, captured_at=None):
     """Use the latest candle only with valid finite proof that it is closed."""
     if not isinstance(candles, (list, tuple)) or not candles:
         return []
-    rows = list(candles)
+    # A WebSocket candle explicitly marked unconfirmed must never become
+    # historical evidence, even after a newer candle arrives. This handles a
+    # reconnect where the final confirm event for the previous candle was lost.
+    rows = [
+        row for row in candles
+        if not (
+            isinstance(row, Mapping)
+            and (
+                ("is_closed" in row and not isinstance(row.get("is_closed"), bool))
+                or row.get("is_closed") is False
+            )
+        )
+    ]
+    if not rows:
+        return []
     latest = rows[-1]
     latest_close = latest.get("close_time") if isinstance(latest, Mapping) else None
     if latest_close is not None:
