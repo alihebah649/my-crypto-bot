@@ -1,7 +1,7 @@
 import math
 import threading
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from core.models import (
     Position,
