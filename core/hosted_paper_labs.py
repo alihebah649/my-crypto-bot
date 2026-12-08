@@ -38,7 +38,7 @@ from core.paper_risk_overlay import (
     record_profit_protection_net_floor_shadow,
     strong_bullish_btc_exception,
 )
-from core.postgres_evidence_store import PostgresEvidenceStore
+from core.postgres_evidence_store import PostgresEvidenceStore, safe_database_error
 from core.venue_ticker_poller import VenueTickerPoller
 from dual_mode_strategy import score_symbol
 from engine.entry_v2_adapter import EntryV2MarketFacts
@@ -1368,7 +1368,7 @@ class _VenueLab:
             self.persistence_error = None
             return True
         except Exception as exc:
-            self.persistence_error = f"{type(exc).__name__}: {exc}"
+            self.persistence_error = safe_database_error(exc)
             logger.error(
                 "[HOSTED-PAPER-LAB] state persistence blocked venue=%s error=%s",
                 self.venue,
@@ -1693,7 +1693,7 @@ class HostedPaperLabRunner:
                     pass
             self.labs.clear()
             self.enabled = False
-            self.start_error = f"{type(exc).__name__}: {exc}"
+            self.start_error = safe_database_error(exc)
             logger.error("[HOSTED-PAPER-LABS] disabled during restore: %s", self.start_error)
 
     def _sample_startup_memory(self, venue: str) -> None:
@@ -1853,10 +1853,10 @@ class HostedPaperLabRunner:
             )
         except Exception as exc:
             self._warmup_sequence_status = "ERROR"
-            self.start_error = f"{type(exc).__name__}: {exc}"
+            self.start_error = safe_database_error(exc)
             self._apply_resource_shutdown(status="ERROR")
             self._warmup_sequence_current = None
-            logger.exception("[HOSTED-PAPER-LABS] sequential warmup failed")
+            logger.error("[HOSTED-PAPER-LABS] sequential warmup failed error=%s", safe_database_error(exc))
 
     def process_cycle(self) -> None:
         if not self.enabled:
@@ -1874,8 +1874,8 @@ class HostedPaperLabRunner:
                 try:
                     lab.process_cycle(scan_new_entries=scan_enabled)
                 except Exception as exc:
-                    lab.last_error = f"{type(exc).__name__}: {exc}"
-                    logger.exception("[HOSTED-PAPER-LAB] cycle failed venue=%s", venue)
+                    lab.last_error = safe_database_error(exc)
+                    logger.error("[HOSTED-PAPER-LAB] cycle failed venue=%s error=%s", venue, safe_database_error(exc))
             self._cycles += 1
             self._last_cycle_seconds = round(time.monotonic() - started, 4)
             self._max_memory_mb = max(self._max_memory_mb, self._memory_mb())
@@ -2021,7 +2021,7 @@ def create_hosted_paper_lab_runner(**kwargs) -> HostedPaperLabRunner | None:
     try:
         return HostedPaperLabRunner(**kwargs)
     except Exception as exc:
-        logger.exception("[HOSTED-PAPER-LABS] initialization failed")
+        logger.error("[HOSTED-PAPER-LABS] initialization failed error=%s", safe_database_error(exc))
         # A lab integration failure must never prevent the MAIN Paper bot boot.
         return None
 
