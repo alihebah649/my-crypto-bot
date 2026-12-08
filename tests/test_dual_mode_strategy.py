@@ -434,6 +434,6 @@ def test_valid_dual_lane_thresholds_and_existing_buy_paths_remain_unchanged():
     candles_15m = rising_series(130, 100.0)
     candles_5m = rising_series(30, 100.0)
     result = score_symbol("TESTUSDT", {"lastPrice": "106.5"}, candles_15m, candles_5m)
-    assert result["data_status"] if "data_status" in result else "VALID"
+    assert result.get("data_status") != "INVALID_MARKET_DATA"
     assert result["scalp_signal"] in {"BUY", "HOLD"}
     assert result["swing_signal"] in {"BUY", "HOLD"}
