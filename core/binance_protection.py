@@ -44,6 +44,7 @@ class ProtectionRequest:
                 raise ValueError(f"{name} must be finite and positive") from exc
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
+            object.__setattr__(self, name, value)
         if self.take_profit_price <= 0 or self.stop_price <= 0 or self.stop_limit_price <= 0:
             raise ValueError("protection prices must be positive")
         if not self.stop_limit_price < self.stop_price:
