@@ -168,6 +168,8 @@ class PortfolioEngine:
                 "realized_entry_fees": 0.0,
                 "realized_exit_fees": 0.0,
                 "realized_gross_profit": 0.0,
+                "fill_details": [],
+                "fill_details_complete": True,
             })
             position.runtime.entry_completed = True
             position.runtime.last_update = datetime.now(timezone.utc)
@@ -316,6 +318,8 @@ class PortfolioEngine:
             realized_entry_fees = float(metadata.get("realized_entry_fees", 0.0))
             realized_exit_fees = float(metadata.get("realized_exit_fees", 0.0))
             realized_gross_profit = float(metadata.get("realized_gross_profit", 0.0))
+            fill_details = metadata.get("fill_details", [])
+            fill_details_complete = metadata.get("fill_details_complete", True)
         except (TypeError, ValueError, OverflowError) as exc:
             raise RuntimeError("Position accounting metadata is invalid.") from exc
 
@@ -330,6 +334,40 @@ class PortfolioEngine:
             or entry_fee_remaining < 0 or realized_entry_fees < 0 or realized_exit_fees < 0
         ):
             raise RuntimeError("Position accounting metadata contains a negative or zero invariant.")
+        if not isinstance(fill_details, list) or not isinstance(fill_details_complete, bool):
+            raise RuntimeError("Position fill history metadata is invalid.")
+
+        normalized_fills: list[dict[str, Any]] = []
+        for fill in fill_details:
+            if not isinstance(fill, dict):
+                raise RuntimeError("Position fill history contains a non-object record.")
+            normalized_fill = dict(fill)
+            try:
+                for key in ("quantity", "price", "gross_profit", "entry_fee", "exit_fee", "net_profit"):
+                    normalized_fill[key] = float(normalized_fill[key])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError("Position fill history contains invalid numeric fields.") from exc
+            numeric_fill_values = tuple(
+                normalized_fill[key]
+                for key in ("quantity", "price", "gross_profit", "entry_fee", "exit_fee", "net_profit")
+            )
+            if (
+                not all(math.isfinite(value) for value in numeric_fill_values)
+                or normalized_fill["quantity"] <= 0
+                or normalized_fill["price"] <= 0
+                or normalized_fill["entry_fee"] < 0
+                or normalized_fill["exit_fee"] < 0
+            ):
+                raise RuntimeError("Position fill history contains non-finite or invalid values.")
+            expected_net = (
+                normalized_fill["gross_profit"]
+                - normalized_fill["entry_fee"]
+                - normalized_fill["exit_fee"]
+            )
+            if not math.isclose(normalized_fill["net_profit"], expected_net, rel_tol=1e-9, abs_tol=1e-8):
+                raise RuntimeError("Position fill history has inconsistent net PnL.")
+            normalized_fill["filled_at"] = str(normalized_fill.get("filled_at", ""))
+            normalized_fills.append(normalized_fill)
 
         state = {
             "initial_quantity": initial_quantity,
@@ -337,9 +375,46 @@ class PortfolioEngine:
             "realized_entry_fees": realized_entry_fees,
             "realized_exit_fees": realized_exit_fees,
             "realized_gross_profit": realized_gross_profit,
+            "fill_details": normalized_fills,
+            "fill_details_complete": fill_details_complete,
         }
         metadata.update({"accounting_version": 1, **state})
         return state
+
+    @staticmethod
+    def _legacy_partial_history_missing(position: Position) -> bool:
+        metadata = position.runtime.metadata
+        if not isinstance(metadata, dict):
+            metadata = {}
+            position.runtime.metadata = metadata
+        has_partial_history = bool(
+            getattr(position, "partial_exit_done", False)
+            or getattr(position.runtime, "partial_exit_done", False)
+        )
+        return has_partial_history and (
+            metadata.get("accounting_version") != 1
+            or "fill_details" not in metadata
+            or not isinstance(metadata.get("fill_details"), list)
+        )
+
+    @staticmethod
+    def _fill_detail(
+        quantity: float,
+        price: float,
+        gross_profit: float,
+        entry_fee: float,
+        exit_fee: float,
+        net_profit: float,
+    ) -> dict[str, Any]:
+        return {
+            "quantity": float(quantity),
+            "price": float(price),
+            "gross_profit": float(gross_profit),
+            "entry_fee": float(entry_fee),
+            "exit_fee": float(exit_fee),
+            "net_profit": float(net_profit),
+            "filled_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     # ==========================================================
     # Partial Close
@@ -353,6 +428,9 @@ class PortfolioEngine:
         with self._lock:
             position = self.positions.get(symbol)
             if position is None:
+                return None
+            if self._legacy_partial_history_missing(position):
+                position.runtime.metadata["accounting_reconciliation_required"] = "LEGACY_PARTIAL_HISTORY_MISSING"
                 return None
 
             state = self._accounting_state(position)
@@ -383,10 +461,16 @@ class PortfolioEngine:
             new_realized_gross = state["realized_gross_profit"] + gross_profit
             new_balance = float(self.snapshot.balance) + returned_cash - exit_fees
             new_realized_profit = new_realized_gross - new_realized_entry_fees - new_realized_exit_fees
+            new_snapshot_realized_profit = float(self.snapshot.realized_profit) + net_profit
+            fill_detail = self._fill_detail(
+                quantity, exit_price, gross_profit, entry_fee_share, exit_fees, net_profit
+            )
+            new_fill_details = [*state["fill_details"], fill_detail]
             if not all(math.isfinite(value) for value in (
                 entry_fee_share, gross_profit, exit_fees, net_profit, returned_cash,
                 new_remaining, new_entry_fee_remaining, new_realized_entry_fees,
                 new_realized_exit_fees, new_realized_gross, new_balance, new_realized_profit,
+                new_snapshot_realized_profit,
             )):
                 raise RuntimeError("Partial-close accounting overflowed.")
             if new_balance < -EPSILON:
@@ -400,6 +484,8 @@ class PortfolioEngine:
                 "realized_entry_fees": new_realized_entry_fees,
                 "realized_exit_fees": new_realized_exit_fees,
                 "realized_gross_profit": new_realized_gross,
+                "fill_details": new_fill_details,
+                "fill_details_complete": state["fill_details_complete"],
             })
             position.runtime.remaining_quantity = new_remaining
             position.quantity = new_remaining
@@ -426,7 +512,7 @@ class PortfolioEngine:
             position.runtime.last_update = datetime.now(timezone.utc)
 
             self.snapshot.balance = new_balance
-            self.snapshot.realized_profit += net_profit
+            self.snapshot.realized_profit = new_snapshot_realized_profit
             self._validate_and_clean_balance()
 
             if new_remaining == 0.0:
@@ -477,6 +563,9 @@ class PortfolioEngine:
         position = self.positions.get(symbol)
         if position is None:
             return None
+        if self._legacy_partial_history_missing(position):
+            position.runtime.metadata["accounting_reconciliation_required"] = "LEGACY_PARTIAL_HISTORY_MISSING"
+            return None
 
         state = self._accounting_state(position)
         remaining_quantity = float(position.runtime.remaining_quantity)
@@ -509,6 +598,17 @@ class PortfolioEngine:
             tranche_net_profit = final_gross_profit - final_entry_fee - final_exit_fee
             new_balance = float(self.snapshot.balance) + final_returned_cash - final_exit_fee
 
+        if _already_fully_exited:
+            fill_details = list(state["fill_details"])
+            fill_details_complete = state["fill_details_complete"]
+        else:
+            final_fill = self._fill_detail(
+                final_quantity, exit_price, final_gross_profit,
+                final_entry_fee, final_exit_fee, tranche_net_profit,
+            )
+            fill_details = [*state["fill_details"], final_fill]
+            fill_details_complete = state["fill_details_complete"]
+
         total_gross_profit = state["realized_gross_profit"] + final_gross_profit
         total_entry_fees = state["realized_entry_fees"] + final_entry_fee
         total_exit_fees = state["realized_exit_fees"] + final_exit_fee
@@ -523,6 +623,36 @@ class PortfolioEngine:
         if new_balance < -EPSILON:
             raise RuntimeError("Final close would create a negative cash balance.")
 
+        try:
+            current_snapshot_realized = float(self.snapshot.realized_profit)
+            new_snapshot_realized_profit = (
+                current_snapshot_realized if _already_fully_exited
+                else current_snapshot_realized + tranche_net_profit
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError("Portfolio realized PnL state is invalid.") from exc
+        if not math.isfinite(current_snapshot_realized) or not math.isfinite(new_snapshot_realized_profit):
+            raise RuntimeError("Final-close realized PnL would become non-finite.")
+
+        weighted_exit_price = exit_price
+        if fill_details_complete:
+            try:
+                filled_quantity = math.fsum(float(fill["quantity"]) for fill in fill_details)
+                weighted_exit_price = (
+                    math.fsum(float(fill["quantity"]) * float(fill["price"]) for fill in fill_details)
+                    / state["initial_quantity"]
+                )
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError("Final-close fill history cannot be reconciled.") from exc
+            if (
+                not math.isfinite(filled_quantity)
+                or not math.isfinite(weighted_exit_price)
+                or not math.isclose(
+                    filled_quantity, state["initial_quantity"], rel_tol=1e-9, abs_tol=1e-8
+                )
+            ):
+                raise RuntimeError("Final-close fill quantities do not reconcile with the initial position.")
+
         # Construct/validate the ledger record before removing the live position.
         from core.models import ClosedTrade
         closed_trade = ClosedTrade(
@@ -530,7 +660,7 @@ class PortfolioEngine:
             entry_time=position.entry_time,
             exit_time=datetime.now(timezone.utc),
             entry_price=float(position.entry_price),
-            exit_price=exit_price,
+            exit_price=weighted_exit_price,
             quantity=state["initial_quantity"],
             gross_profit=total_gross_profit,
             fees=total_final_fees,
@@ -538,11 +668,13 @@ class PortfolioEngine:
             exit_reason=exit_reason,
             strategy_version=strategy_version,
             run_id=run_id,
+            fill_details=fill_details,
+            fill_details_complete=fill_details_complete,
         )
 
         if not _already_fully_exited:
             self.snapshot.balance = new_balance
-            self.snapshot.realized_profit += tranche_net_profit
+            self.snapshot.realized_profit = new_snapshot_realized_profit
             self._validate_and_clean_balance()
 
         position = self._remove_position_unlocked(symbol)
@@ -566,6 +698,8 @@ class PortfolioEngine:
             "realized_entry_fees": total_entry_fees,
             "realized_exit_fees": total_exit_fees,
             "realized_gross_profit": total_gross_profit,
+            "fill_details": fill_details,
+            "fill_details_complete": fill_details_complete,
         })
 
         position.runtime.remaining_quantity = 0.0
