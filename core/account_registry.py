@@ -39,6 +39,7 @@ class RegisteredAccount:
             raise ValueError("capital_basis must be finite and positive") from exc
         if not math.isfinite(capital_basis) or capital_basis <= 0.0:
             raise ValueError("capital_basis must be finite and positive")
+        object.__setattr__(self, "capital_basis", capital_basis)
 
     @property
     def eligible_follower(self) -> bool:
