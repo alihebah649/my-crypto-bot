@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from core.execution_models import (
     ExecutionSource,
     OrderFees,
     OrderSide,
+    OrderType,
     OrderStatus,
     RejectReason,
     SlippageInfo,
@@ -147,7 +149,6 @@ class PaperExecutionAdapter(ExecutionAdapter):
             separators=(",", ":"),
             allow_nan=False,
         ).encode("utf-8")
-        import hashlib
         return client_order_id, hashlib.sha256(encoded).hexdigest()
 
     @staticmethod
@@ -231,9 +232,7 @@ class PaperExecutionAdapter(ExecutionAdapter):
             exchange_order_id=str(payload.get("exchange_order_id") or ""),
             symbol=str(payload.get("symbol") or "").upper(),
             side=OrderSide(str(payload.get("side"))),
-            order_type=__import__("core.execution_models", fromlist=["OrderType"]).OrderType(
-                str(payload.get("order_type"))
-            ),
+            order_type=OrderType(str(payload.get("order_type"))),
             status=OrderStatus(str(payload.get("status"))),
             requested_price=(
                 None if payload.get("requested_price") is None
