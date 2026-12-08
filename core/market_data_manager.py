@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from copy import deepcopy
 import threading
 import time
 from dataclasses import dataclass
@@ -25,14 +26,19 @@ class CachePolicy:
     stale_max_age_seconds: float
 
     def __post_init__(self) -> None:
-        fresh = float(self.fresh_ttl_seconds)
-        stale = float(self.stale_max_age_seconds)
+        try:
+            fresh = float(self.fresh_ttl_seconds)
+            stale = float(self.stale_max_age_seconds)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("cache freshness windows must be finite and positive") from exc
         if not math.isfinite(fresh) or fresh <= 0:
             raise ValueError("fresh_ttl_seconds must be finite and positive")
         if not math.isfinite(stale) or stale <= 0:
             raise ValueError("stale_max_age_seconds must be finite and positive")
         if stale < fresh:
             raise ValueError("stale_max_age_seconds must be >= fresh_ttl_seconds")
+        object.__setattr__(self, "fresh_ttl_seconds", fresh)
+        object.__setattr__(self, "stale_max_age_seconds", stale)
 
 
 @dataclass(frozen=True)
@@ -45,7 +51,7 @@ class CacheSnapshot:
     def __post_init__(self) -> None:
         try:
             fetched_at = float(self.fetched_at)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("cache fetched_at must be finite") from exc
         if not math.isfinite(fetched_at) or not _contains_only_finite_numbers(self.payload):
             raise ValueError("cache timestamp and payload must contain only finite numbers")
@@ -60,9 +66,12 @@ class CacheSnapshot:
 
 
 def _contains_only_finite_numbers(value: Any) -> bool:
-    """Validate JSON-shaped cache data without accepting NaN or Infinity."""
-    if isinstance(value, float):
-        return math.isfinite(value)
+    """Validate JSON-shaped cache data without accepting NaN/Infinity/overflow."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return False
     if isinstance(value, Mapping):
         return all(
             isinstance(key, (str, int, float, bool))
@@ -78,7 +87,7 @@ def _contains_only_finite_numbers(value: Any) -> bool:
 def _validated_now(now: float | None) -> float:
     try:
         current = float(time.time() if now is None else now)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("market-data clock must be finite") from exc
     if not math.isfinite(current):
         raise ValueError("market-data clock must be finite")
@@ -108,7 +117,7 @@ class PersistentMarketDataCache:
                     continue
                 try:
                     fetched_at = float(row["fetched_at"])
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
                 payload = row.get("payload")
                 if math.isfinite(fetched_at) and _contains_only_finite_numbers(payload):
@@ -137,7 +146,7 @@ class PersistentMarketDataCache:
         with self._lock:
             self._data[str(key)] = {
                 "fetched_at": timestamp,
-                "payload": payload,
+                "payload": deepcopy(payload),
             }
             if persist:
                 self._save()
@@ -153,7 +162,7 @@ class PersistentMarketDataCache:
             if not isinstance(row, dict) or "fetched_at" not in row:
                 return None
             try:
-                return CacheSnapshot(float(row["fetched_at"]), row.get("payload"))
+                return CacheSnapshot(float(row["fetched_at"]), deepcopy(row.get("payload")))
             except (TypeError, ValueError):
                 return None
 
