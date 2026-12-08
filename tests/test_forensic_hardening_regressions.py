@@ -272,3 +272,50 @@ def test_exchange_protection_rejects_non_finite_request_and_bad_exchange_values(
         }],
         quantity=1.0, stop_price=90.0,
     ) is False
+
+def test_paper_adapter_rejects_overflow_without_mutating_account():
+    from core.execution_models import ExecutionRequest as CoreExecutionRequest
+
+    adapter = PaperExecutionAdapter(initial_cash=1e308, fee_rate=0.001)
+    adapter.set_market_price("BTCUSDT", 1e308)
+    before = adapter.export_snapshot()
+    result = adapter.execute(CoreExecutionRequest(
+        symbol="BTCUSDT", side=OrderSide.BUY, quantity=2.0,
+    ))
+    assert result.status.name == "REJECTED"
+    assert adapter.export_snapshot() == before
+
+
+def test_position_calculator_rejects_non_finite_fee_rates():
+    with pytest.raises(ValueError, match="finite"):
+        PositionCalculator(entry_fee_rate=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        PositionCalculator(exit_fee_rate=float("inf"))
+
+
+def test_partial_close_rejects_exchange_overfill_without_mutating_position():
+    position = Position(
+        position_id="POS-OVERFILL-1", symbol="BTCUSDT",
+        side=PositionSide.LONG, status=PositionStatus.OPEN,
+        quantity=1.0, entry_price=100.0, current_price=100.0,
+        stop_loss=90.0, take_profit=None,
+    )
+    repository = PositionRepository()
+    repository.add(position)
+    gateway = _QueueExecutionGateway([
+        _close_outcome(1.5, 95.0, 0.0, ExecutionOutcome.SUCCESS),
+    ])
+    controller = PositionController(None, repository, gateway)
+    decision = PositionExitDecision(
+        should_exit=True, reason=PositionExitReason.STOP_LOSS,
+        exit_price=90.0, message="test overfill",
+    )
+    result = controller.execute_exit_decision(
+        position.position_id, decision,
+        PositionCalculator(entry_fee_rate=0.001, exit_fee_rate=0.001),
+    )
+    assert result is None
+    unchanged = repository.get(position.position_id)
+    assert unchanged.status is PositionStatus.OPEN
+    assert unchanged.quantity == pytest.approx(1.0)
+    assert unchanged.gross_pnl == pytest.approx(0.0)
