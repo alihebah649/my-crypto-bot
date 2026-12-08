@@ -75,8 +75,14 @@ class ShadowMarketState:
             normalized[name] = value
         if normalized["price"] <= 0 or normalized["bid"] <= 0 or normalized["ask"] <= 0:
             raise ValueError("market price, bid and ask must be positive")
-        if normalized["spread_percent"] < 0 or normalized["atr"] < 0 or normalized["volume_usdt"] < 0:
-            raise ValueError("spread, ATR and volume must be non-negative")
+        if normalized["bid"] > normalized["ask"]:
+            raise ValueError("market bid must not exceed ask")
+        if (
+            normalized["spread_percent"] < 0 or normalized["atr"] < 0
+            or normalized["volume_usdt"] < 0 or normalized["volatility"] < 0
+            or normalized["ema100"] < 0
+        ):
+            raise ValueError("spread, ATR, volume, volatility and EMA must be non-negative")
         with self._lock:
             self.price[symbol] = normalized["price"]
             self.bid[symbol] = normalized["bid"]
