@@ -165,8 +165,12 @@ class FollowerAccount:
     enabled: bool = True
 
     def __post_init__(self) -> None:
-        if not str(self.connection_id).strip():
-            raise ValueError("connection_id must not be empty")
+        if not isinstance(self.connection_id, str) or not self.connection_id.strip():
+            raise ValueError("connection_id must be a non-empty string")
+        if not isinstance(self.enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        if isinstance(self.capital_basis, bool):
+            raise ValueError("capital_basis must be finite and positive")
         try:
             capital_basis = float(self.capital_basis)
         except (TypeError, ValueError, OverflowError) as exc:
