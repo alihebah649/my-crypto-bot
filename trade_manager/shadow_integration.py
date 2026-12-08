@@ -364,6 +364,7 @@ class ShadowTradeManagerRuntime:
         self._paper_state_fingerprint_value: Optional[str] = None
         self._paper_state_last_save_at = 0.0
         self._paper_state_transient_dirty = False
+        self._paper_state_position_signatures: Dict[str, tuple[str, str]] = {}
         self._paper_state_repository_hooks_installed = False
         self.last_paper_state_reconciliation: Dict[str, Any] = {
             "schema_version": 1,
@@ -489,6 +490,7 @@ class ShadowTradeManagerRuntime:
             self._paper_state_persistence_error = None
             self._paper_state_last_save_at = time.time()
             self._paper_state_transient_dirty = False
+            self._refresh_paper_state_position_signatures()
             self.reconcile_paper_state()
             return True
 
@@ -505,8 +507,42 @@ class ShadowTradeManagerRuntime:
         self._paper_state_persistence_error = None
         self._paper_state_last_save_at = time.time()
         self._paper_state_transient_dirty = False
+        self._refresh_paper_state_position_signatures()
         self.reconcile_paper_state()
         return True
+
+    @staticmethod
+    def _paper_projection_fingerprint(payload: Any) -> str:
+        canonical = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+            default=lambda value: (
+                f"{type(value).__name__}:{value.name}"
+                if hasattr(value, "name") else str(value)
+            ),
+            allow_nan=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _refresh_paper_state_position_signatures(self) -> None:
+        get_all = getattr(self.repository, "get_all", None)
+        if not callable(get_all):
+            self._paper_state_position_signatures = {}
+            return
+        signatures: Dict[str, tuple[str, str]] = {}
+        for position in get_all():
+            position_id = str(getattr(position, "position_id", "") or "")
+            if not position_id:
+                continue
+            stable = self._paper_position_stable_projection(position)
+            high_water = self._paper_position_high_water_projection(position)
+            signatures[position_id] = (
+                self._paper_projection_fingerprint(stable),
+                self._paper_projection_fingerprint(high_water),
+            )
+        self._paper_state_position_signatures = signatures
 
     @staticmethod
     def _paper_position_stable_projection(position: Position | None) -> dict[str, Any] | None:
@@ -574,16 +610,21 @@ class ShadowTradeManagerRuntime:
 
             if method_name == "update":
                 def persist_after_update(position: Position, _original=original):
-                    previous = self.repository.get(position.position_id)
-                    previous_stable = self._paper_position_stable_projection(previous)
-                    next_stable = self._paper_position_stable_projection(position)
-                    previous_high_water = self._paper_position_high_water_projection(previous)
-                    next_high_water = self._paper_position_high_water_projection(position)
-                    result = _original(position)
-                    critical_change = (
-                        previous is None or previous_stable != next_stable
+                    # PositionRepository returns mutable Position instances.
+                    # Comparing repository.get() here is too late: the caller
+                    # often mutates that same object before update(). Compare
+                    # against the last successfully persisted signature.
+                    position_id = str(getattr(position, "position_id", "") or "")
+                    previous = self._paper_state_position_signatures.get(position_id)
+                    stable = self._paper_projection_fingerprint(
+                        self._paper_position_stable_projection(position)
                     )
-                    high_water_change = previous_high_water != next_high_water
+                    high_water = self._paper_projection_fingerprint(
+                        self._paper_position_high_water_projection(position)
+                    )
+                    result = _original(position)
+                    critical_change = previous is None or previous[0] != stable
+                    high_water_change = previous is None or previous[1] != high_water
                     self._persist_paper_state_update(
                         critical_change=critical_change,
                         high_water_change=high_water_change,
