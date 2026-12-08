@@ -672,6 +672,7 @@ def test_binance_stream_rejects_present_nonfinite_ticker_and_kline_fields():
     assert feed.get_latest_kline("BTCUSDT", "5m") is None
 
 def test_binance_event_health_requires_valid_subscribed_market_data():
+    import json
     import time
 
     feed = BinanceMarketStream(["BTCUSDT"])
