@@ -608,3 +608,39 @@ def test_kline_updates_replace_the_same_open_time_instead_of_duplicating_it():
     after_next_open = feed.get_kline_history("BTCUSDT", "5m", 10)
     assert [row["open_time"] for row in after_next_open] == [1_000, 301_000]
     assert feed.get_latest_closed_kline("BTCUSDT", "5m")["open_time"] == 1_000
+
+def test_binance_stream_drops_crossed_or_non_finite_ticker_book():
+    feed = BinanceMarketStream(["BTCUSDT"])
+    feed._consume_ticker(
+        {"s": "BTCUSDT", "c": "100", "b": "101", "a": "99", "q": "1000", "P": "1"},
+        now=1_700_000_000.0,
+    )
+    assert feed.get_latest_ticker("BTCUSDT") is None
+
+    feed._consume_ticker(
+        {"s": "BTCUSDT", "c": "100", "b": "99", "a": "101", "q": "1000", "P": "1"},
+        now=1_700_000_001.0,
+    )
+    assert feed.get_latest_ticker("BTCUSDT")["lastPrice"] == 100.0
+
+
+def test_binance_relay_bootstrap_does_not_cache_bad_ticker():
+    feed = BinanceMarketStream(["BTCUSDT"])
+    snapshot = {
+        "symbols": {
+            "BTCUSDT": {
+                "ticker": {
+                    "lastPrice": "100", "bidPrice": "101", "askPrice": "99",
+                    "quoteVolume": "1000", "priceChangePercent": "1",
+                },
+                "klines": {interval: [] for interval in feed.intervals},
+            }
+        },
+    }
+    try:
+        feed.seed_from_external_relay(snapshot, now=1_700_000_000.0)
+    except Exception:
+        # The relay bootstrap may reject the invalid snapshot as a whole, but
+        # it must never publish its crossed ticker into the active cache.
+        pass
+    assert feed.get_latest_ticker("BTCUSDT") is None
