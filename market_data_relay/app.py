@@ -138,7 +138,7 @@ def _valid_upstream_market_event(payload: Any) -> bool:
     event_type = str(payload.get("e") or "")
     symbol = str(payload.get("s") or "").upper()
     if event_type == "24hrTicker":
-        if not symbol or not _valid_ticker({
+        if symbol not in SYMBOLS or not _valid_ticker({
             "symbol": symbol,
             "lastPrice": payload.get("c"),
             "bidPrice": payload.get("b"),
@@ -150,10 +150,10 @@ def _valid_upstream_market_event(payload: Any) -> bool:
         return True
     if event_type == "kline":
         kline = payload.get("k")
-        if not symbol or not isinstance(kline, Mapping):
+        if symbol not in SYMBOLS or not isinstance(kline, Mapping):
             return False
         interval = str(kline.get("i") or "")
-        if interval not in INTERVALS:
+        if interval not in INTERVALS or not isinstance(kline.get("x"), bool):
             return False
         row = {
             "open_time": kline.get("t"),
@@ -168,7 +168,11 @@ def _valid_upstream_market_event(payload: Any) -> bool:
             "taker_buy_base_volume": kline.get("V"),
             "taker_buy_quote_volume": kline.get("Q"),
         }
-        return _valid_candle(row)
+        if not _valid_candle(row):
+            return False
+        if bool(kline.get("x")) and _int(kline.get("T"), -1) >= int(time.time() * 1000):
+            return False
+        return True
     # Keep non-market/control frames forward-compatible.
     return True
 
@@ -662,6 +666,7 @@ class RelayState:
         return json.dumps(
             {"type": "snapshot", "snapshot": compact_snapshot(self.snapshot)},
             separators=(",", ":"),
+            allow_nan=False,
         )
 
     async def refresh_loop(self) -> None:
