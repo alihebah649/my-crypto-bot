@@ -11,6 +11,7 @@ must never instantiate this class with the live trading client.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Protocol
 
 
@@ -31,8 +32,18 @@ class ProtectionRequest:
     def validate(self) -> None:
         if not self.symbol:
             raise ValueError("symbol is required")
-        if self.quantity <= 0:
-            raise ValueError("quantity must be positive")
+        for name, raw_value in (
+            ("quantity", self.quantity),
+            ("take_profit_price", self.take_profit_price),
+            ("stop_price", self.stop_price),
+            ("stop_limit_price", self.stop_limit_price),
+        ):
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite and positive") from exc
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
         if self.take_profit_price <= 0 or self.stop_price <= 0 or self.stop_limit_price <= 0:
             raise ValueError("protection prices must be positive")
         if not self.stop_limit_price < self.stop_price:
@@ -81,6 +92,10 @@ class BinanceSpotProtection:
         the source of truth for this check.
         """
         active = {"NEW", "PARTIALLY_FILLED", "PENDING_NEW"}
+        if quantity is not None and (not math.isfinite(float(quantity)) or float(quantity) <= 0):
+            return False
+        if stop_price is not None and (not math.isfinite(float(stop_price)) or float(stop_price) <= 0):
+            return False
         for order in orders:
             if str(order.get("side", "")).upper() != "SELL":
                 continue
@@ -90,12 +105,18 @@ class BinanceSpotProtection:
             if order_type not in {"STOP_LOSS_LIMIT", "STOP_LOSS"}:
                 continue
             if quantity is not None:
-                candidate = float(order.get("origQty", 0.0) or 0.0)
-                if candidate <= 0 or abs(candidate - quantity) > max(abs(quantity) * 1e-8, 1e-12):
+                try:
+                    candidate = float(order.get("origQty", 0.0) or 0.0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(candidate) or candidate <= 0 or abs(candidate - quantity) > max(abs(quantity) * 1e-8, 1e-12):
                     continue
             if stop_price is not None:
-                candidate = float(order.get("stopPrice", 0.0) or 0.0)
-                if candidate <= 0 or abs(candidate - stop_price) > max(abs(stop_price) * 1e-8, 1e-12):
+                try:
+                    candidate = float(order.get("stopPrice", 0.0) or 0.0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(candidate) or candidate <= 0 or abs(candidate - stop_price) > max(abs(stop_price) * 1e-8, 1e-12):
                     continue
             return True
         return False
