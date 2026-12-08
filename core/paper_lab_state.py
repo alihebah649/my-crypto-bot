@@ -90,7 +90,19 @@ class PostgresPaperLabState:
         execution_adapter.restore_snapshot(account)
         position_repository.restore_snapshot(positions)
         self._restore_compatibility_entry_contexts(position_repository)
-        self._last_state_hash = self._snapshot_hash(account, positions)
+        # Normalize newly introduced optional account fields after reading an
+        # older uncompressed row. This keeps a no-change save idempotent while
+        # retaining the original compatibility snapshot semantics.
+        normalized_account = execution_adapter.export_snapshot()
+        normalized_account["market_prices"] = {}
+        normalized_positions = position_repository.export_snapshot(
+            closed_since_epoch=time.time() - 40.0 * 24.0 * 60.0 * 60.0
+        )
+        self._compact_duplicate_entry_contexts(normalized_positions)
+        self._last_state_hash = self._snapshot_hash(
+            normalized_account,
+            normalized_positions,
+        )
         return True
 
     def save(self, execution_adapter, position_repository: PositionRepository) -> bool:
