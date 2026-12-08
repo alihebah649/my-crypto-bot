@@ -121,26 +121,38 @@ class VenueTickerPoller:
         return True
 
     def _run(self) -> None:
+        # Keep a rolling next-request deadline. Scheduling every symbol against
+        # fixed offsets from cycle_started can bunch requests together when one
+        # slow HTTP call makes several later offsets overdue.
+        next_request_at = time.monotonic()
         while not self._stop.is_set():
             cycle_started = time.monotonic()
             with self._lock:
                 symbols = self._symbols
             spacing = self.interval_seconds / max(1, len(symbols))
-            for index, symbol in enumerate(symbols):
-                target = cycle_started + index * spacing
-                wait_seconds = max(0.0, target - time.monotonic())
+            for symbol in symbols:
+                wait_seconds = max(0.0, next_request_at - time.monotonic())
                 if wait_seconds and self._stop.wait(wait_seconds):
                     return
                 if self._stop.is_set():
                     return
+                request_started = time.monotonic()
                 self._poll_symbol(symbol)
+                # Advance from the actual request start, not a stale cycle
+                # offset. A slow request delays the cycle but never compresses
+                # the remaining symbols into a burst.
+                next_request_at = request_started + spacing
 
             duration = max(0.0, time.monotonic() - cycle_started)
             with self._lock:
                 self._cycles += 1
                 self._last_cycle_seconds = round(duration, 4)
                 self._last_cycle_at = time.monotonic()
-            self._stop.wait(max(0.0, self.interval_seconds - duration))
+            next_cycle_at = cycle_started + self.interval_seconds
+            resume_at = max(next_cycle_at, next_request_at)
+            wait_seconds = max(0.0, resume_at - time.monotonic())
+            if wait_seconds and self._stop.wait(wait_seconds):
+                return
 
     def stop(self, *, join_timeout: float = 2.0) -> bool:
         self._stop.set()
