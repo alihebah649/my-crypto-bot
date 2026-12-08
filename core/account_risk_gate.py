@@ -53,6 +53,7 @@ class AccountExecutionSnapshot:
                 raise ValueError(f"{name} must be finite")
             if value < 0:
                 raise ValueError(f"{name} must not be negative")
+            object.__setattr__(self, name, value)
 
 
 @dataclass(frozen=True, slots=True)
