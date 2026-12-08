@@ -380,3 +380,52 @@ def test_binance_protection_disables_direct_order_mutations_by_default():
         protection.place_sell_protection(request)
     with pytest.raises(RuntimeError, match="disabled"):
         protection.cancel_order("BTCUSDT", "123")
+
+def test_main_correlation_provider_returns_unavailable_not_zero_for_bad_data():
+    from trade_manager.core_risk_providers import KlineCorrelationProvider as MainKlineCorrelationProvider
+    from trade_manager.core_risk_providers import CallableCorrelationProvider
+
+    repository = SimpleNamespace(
+        get_open_positions=lambda: [SimpleNamespace(symbol="ETHUSDT", status="OPEN")]
+    )
+    provider = MainKlineCorrelationProvider(
+        repository=repository,
+        candle_loader=lambda symbol: [],
+        minimum_observations=5,
+    )
+    assert provider.get_score("BTCUSDT") is None
+
+    bad_callable = CallableCorrelationProvider(loader=lambda symbol: float("nan"))
+    assert bad_callable.get_score("BTCUSDT") is None
+
+
+def test_main_correlation_provider_rejects_non_finite_candle_values():
+    from trade_manager.core_risk_providers import KlineCorrelationProvider as MainKlineCorrelationProvider
+
+    repository = SimpleNamespace(
+        get_open_positions=lambda: [SimpleNamespace(symbol="ETHUSDT", status="OPEN")]
+    )
+
+    def load(symbol):
+        return [
+            {
+                "open_time": 1000 + index * 300_000,
+                "close": float("nan") if index == 0 and symbol == "BTCUSDT" else 100.0 + index,
+            }
+            for index in range(10)
+        ]
+
+    provider = MainKlineCorrelationProvider(
+        repository=repository, candle_loader=load, minimum_observations=8
+    )
+    assert provider.get_score("BTCUSDT") is None
+
+
+def test_shadow_market_state_rejects_crossed_bid_ask_without_mutation():
+    market = ShadowMarketState()
+    with pytest.raises(ValueError, match="bid must not exceed ask"):
+        market.update(
+            "BTCUSDT", price=100.0, bid=101.0, ask=99.0,
+            spread_percent=0.02, atr=2.0, volume_usdt=1000.0, ema100=90.0,
+        )
+    assert market.price == {}
