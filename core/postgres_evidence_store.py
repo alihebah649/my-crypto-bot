@@ -13,6 +13,7 @@ import base64
 import gzip
 import hashlib
 import json
+import math
 import os
 import threading
 from typing import Any, Callable, Iterable, Mapping
@@ -57,6 +58,21 @@ class PostgresEvidenceStore:
         self._initialized = False
 
     @staticmethod
+    def _validate_finite_json(value: Any, path: str = "$") -> None:
+        """Reject NaN/Infinity before data reaches JSONB or identity hashing."""
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"{path} contains a non-finite number")
+            return
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                PostgresEvidenceStore._validate_finite_json(item, f"{path}.{key}")
+            return
+        if isinstance(value, (list, tuple, set)):
+            for index, item in enumerate(value):
+                PostgresEvidenceStore._validate_finite_json(item, f"{path}[{index}]")
+
+    @staticmethod
     def _safe(value: Any) -> Any:
         if isinstance(value, Mapping):
             return {str(k): PostgresEvidenceStore._safe(v) for k, v in value.items()}
@@ -76,6 +92,7 @@ class PostgresEvidenceStore:
                         self._safe(params),
                         ensure_ascii=False,
                         separators=(",", ":"),
+                        allow_nan=False,
                     ).encode("utf-8")
                 )
             )
@@ -150,6 +167,7 @@ class PostgresEvidenceStore:
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
+            allow_nan=False,
         )
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -157,7 +175,7 @@ class PostgresEvidenceStore:
         """Estimate the decoded JSON payload returned by one SELECT operation."""
         safe_rows = [self._safe(row) for row in payloads if isinstance(row, Mapping)]
         payload_bytes = sum(
-            len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            len(json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
             for row in safe_rows
         )
         record_postgres_read(
@@ -182,6 +200,7 @@ class PostgresEvidenceStore:
                 value,
                 ensure_ascii=False,
                 separators=(",", ":"),
+                allow_nan=False,
             ).encode("utf-8")
             if len(raw) < 256:
                 prepared[field] = value
@@ -209,7 +228,9 @@ class PostgresEvidenceStore:
                 raise ValueError(f"compressed evidence field conflicts with stored field: {field}")
             try:
                 raw = gzip.decompress(base64.b64decode(encoded, validate=True))
-                restored[field] = json.loads(raw.decode("utf-8"))
+                restored_value = json.loads(raw.decode("utf-8"))
+                PostgresEvidenceStore._validate_finite_json(restored_value, f"compressed.{field}")
+                restored[field] = restored_value
             except Exception as exc:
                 raise ValueError(
                     f"unable to restore compressed evidence field {field}: {type(exc).__name__}"
@@ -246,7 +267,15 @@ class PostgresEvidenceStore:
         position-repository snapshot) where retaining every intermediate
         version would waste the free Postgres allowance.
         """
-        prepared = self._safe(record)
+        try:
+            prepared = self._safe(record)
+            if not isinstance(prepared, Mapping):
+                raise ValueError("evidence record must be a JSON object")
+            self._validate_finite_json(prepared)
+            json.dumps(prepared, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError, OverflowError) as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return False
         with self._lock:
             for attempt in range(2):
                 try:
@@ -254,7 +283,7 @@ class PostgresEvidenceStore:
                     self._ensure_schema()
                     key = self._identity_key(prepared)
                     stored_record = self._compress_storage_record(prepared)
-                    payload_json = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":"))
+                    payload_json = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                     result = self._execute(
                         conn,
                         "upsert",
@@ -284,8 +313,17 @@ class PostgresEvidenceStore:
         return False
 
     def append_many(self, records: Iterable[Mapping[str, Any]]) -> int:
-        prepared = [self._safe(record) for record in records]
-        if not prepared:
+        try:
+            prepared = [self._safe(record) for record in records]
+            if not prepared:
+                return 0
+            for index, record in enumerate(prepared):
+                if not isinstance(record, Mapping):
+                    raise ValueError(f"evidence record {index} must be a JSON object")
+                self._validate_finite_json(record, f"$[{index}]")
+                json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError, OverflowError) as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
             return 0
         with self._lock:
             for attempt in range(2):
@@ -296,7 +334,7 @@ class PostgresEvidenceStore:
                     for record in prepared:
                         key = self._identity_key(record)
                         stored_record = self._compress_storage_record(record)
-                        payload_json = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":"))
+                        payload_json = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                         result = self._execute(
                             conn,
                             "append",
