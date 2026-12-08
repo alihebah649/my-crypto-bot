@@ -154,3 +154,41 @@ def test_bybit_stream_and_rest_publisher_reject_crossed_tickers():
         "symbol": "BTCUSDT", "lastPrice": 100,
         "bidPrice": 99, "askPrice": 101,
     }, received_at=1_700_000_001.0) is True
+
+
+def test_bybit_stream_rejects_nonfinite_ticker_volume_and_kline_turnover():
+    stream = BybitMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._consume_ticker(
+        {"data": {
+            "symbol": "BTCUSDT",
+            "lastPrice": "100",
+            "bid1Price": "99",
+            "ask1Price": "101",
+            "turnover24h": "NaN",
+            "volume24h": "10",
+            "price24hPcnt": "0.01",
+            "highPrice24h": "102",
+            "lowPrice24h": "98",
+        }},
+        now=1_700_000_000.0,
+    )
+    stream._consume_kline(
+        {
+            "topic": "kline.5.BTCUSDT",
+            "data": [{
+                "start": 1_700_000_000_000,
+                "end": 1_700_000_299_999,
+                "open": "100",
+                "high": "101",
+                "low": "99",
+                "close": "100",
+                "volume": "10",
+                "turnover": "Infinity",
+                "confirm": True,
+            }],
+        },
+        now=1_700_000_300.0,
+    )
+
+    assert stream.get_latest_ticker("BTCUSDT") is None
+    assert stream.get_latest_kline("BTCUSDT", "5m") is None
