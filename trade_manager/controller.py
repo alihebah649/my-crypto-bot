@@ -4,6 +4,7 @@ State mutation is deliberately downstream of execution. A rejected/failed
 execution never marks a Position CLOSED.
 """
 from __future__ import annotations
+import math
 import threading
 import time
 from typing import List, Optional, Tuple
@@ -32,7 +33,12 @@ class PositionController:
     def get_all_positions(self) -> List[Position]: return self.repository.get_all()
 
     def update_market_price(self, symbol: str, current_price: float) -> None:
-        if current_price<=0: raise ValueError("current_price must be positive")
+        try:
+            current_price = float(current_price)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("current_price must be a finite positive number") from exc
+        if not math.isfinite(current_price) or current_price <= 0:
+            raise ValueError("current_price must be a finite positive number")
         with self._lock:
             for position in self.repository.get_by_symbol(symbol):
                 if position.status in {PositionStatus.OPEN,PositionStatus.HOLD,PositionStatus.REVIEW_REQUIRED}:
