@@ -131,7 +131,6 @@ def test_postgres_paper_runtime_state_store_keeps_service_keys_isolated():
 
     assert first.save(main_payload) is True
     assert second.save(lab_payload) is True
-    commits_before_load = database.get("__commit_count__", 0)
     assert first.load() == main_payload
     assert second.load() == lab_payload
 
@@ -159,6 +158,21 @@ class _IsolatedConnection(_Connection):
 
     def close(self):
         self.closed = True
+
+
+
+def test_empty_runtime_state_load_commits_read_transaction():
+    database = _Database()
+    store = PostgresPaperRuntimeStateStore(
+        "postgres://secret@example.invalid/db",
+        state_key="main",
+        connect_factory=lambda _url: _Connection(database),
+    )
+
+    commits_before_load = database.commits
+    assert store.load() is None
+    # One commit creates the table; a second closes the SELECT transaction.
+    assert database.commits == commits_before_load + 2
 
 
 def test_postgres_paper_runtime_state_store_rejects_non_finite_payload():
