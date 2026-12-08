@@ -7,6 +7,7 @@ existing Binance-oriented Paper strategy code.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Iterable
 
 import requests
@@ -26,6 +27,27 @@ _INTERVAL_TO_BYBIT = {
 
 class BybitMarketDataError(RuntimeError):
     """Raised when a Bybit public market-data request is unsuccessful."""
+
+
+def _valid_ohlcv(candle: dict[str, Any]) -> bool:
+    try:
+        open_time = int(candle["open_time"])
+        close_time = int(candle["close_time"])
+        open_price = float(candle["open"])
+        high_price = float(candle["high"])
+        low_price = float(candle["low"])
+        close_price = float(candle["close"])
+        volume = float(candle["volume"])
+        return (
+            open_time >= 0 and close_time > open_time
+            and all(math.isfinite(value) and value > 0 for value in
+                    (open_price, high_price, low_price, close_price))
+            and math.isfinite(volume) and volume >= 0
+            and high_price >= max(open_price, close_price, low_price)
+            and low_price <= min(open_price, close_price, high_price)
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 @dataclass
@@ -78,7 +100,8 @@ class BybitMarketDataClient:
     @staticmethod
     def _as_float(value: Any, default: float = 0.0) -> float:
         try:
-            return float(value)
+            result = float(value)
+            return result if math.isfinite(result) else default
         except (TypeError, ValueError):
             return default
 
@@ -93,8 +116,8 @@ class BybitMarketDataClient:
         return {
             "symbol": str(item.get("symbol", "")).upper(),
             "lastPrice": last,
-            "bidPrice": bid or last,
-            "askPrice": ask or last,
+            "bidPrice": bid if bid > 0 else last,
+            "askPrice": ask if ask > 0 else last,
             "volume": volume,
             "quoteVolume": turnover,
             "priceChangePercent": price_change_fraction * 100.0,
@@ -115,7 +138,9 @@ class BybitMarketDataClient:
                 continue
             symbol = str(item.get("symbol", "")).upper()
             if symbol in wanted:
-                result[symbol] = self._normalize_ticker(item)
+                ticker = self._normalize_ticker(item)
+                if ticker["lastPrice"] > 0:
+                    result[symbol] = ticker
         return result
 
     def fetch_ticker(self, symbol: str) -> dict[str, Any]:
@@ -140,6 +165,8 @@ class BybitMarketDataClient:
         if item is None:
             raise BybitMarketDataError(f"Bybit ticker missing for {normalized_symbol}")
         ticker = self._normalize_ticker(item)
+        if ticker["lastPrice"] <= 0:
+            raise BybitMarketDataError(f"Bybit ticker price invalid for {normalized_symbol}")
         ticker["event_time"] = payload.get("time") or item.get("ts")
         return ticker
 
@@ -182,16 +209,19 @@ class BybitMarketDataClient:
         for row in reversed(rows):
             if not isinstance(row, list) or len(row) < 6:
                 continue
-            open_time = int(float(row[0]))
-            candles.append(
-                {
-                    "open_time": open_time,
-                    "open": self._as_float(row[1]),
-                    "high": self._as_float(row[2]),
-                    "low": self._as_float(row[3]),
-                    "close": self._as_float(row[4]),
-                    "volume": self._as_float(row[5]),
-                    "close_time": open_time + interval_seconds * 1000 - 1,
-                }
-            )
+            try:
+                open_time = int(float(row[0]))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            candle = {
+                "open_time": open_time,
+                "open": self._as_float(row[1]),
+                "high": self._as_float(row[2]),
+                "low": self._as_float(row[3]),
+                "close": self._as_float(row[4]),
+                "volume": self._as_float(row[5]),
+                "close_time": open_time + interval_seconds * 1000 - 1,
+            }
+            if _valid_ohlcv(candle):
+                candles.append(candle)
         return candles
