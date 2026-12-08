@@ -76,18 +76,29 @@ class PositionHistoryRepository:
                 self._load_error = f"{type(exc).__name__}: {exc}"
 
     def attach_durable_store(self, store: Any, *, allow_empty_bootstrap: bool = False) -> None:
-        """Attach the authoritative archive store, seeding it only from a known local file."""
+        """Attach a complete archive, atomically repairing it from trusted local records."""
         with self._lock:
             if self._load_error:
                 raise RuntimeError(f"LOCAL_POSITION_HISTORY_INVALID: {self._load_error}")
-            loader = getattr(store, "load_position_history", None)
+            loader = getattr(store, "load_position_history_state", None)
+            seeder = getattr(store, "seed_position_history_archive", None)
             saver = getattr(store, "save_position_history_record", None)
-            if not callable(loader) or not callable(saver):
+            if not callable(loader) or not callable(seeder) or not callable(saver):
                 raise RuntimeError("DURABLE_POSITION_HISTORY_STORE_UNSUPPORTED")
 
-            raw_records = loader()
-            if not isinstance(raw_records, list):
+            state = loader()
+            if not isinstance(state, dict):
                 raise RuntimeError("DURABLE_POSITION_HISTORY_INVALID_RESPONSE")
+            raw_records = state.get("records")
+            if not isinstance(raw_records, list):
+                raise RuntimeError("DURABLE_POSITION_HISTORY_INVALID_RECORDS")
+            archive_complete = (
+                bool(state.get("complete"))
+                and int(state.get("expected_record_count", -1))
+                == int(state.get("actual_record_count", -2))
+                == len(raw_records)
+            )
+
             durable_records: Dict[str, PositionHistoryRecord] = {}
             for item in raw_records:
                 if not isinstance(item, dict):
@@ -103,40 +114,58 @@ class PositionHistoryRepository:
                 durable_records[record.position_id] = record
 
             local_records = dict(self._records)
-            if durable_records:
-                # The database is authoritative for matching identities. A
-                # disagreement is not silently resolved because it may hide
-                # a stale or truncated archive.
-                for position_id, local_record in local_records.items():
-                    durable_record = durable_records.get(position_id)
-                    if durable_record is not None and durable_record != local_record:
-                        raise RuntimeError(
-                            f"POSITION_HISTORY_CONFLICT:{position_id}"
-                        )
-                    if durable_record is None:
-                        if not saver(asdict(local_record)):
-                            raise RuntimeError(
-                                "DURABLE_POSITION_HISTORY_SEED_FAILED:"
-                                + str(getattr(store, "last_error", None) or "unknown")
-                            )
-                        durable_records[position_id] = local_record
-            else:
-                # On Render, an absent local file plus an empty DB is an
-                # unknown/lost archive, not proof that no closed trades exist.
-                if not self._local_file_present and not allow_empty_bootstrap:
-                    raise RuntimeError("POSITION_HISTORY_ARCHIVE_ABSENT")
-                for record in local_records.values():
-                    if not saver(asdict(record)):
-                        raise RuntimeError(
-                            "DURABLE_POSITION_HISTORY_SEED_FAILED:"
-                            + str(getattr(store, "last_error", None) or "unknown")
-                        )
-                    durable_records[record.position_id] = record
+            has_trusted_local_archive = self._local_file_present
+            if not archive_complete and not has_trusted_local_archive and not allow_empty_bootstrap:
+                raise RuntimeError("DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE_OR_ABSENT")
 
-            self._records = durable_records
+            merged_records = dict(durable_records)
+            for position_id, local_record in local_records.items():
+                durable_record = merged_records.get(position_id)
+                if durable_record is not None and durable_record != local_record:
+                    raise RuntimeError(f"POSITION_HISTORY_CONFLICT:{position_id}")
+                merged_records[position_id] = local_record
+
+            # If the database manifest is absent/incomplete or the local file
+            # has additional identities, replace rows and completeness marker
+            # in one DB transaction. A crash cannot leave a partial archive
+            # advertised as complete.
+            needs_seed = (
+                not archive_complete
+                or len(merged_records) != len(durable_records)
+            )
+            if needs_seed:
+                serialized = [asdict(record) for record in merged_records.values()]
+                if not seeder(serialized):
+                    raise RuntimeError(
+                        "DURABLE_POSITION_HISTORY_SEED_FAILED:"
+                        + str(getattr(store, "last_error", None) or "unknown")
+                    )
+
+            verified_state = loader()
+            verified_records = verified_state.get("records") if isinstance(verified_state, dict) else None
+            if (
+                not isinstance(verified_records, list)
+                or not verified_state.get("complete")
+                or int(verified_state.get("expected_record_count", -1))
+                != int(verified_state.get("actual_record_count", -2))
+                or int(verified_state.get("actual_record_count", -1)) != len(merged_records)
+            ):
+                raise RuntimeError("DURABLE_POSITION_HISTORY_ARCHIVE_VERIFICATION_FAILED")
+
+            verified_by_id: Dict[str, PositionHistoryRecord] = {}
+            for item in verified_records:
+                normalized = dict(item)
+                normalized.setdefault(
+                    "entry_context",
+                    dict(normalized.get("entry_metadata", {}).get("entry_context", {})),
+                )
+                record = PositionHistoryRecord(**normalized)
+                verified_by_id[record.position_id] = record
+            if verified_by_id != merged_records:
+                raise RuntimeError("DURABLE_POSITION_HISTORY_ARCHIVE_CONTENT_MISMATCH")
+
+            self._records = verified_by_id
             self._durable_store = store
-
-
 
     def _persist(self) -> None:
         directory = os.path.dirname(self.path)
