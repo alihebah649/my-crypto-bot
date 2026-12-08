@@ -21,15 +21,26 @@ class PositionCalculationResult:
 
 class PositionCalculator:
     def __init__(self, entry_fee_rate: float = 0.001, exit_fee_rate: float = 0.001):
-        if not 0 <= entry_fee_rate < 1 or not 0 <= exit_fee_rate < 1:
-            raise ValueError("fee rates must be in [0, 1)")
-        self.entry_fee_rate = entry_fee_rate
-        self.exit_fee_rate = exit_fee_rate
+        try:
+            entry_rate = float(entry_fee_rate)
+            exit_rate = float(exit_fee_rate)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("fee rates must be finite and in [0, 1)") from exc
+        if (
+            not math.isfinite(entry_rate) or not math.isfinite(exit_rate)
+            or not 0 <= entry_rate < 1 or not 0 <= exit_rate < 1
+        ):
+            raise ValueError("fee rates must be finite and in [0, 1)")
+        self.entry_fee_rate = entry_rate
+        self.exit_fee_rate = exit_rate
 
     def calculate(self, position: Position, exit_price: float | None = None) -> PositionCalculationResult:
-        price = position.current_price if exit_price is None else exit_price
-        quantity = float(position.quantity)
-        entry_price = float(position.entry_price)
+        try:
+            price = float(position.current_price if exit_price is None else exit_price)
+            quantity = float(position.quantity)
+            entry_price = float(position.entry_price)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("position quantity and prices must be finite and positive") from exc
         if (
             not math.isfinite(price) or price <= 0
             or not math.isfinite(quantity) or quantity <= 0
@@ -59,7 +70,10 @@ class PositionCalculator:
         # Solves: sell_value*(1-exit_fee) = buy_cost*(1+entry_fee).
         if not math.isfinite(entry_price) or entry_price <= 0:
             raise ValueError("entry price must be finite and positive")
-        return entry_price * (1 + self.entry_fee_rate) / (1 - self.exit_fee_rate)
+        break_even = entry_price * (1 + self.entry_fee_rate) / (1 - self.exit_fee_rate)
+        if not math.isfinite(break_even):
+            raise ValueError("break-even calculation overflowed")
+        return break_even
 
     def break_even_price(self, position: Position) -> float:
         return self._calculate_break_even(position.entry_price)
