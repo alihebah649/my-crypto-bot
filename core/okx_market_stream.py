@@ -32,6 +32,34 @@ _INTERVAL_MS = {
 _HISTORY_LIMITS = {"5m": 300, "15m": 150, "1h": 60, "4h": 60}
 
 
+def _valid_ticker(ticker: Mapping[str, Any]) -> bool:
+    try:
+        last = float(ticker.get("lastPrice"))
+        bid = float(ticker.get("bidPrice", last))
+        ask = float(ticker.get("askPrice", last))
+        volume = float(ticker.get("volume", 0.0) or 0.0)
+        quote_volume = float(ticker.get("quoteVolume", 0.0) or 0.0)
+        high = float(ticker.get("highPrice", 0.0) or 0.0)
+        low = float(ticker.get("lowPrice", 0.0) or 0.0)
+        change = float(ticker.get("priceChangePercent", 0.0) or 0.0)
+        if not all(math.isfinite(value) for value in (
+            last, bid, ask, volume, quote_volume, high, low, change
+        )):
+            return False
+        if (
+            last <= 0 or bid <= 0 or ask <= 0 or volume < 0
+            or quote_volume < 0 or high < 0 or low < 0
+        ):
+            return False
+        if bid > ask:
+            return False
+        if high > 0 and low > 0 and high < low:
+            return False
+        return True
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
     try:
         open_time = int(candle.get("open_time"))
@@ -342,11 +370,13 @@ class OKXMarketStream:
             if not isinstance(item, Mapping):
                 continue
             last = _float(item.get("last"))
+            raw_bid = item.get("bidPx")
+            raw_ask = item.get("askPx")
             row = {
                 "symbol": symbol,
                 "lastPrice": last,
-                "bidPrice": _float(item.get("bidPx"), last) or last,
-                "askPrice": _float(item.get("askPx"), last) or last,
+                "bidPrice": last if raw_bid in (None, "") else _float(raw_bid, math.nan),
+                "askPrice": last if raw_ask in (None, "") else _float(raw_ask, math.nan),
                 "volume": _float(item.get("vol24h")),
                 "quoteVolume": _float(item.get("volCcy24h")),
                 "priceChangePercent": (
@@ -360,7 +390,7 @@ class OKXMarketStream:
                 "market_data_source": "OKX",
                 "market_data_transport": "WEBSOCKET",
             }
-            if row["lastPrice"] <= 0:
+            if not _valid_ticker(row):
                 continue
             with self._lock:
                 self._ticker_events += 1
@@ -483,11 +513,24 @@ class OKXMarketStream:
     ) -> bool:
         """Publish a normalized public ticker into the venue-local cache."""
         symbol = str(ticker.get("symbol") or "").upper()
-        if symbol not in self.symbols or _float(ticker.get("lastPrice")) <= 0.0:
+        if symbol not in self.symbols:
             return False
         row = dict(ticker)
         row["symbol"] = symbol
-        row["received_at"] = time.time() if received_at is None else float(received_at)
+        row["lastPrice"] = _float(ticker.get("lastPrice"), math.nan)
+        row["bidPrice"] = _float(ticker.get("bidPrice"), math.nan) if ticker.get("bidPrice") not in (None, "") else row["lastPrice"]
+        row["askPrice"] = _float(ticker.get("askPrice"), math.nan) if ticker.get("askPrice") not in (None, "") else row["lastPrice"]
+        for field in ("volume", "quoteVolume", "highPrice", "lowPrice", "priceChangePercent"):
+            if ticker.get(field) not in (None, ""):
+                row[field] = _float(ticker[field], math.nan)
+        if not _valid_ticker(row):
+            return False
+        try:
+            row["received_at"] = time.time() if received_at is None else float(received_at)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(row["received_at"]):
+            return False
         row["market_data_source"] = "OKX"
         row["market_data_transport"] = str(transport).upper()
         with self._lock:
