@@ -663,10 +663,34 @@ class ShadowTradeManagerRuntime:
                 }
                 mismatches.append(mismatch)
         issues.extend(mismatches)
+        state_consistent = not issues
+        durable_state_ready = (
+            self._paper_state_persistence_ready
+            if self._paper_state_store_required
+            else True
+        )
+        status = (
+            "MISMATCH"
+            if not state_consistent
+            else (
+                "DURABILITY_UNAVAILABLE"
+                if not durable_state_ready
+                else "RECONCILED"
+            )
+        )
         snapshot = {
             "schema_version": 1,
-            "status": "RECONCILED" if not issues else "MISMATCH",
-            "ready_for_entry": not issues,
+            "status": status,
+            "state_consistent": state_consistent,
+            "ready_for_entry": state_consistent and durable_state_ready,
+            "durable_state_required": self._paper_state_store_required,
+            "durable_state_backend": (
+                "NEON_POSTGRES"
+                if self._paper_state_store_required and self.paper_state_store is not None
+                else ("UNAVAILABLE" if self._paper_state_store_required else "LOCAL_FILES_ONLY")
+            ),
+            "durable_state_ready": durable_state_ready,
+            "durable_state_error": self._paper_state_persistence_error,
             "active_position_count": len(positions),
             "position_symbols": len(expected_by_symbol),
             "paper_asset_symbols": len(actual_by_symbol),
@@ -695,13 +719,28 @@ class ShadowTradeManagerRuntime:
         if isinstance(prior_v2_shadow, dict):
             trace["entry_v2_shadow"] = dict(prior_v2_shadow)
         self.last_entry_diagnostics[symbol] = trace
+        if self._paper_state_store_required:
+            if not self._paper_state_bootstrap_complete:
+                self._initialize_paper_state_store()
+            elif not self._paper_state_persistence_ready:
+                self._persist_durable_paper_state()
         paper_state = self.reconcile_paper_state()
         trace["paper_state_reconciliation"] = paper_state
         if not paper_state.get("ready_for_entry", False):
+            state_consistent = bool(paper_state.get("state_consistent", False))
+            reason = (
+                "PAPER_STATE_DURABILITY_UNAVAILABLE"
+                if state_consistent
+                else "PAPER_POSITION_ASSET_MISMATCH"
+            )
             trace.update({
-                "result": "REJECTED_PAPER_STATE_RECONCILIATION",
+                "result": (
+                    "REJECTED_PAPER_STATE_DURABILITY"
+                    if state_consistent
+                    else "REJECTED_PAPER_STATE_RECONCILIATION"
+                ),
                 "risk_gateway": "NOT_RUN",
-                "risk_reason": "PAPER_POSITION_ASSET_MISMATCH",
+                "risk_reason": reason,
                 "execution": "NOT_RUN",
                 "finished_at": time.time(),
             })
