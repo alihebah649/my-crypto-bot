@@ -68,6 +68,10 @@ class PositionCalculator:
 
     def _calculate_break_even(self, entry_price: float) -> float:
         # Solves: sell_value*(1-exit_fee) = buy_cost*(1+entry_fee).
+        try:
+            entry_price = float(entry_price)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("entry price must be finite and positive") from exc
         if not math.isfinite(entry_price) or entry_price <= 0:
             raise ValueError("entry price must be finite and positive")
         break_even = entry_price * (1 + self.entry_fee_rate) / (1 - self.exit_fee_rate)
