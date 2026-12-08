@@ -91,7 +91,8 @@ def test_postgres_paper_runtime_state_store_upserts_one_atomic_snapshot():
     )
     commits_before_load = database.commits
     assert second.load() == initial
-    assert database.commits == commits_before_load + 1
+    # A fresh store instance commits CREATE TABLE and then the SELECT read.
+    assert database.commits == commits_before_load + 2
 
     updated = {
         **initial,
