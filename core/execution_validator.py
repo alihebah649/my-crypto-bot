@@ -207,10 +207,32 @@ class ExecutionValidator:
             report.add_error("Quantity must be a finite number.")
             return
 
-        if qty <= 0:
+        if qty < 0:
+            report.add_error("Quantity must not be negative.")
+            return
+
+        if qty == 0:
+            if (
+                request.order_type == OrderType.MARKET
+                and request.side == OrderSide.BUY
+                and request.quote_quantity is not None
+            ):
+                try:
+                    quote_quantity = float(request.quote_quantity)
+                except (TypeError, ValueError, OverflowError):
+                    report.add_error("Quote quantity must be a finite positive number.")
+                    return
+                if not isfinite(quote_quantity) or quote_quantity <= 0:
+                    report.add_error("Quote quantity must be a finite positive number.")
+                    return
+                return
             report.add_error(
-                "Quantity must be greater than zero."
+                "Quantity must be positive, except for a market BUY with valid quote_quantity."
             )
+            return
+
+        if request.quote_quantity is not None:
+            report.add_error("Specify either base quantity or quote quantity, not both.")
             return
 
         if qty > self.max_quantity:
