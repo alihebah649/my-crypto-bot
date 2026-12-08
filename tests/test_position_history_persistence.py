@@ -86,6 +86,7 @@ def test_empty_local_position_history_cannot_certify_incomplete_durable_archive(
     [
         (("realized_pnl",), float("nan")),
         (("gross_pnl",), float("inf")),
+        (("take_profit",), float("nan")),
         (("metadata", "nested", "value"), float("-inf")),
         (("entry_context", "factor"), float("nan")),
     ],
