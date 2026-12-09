@@ -7,6 +7,7 @@ thresholds or any Risk/Trade Manager authority.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
 RSI_PRESSURE_THRESHOLD = 49.0
@@ -22,6 +23,14 @@ BEAR_RECLAIM_MAX_RSI = 49.0
 BEAR_NO_TARGET_NET_FLOOR = -10.0
 BEAR_NO_TARGET_STOP_MAX_PERCENT = 1.0
 BEAR_HIGH_SCORE_NO_SELLER_MIN_SCORE = 80.0
+
+
+def _finite_optional_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def selective_entry_veto(
@@ -96,13 +105,16 @@ def selective_entry_veto(
     if lane == "SWING" and failed_gate == "SWING_HIGHER_TIMEFRAMES_BEARISH":
         return "V2_SWING_HIGHER_TIMEFRAMES_BEARISH"
 
-    # Preserve the previously calibrated RSI-pressure vetoes first.
-    try:
-        rsi5m = float(strategy.get("rsi5m"))
-    except (TypeError, ValueError):
-        return None
+    # Missing optional metrics preserve the existing advisory behavior, but
+    # explicitly supplied malformed/non-finite values make this candidate
+    # unusable. Do not let NaN comparisons silently bypass a safety veto.
+    raw_rsi = strategy.get("rsi5m")
+    rsi5m = None if raw_rsi is None else _finite_optional_number(raw_rsi)
+    if raw_rsi is not None and rsi5m is None:
+        return "INVALID_ENTRY_V2_RSI_METRIC"
 
-    if rsi5m >= RSI_PRESSURE_THRESHOLD:
+    # Preserve the previously calibrated RSI-pressure vetoes.
+    if rsi5m is not None and rsi5m >= RSI_PRESSURE_THRESHOLD:
         if lane == "SCALP":
             if failed_gate == "STRUCTURAL_RECLAIM_NOT_CONFIRMED":
                 return "V2_STRUCTURAL_RECLAIM_RSI_PRESSURE"
@@ -118,14 +130,26 @@ def selective_entry_veto(
         adaptive_regime = str(adaptive.get("regime") or "").upper()
         classification = str(adaptive.get("classification") or "").upper()
         five_m_bias = str(adaptive.get("five_m_bias") or "").upper()
+        raw_volume_ratio = adaptive.get("volume_ratio_5m")
+        volume_ratio_5m = (
+            None
+            if raw_volume_ratio is None
+            else _finite_optional_number(raw_volume_ratio)
+        )
+        if raw_volume_ratio is not None and volume_ratio_5m is None:
+            return "INVALID_ENTRY_V2_VOLUME_METRIC"
+        raw_recovery_count = adaptive.get("recovery_trigger_count", 0)
         try:
-            volume_ratio_5m = float(adaptive.get("volume_ratio_5m"))
-        except (TypeError, ValueError):
-            volume_ratio_5m = None
-        try:
-            recovery_trigger_count = int(adaptive.get("recovery_trigger_count") or 0)
-        except (TypeError, ValueError):
-            recovery_trigger_count = 0
+            recovery_number = float(raw_recovery_count or 0)
+        except (TypeError, ValueError, OverflowError):
+            return "INVALID_ENTRY_V2_RECOVERY_COUNT"
+        if (
+            not math.isfinite(recovery_number)
+            or recovery_number < 0
+            or not recovery_number.is_integer()
+        ):
+            return "INVALID_ENTRY_V2_RECOVERY_COUNT"
+        recovery_trigger_count = int(recovery_number)
 
         five_m_patterns = {
             str(item).upper()
@@ -144,19 +168,25 @@ def selective_entry_veto(
             and "7C_LOWER_HIGH_STRUCTURE" in fifteen_m_patterns
         )
 
-        try:
-            mtf_net = float(strategy.get("mtf_net"))
-        except (TypeError, ValueError):
-            mtf_net = 0.0
+        raw_mtf_net = strategy.get("mtf_net")
+        mtf_net = 0.0 if raw_mtf_net is None else _finite_optional_number(raw_mtf_net)
+        if raw_mtf_net is not None and mtf_net is None:
+            return "INVALID_ENTRY_V2_MTF_METRIC"
         mtf_bias = str(strategy.get("mtf_bias") or "").upper()
-        try:
-            stop_distance_percent = float(entry_v2_shadow.get("stop_distance_percent"))
-        except (TypeError, ValueError):
-            stop_distance_percent = None
-        try:
-            scalp_score = float(strategy.get("scalp_score") or strategy.get("score") or 0.0)
-        except (TypeError, ValueError):
-            scalp_score = 0.0
+        raw_stop_distance = entry_v2_shadow.get("stop_distance_percent")
+        stop_distance_percent = (
+            None
+            if raw_stop_distance is None
+            else _finite_optional_number(raw_stop_distance)
+        )
+        if raw_stop_distance is not None and stop_distance_percent is None:
+            return "INVALID_ENTRY_V2_STOP_DISTANCE"
+        raw_scalp_score = strategy.get("scalp_score")
+        if raw_scalp_score is None:
+            raw_scalp_score = strategy.get("score")
+        scalp_score = 0.0 if raw_scalp_score is None else _finite_optional_number(raw_scalp_score)
+        if raw_scalp_score is not None and scalp_score is None:
+            return "INVALID_ENTRY_V2_SCALP_SCORE"
 
         if (
             lane == "SCALP"
@@ -186,6 +216,7 @@ def selective_entry_veto(
             and stop_distance_percent is not None
             and stop_distance_percent < BEAR_RECLAIM_STOP_MAX_PERCENT
             and scalp_score >= BEAR_RECLAIM_MIN_SCORE
+            and rsi5m is not None
             and rsi5m < BEAR_RECLAIM_MAX_RSI
             and not higher_low
         ):

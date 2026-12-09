@@ -4,10 +4,13 @@ import asyncio
 import json
 import time
 
+import pytest
+
 from market_data_relay.app import (
     CLIENT_HISTORY_LIMITS,
     RelayState,
     _snapshot_is_valid,
+    _env_seconds,
     authorized,
     compact_snapshot,
 )
@@ -138,6 +141,37 @@ def test_rest_refresh_merge_does_not_overwrite_newer_live_candle():
     assert rows[-1]["close"] == "999"
     assert rows[-1]["_relay_transport"] == "WEBSOCKET"
 
+
+
+@pytest.mark.parametrize(
+    "event_age_seconds,expected_price,expect_websocket",
+    [
+        (10.0, "99.5", True),
+        (60.0, "101.0", False),
+    ],
+)
+def test_rest_refresh_preserves_only_fresh_websocket_tickers(
+    event_age_seconds, expected_price, expect_websocket
+):
+    state = RelayState(token="t" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    old = _snapshot(rows_per_interval=5)
+    fresh = _snapshot(rows_per_interval=5)
+    symbol = SYMBOLS[0]
+    now_ms = int(time.time() * 1000)
+
+    old["symbols"][symbol]["ticker"].update({
+        "lastPrice": "99.5",
+        "_relay_transport": "WEBSOCKET",
+        "_relay_event_time_ms": now_ms - int(event_age_seconds * 1000),
+    })
+    fresh["symbols"][symbol]["ticker"]["lastPrice"] = "101.0"
+    state.snapshot = old
+
+    state._merge_rest_snapshot(fresh)
+
+    ticker = state.snapshot["symbols"][symbol]["ticker"]
+    assert ticker["lastPrice"] == expected_price
+    assert (ticker.get("_relay_transport") == "WEBSOCKET") is expect_websocket
 
 
 def test_live_candle_update_does_not_reset_rest_refresh_clock():
@@ -454,3 +488,112 @@ def test_pending_resync_is_not_cleared_while_upstream_is_still_down(monkeypatch)
 
     assert state._pending_resync is True
     assert broadcasts == []
+
+def test_snapshot_validation_rejects_non_finite_ticker_and_candle_fields():
+    import copy
+
+    cases = []
+    bad_ticker = _snapshot()
+    bad_ticker["symbols"][SYMBOLS[0]]["ticker"]["lastPrice"] = "NaN"
+    cases.append(bad_ticker)
+
+    bad_bid_ask = _snapshot()
+    bad_bid_ask["symbols"][SYMBOLS[0]]["ticker"].update({
+        "bidPrice": "101.0", "askPrice": "100.0",
+    })
+    cases.append(bad_bid_ask)
+
+    bad_close = _snapshot()
+    bad_close["symbols"][SYMBOLS[0]]["klines"]["5m"][0]["close"] = "Infinity"
+    cases.append(bad_close)
+
+    bad_ohlc = _snapshot()
+    bad_ohlc["symbols"][SYMBOLS[0]]["klines"]["5m"][0]["high"] = "98"
+    cases.append(bad_ohlc)
+
+    bad_volume = _snapshot()
+    bad_volume["symbols"][SYMBOLS[0]]["klines"]["5m"][0]["volume"] = "NaN"
+    cases.append(bad_volume)
+
+    for snapshot in cases:
+        assert _snapshot_is_valid(snapshot) is False
+        try:
+            compact_snapshot(snapshot)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("compact_snapshot accepted malformed market data")
+
+
+def test_relay_drops_invalid_ticker_and_candle_events_before_freshness_or_broadcast():
+    symbol = SYMBOLS[0]
+    state = RelayState(token="i" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    state.snapshot = _snapshot()
+    sent = []
+    state._broadcast = sent.append
+
+    bad_ticker = {
+        "stream": f"{symbol.lower()}@ticker",
+        "data": {"e": "24hrTicker", "E": int(time.time() * 1000),
+                 "s": symbol, "c": float("nan"), "b": "99", "a": "101", "q": "1000", "P": "1"},
+    }
+    asyncio.run(state.handle_upstream_message(json.dumps(bad_ticker)))
+    assert state.last_event_at is None
+    assert state._message_count == 0
+    assert sent == []
+    assert state.snapshot["symbols"][symbol]["ticker"]["lastPrice"] == "100.0"
+
+    now_ms = int(time.time() * 1000)
+    bad_candle = {
+        "stream": f"{symbol.lower()}@kline_5m",
+        "data": {"e": "kline", "E": now_ms, "s": symbol,
+                 "k": {"t": now_ms - 120000, "T": now_ms - 1, "i": "5m",
+                       "o": "100", "h": "90", "l": "99", "c": "101",
+                       "v": "1", "q": "100", "n": 1, "V": "0.5", "Q": "50", "x": True}},
+    }
+    before = list(state.snapshot["symbols"][symbol]["klines"]["5m"])
+    asyncio.run(state.handle_upstream_message(json.dumps(bad_candle)))
+    assert state._message_count == 0
+    assert len(state.snapshot["symbols"][symbol]["klines"]["5m"]) == len(before)
+    assert sent == []
+    assert state.health_payload()["invalid_market_events_total"] == 2
+
+
+def test_relay_does_not_buffer_invalid_early_websocket_events():
+    state = RelayState(token="j" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+    message = json.dumps({
+        "stream": "btcusdt@ticker",
+        "data": {"e": "24hrTicker", "s": "BTCUSDT", "c": "Infinity",
+                 "b": "99", "a": "101", "q": "100", "P": "0"},
+    })
+    asyncio.run(state.handle_upstream_message(message))
+    assert len(state._early_messages) == 0
+    assert state.last_event_at is None
+    assert state._invalid_market_event_count == 1
+
+
+def test_relay_snapshot_persistence_refuses_invalid_market_payload(tmp_path):
+    state = RelayState(token="p" * 64, snapshot_path=tmp_path / "snapshot.json")
+    state.snapshot = _snapshot()
+    state.snapshot["symbols"][SYMBOLS[0]]["ticker"]["lastPrice"] = "NaN"
+    try:
+        state._write_snapshot_atomic(state.snapshot)
+    except ValueError as exc:
+        assert "invalid market-data snapshot" in str(exc)
+    else:
+        raise AssertionError("invalid snapshot was persisted")
+    assert not (tmp_path / "snapshot.json").exists()
+
+
+@pytest.mark.parametrize("bad_value", ["NaN", "Infinity", "-Infinity", "not-a-number"])
+def test_relay_timer_environment_rejects_non_finite_values(monkeypatch, bad_value):
+    monkeypatch.setenv("RELAY_TEST_INTERVAL", bad_value)
+    with pytest.raises(ValueError, match="finite"):
+        _env_seconds("RELAY_TEST_INTERVAL", 30.0, 1.0)
+
+
+def test_relay_timer_environment_preserves_existing_minimum_clamp(monkeypatch):
+    monkeypatch.setenv("RELAY_TEST_INTERVAL", "0.25")
+    assert _env_seconds("RELAY_TEST_INTERVAL", 30.0, 1.0) == 1.0
+    monkeypatch.setenv("RELAY_TEST_INTERVAL", "15.5")
+    assert _env_seconds("RELAY_TEST_INTERVAL", 30.0, 1.0) == 15.5

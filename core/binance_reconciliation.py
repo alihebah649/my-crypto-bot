@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Iterable
 
 
@@ -10,6 +11,17 @@ class ExchangeAsset:
     symbol: str
     quantity: float
 
+    def __post_init__(self) -> None:
+        symbol = str(self.symbol or "").strip().upper()
+        try:
+            quantity = float(self.quantity)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("exchange asset quantity must be finite and non-negative") from exc
+        if not symbol or not math.isfinite(quantity) or quantity < 0:
+            raise ValueError("exchange asset symbol and finite non-negative quantity are required")
+        object.__setattr__(self, "symbol", symbol)
+        object.__setattr__(self, "quantity", quantity)
+
 
 @dataclass(frozen=True, slots=True)
 class LocalPositionView:
@@ -17,6 +29,21 @@ class LocalPositionView:
     quantity: float
     position_id: str = ""
     stop_price: float | None = None
+
+    def __post_init__(self) -> None:
+        symbol = str(self.symbol or "").strip().upper()
+        try:
+            quantity = float(self.quantity)
+            stop_price = None if self.stop_price is None else float(self.stop_price)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("local position quantities and stop price must be finite") from exc
+        if not symbol or not math.isfinite(quantity) or quantity <= 0:
+            raise ValueError("local position requires a symbol and finite positive quantity")
+        if stop_price is not None and (not math.isfinite(stop_price) or stop_price <= 0):
+            raise ValueError("stop_price must be finite and positive")
+        object.__setattr__(self, "symbol", symbol)
+        object.__setattr__(self, "quantity", quantity)
+        object.__setattr__(self, "stop_price", stop_price)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,10 +66,21 @@ class AccountLocalPositionView:
             "user_position_id",
             "symbol",
         ):
-            if not str(getattr(self, name)).strip():
+            value = str(getattr(self, name) or "").strip()
+            if not value:
                 raise ValueError(f"{name} must not be empty")
-        if float(self.quantity) <= 0.0:
-            raise ValueError("quantity must be positive")
+            object.__setattr__(self, name, value.upper() if name == "symbol" else value)
+        try:
+            quantity = float(self.quantity)
+            stop_price = None if self.stop_price is None else float(self.stop_price)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("quantity and stop_price must be finite") from exc
+        if not math.isfinite(quantity) or quantity <= 0:
+            raise ValueError("quantity must be finite and positive")
+        if stop_price is not None and (not math.isfinite(stop_price) or stop_price <= 0):
+            raise ValueError("stop_price must be finite and positive")
+        object.__setattr__(self, "quantity", quantity)
+        object.__setattr__(self, "stop_price", stop_price)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +106,16 @@ class ReconciliationResult:
         return any(i.code == "UNPROTECTED_POSITION" for i in self.issues)
 
 
+def _finite_tolerance(value: float, name: str) -> float:
+    try:
+        normalized = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be finite and non-negative") from exc
+    if not math.isfinite(normalized) or normalized < 0:
+        raise ValueError(f"{name} must be finite and non-negative")
+    return normalized
+
+
 def reconcile_account_spot_positions(
     account_id: str,
     exchange_assets: Iterable[ExchangeAsset],
@@ -88,11 +136,19 @@ def reconcile_account_spot_positions(
     scoped_account = str(account_id).strip()
     if not scoped_account:
         raise ValueError("account_id must not be empty")
+    dust_tolerance = _finite_tolerance(dust_tolerance, "dust_tolerance")
+    quantity_tolerance = _finite_tolerance(quantity_tolerance, "quantity_tolerance")
 
     exchange: dict[str, float] = {}
     for asset in exchange_assets:
         symbol = asset.symbol.upper()
-        exchange[symbol] = exchange.get(symbol, 0.0) + max(0.0, float(asset.quantity))
+        quantity = float(asset.quantity)
+        if not math.isfinite(quantity) or quantity < 0:
+            raise ValueError("exchange asset quantity must be finite and non-negative")
+        total_quantity = exchange.get(symbol, 0.0) + quantity
+        if not math.isfinite(total_quantity):
+            raise ValueError("aggregated exchange asset quantity overflowed")
+        exchange[symbol] = total_quantity
 
     local = tuple(local_positions)
     issues: list[ReconciliationIssue] = []
@@ -146,6 +202,8 @@ def reconcile_account_spot_positions(
             )
 
         expected_qty = sum(float(position.quantity) for position in positions)
+        if not math.isfinite(expected_qty):
+            raise ValueError("aggregated local position quantity overflowed")
         if exchange_qty <= dust_tolerance:
             issues.append(
                 ReconciliationIssue(
@@ -206,43 +264,58 @@ def reconcile_spot_positions(
     exist on the exchange, have matching quantity within tolerance, and have
     confirmed exchange-side protection.
     """
+    dust_tolerance = _finite_tolerance(dust_tolerance, "dust_tolerance")
+    quantity_tolerance = _finite_tolerance(quantity_tolerance, "quantity_tolerance")
     exchange: dict[str, float] = {}
     for asset in exchange_assets:
         symbol = asset.symbol.upper()
-        exchange[symbol] = exchange.get(symbol, 0.0) + max(0.0, float(asset.quantity))
+        quantity = float(asset.quantity)
+        if not math.isfinite(quantity) or quantity < 0:
+            raise ValueError("exchange asset quantity must be finite and non-negative")
+        total_quantity = exchange.get(symbol, 0.0) + quantity
+        if not math.isfinite(total_quantity):
+            raise ValueError("aggregated exchange asset quantity overflowed")
+        exchange[symbol] = total_quantity
 
-    local: dict[str, LocalPositionView] = {}
+    local_by_symbol: dict[str, list[LocalPositionView]] = {}
     for position in local_positions:
         symbol = position.symbol.upper()
-        local[symbol] = position
+        local_by_symbol.setdefault(symbol, []).append(position)
 
     issues: list[ReconciliationIssue] = []
 
     for symbol, quantity in exchange.items():
         if quantity <= dust_tolerance:
             continue
-        if symbol not in local:
+        if symbol not in local_by_symbol:
             issues.append(ReconciliationIssue(
                 "ORPHAN_POSITION",
                 symbol,
                 f"exchange quantity={quantity} has no local active position",
             ))
 
-    for symbol, position in local.items():
+    for symbol, positions in local_by_symbol.items():
         exchange_qty = exchange.get(symbol, 0.0)
+        if len(positions) > 1:
+            issues.append(ReconciliationIssue(
+                "MULTIPLE_LOCAL_POSITIONS_SAME_SYMBOL",
+                symbol,
+                f"{len(positions)} local positions share one Spot symbol; exchange quantity cannot be attributed by position identity",
+            ))
+        expected_qty = sum(float(position.quantity) for position in positions)
+        if not math.isfinite(expected_qty):
+            raise ValueError("aggregated local position quantity overflowed")
         if exchange_qty <= dust_tolerance:
             issues.append(ReconciliationIssue(
                 "LOCAL_POSITION_MISSING_ON_EXCHANGE",
                 symbol,
-                f"local quantity={position.quantity} but exchange quantity is absent",
+                f"local aggregate quantity={expected_qty} but exchange quantity is absent",
             ))
-            continue
-
-        if abs(exchange_qty - float(position.quantity)) > quantity_tolerance:
+        elif abs(exchange_qty - expected_qty) > quantity_tolerance:
             issues.append(ReconciliationIssue(
                 "EXCHANGE_QUANTITY_MISMATCH",
                 symbol,
-                f"local quantity={position.quantity} but exchange quantity={exchange_qty}",
+                f"local aggregate quantity={expected_qty} but exchange quantity={exchange_qty}",
             ))
 
         if not active_protection_by_symbol.get(symbol, False):

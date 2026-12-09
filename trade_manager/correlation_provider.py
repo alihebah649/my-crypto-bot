@@ -7,6 +7,7 @@ introduce a new threshold or strategy rule.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Callable, Iterable
 
 import pandas as pd
@@ -22,7 +23,7 @@ class KlineCorrelationProvider:
     lookback_candles: int = 200
     minimum_observations: int = 30
 
-    def get_score(self, symbol: str) -> float:
+    def get_score(self, symbol: str) -> float | None:
         target = str(symbol).upper()
         active_symbols = {
             str(position.symbol).upper()
@@ -40,26 +41,26 @@ class KlineCorrelationProvider:
 
         target_series = self._close_series(target)
         if target_series is None:
-            return 0.0
+            return None
 
         best_score = 0.0
         for other in sorted(active_symbols):
             other_series = self._close_series(other)
             if other_series is None:
-                continue
+                return None
             aligned = pd.concat(
                 [target_series.rename("target"), other_series.rename("other")],
                 axis=1,
                 join="inner",
             ).dropna()
             if len(aligned) < self.minimum_observations:
-                continue
+                return None
             returns = aligned.pct_change().dropna().tail(self.lookback_candles)
             if len(returns) < max(2, self.minimum_observations - 1):
-                continue
+                return None
             correlation = returns["target"].corr(returns["other"])
             if pd.isna(correlation):
-                continue
+                return None
             value = float(correlation)
             if abs(value) > abs(best_score):
                 best_score = value
@@ -79,7 +80,7 @@ class KlineCorrelationProvider:
                 close = float(row.get("close"))
             except (AttributeError, TypeError, ValueError):
                 continue
-            if open_time <= 0 or close <= 0:
+            if open_time <= 0 or not math.isfinite(close) or close <= 0:
                 continue
             points[open_time] = close
 

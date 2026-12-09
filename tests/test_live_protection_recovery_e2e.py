@@ -70,7 +70,7 @@ def test_protected_buy_survives_restart_and_allows_resume():
     exchange = FakeExchange()
     fund_exchange(exchange)
 
-    protection = BinanceSpotProtection(exchange)
+    protection = BinanceSpotProtection(exchange, live_orders_enabled=True)
     flow = LiveProtectionFlow(protection, live_mode=True)
     protected = flow.protect_filled_buy(buy_filled=True, request=REQUEST)
 

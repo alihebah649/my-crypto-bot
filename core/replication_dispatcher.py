@@ -125,31 +125,20 @@ class TradeReplicationDispatcher:
                     risk_rejected += 1
                     continue
 
-            record = self.ledger.register_new(
+            # The claim and transition to DISPATCHED are one atomic ledger
+            # operation. Only one concurrent worker can receive claimed=True.
+            # FAILED deliveries remain retryable; ambiguous DISPATCHED ones
+            # remain blocked until reconciliation.
+            record, claimed = self.ledger.claim_for_dispatch(
                 intent_id=instruction_for_execution.intent_id,
                 connection_id=instruction_for_execution.connection_id,
                 action=instruction_for_execution.action.value,
             )
-
-            # COMPLETED and DISPATCHED deliveries are not replayed
-            # automatically. A DISPATCHED record may represent an in-flight
-            # exchange operation after a crash, so replaying it could duplicate
-            # an order. FAILED deliveries are explicitly retryable.
-            if record.state is DeliveryState.FAILED:
-                record = self.ledger.transition(
-                    record.delivery_key,
-                    DeliveryState.NEW,
-                )
-            elif record.state is not DeliveryState.NEW:
+            if not claimed:
                 skipped_duplicates += 1
                 continue
 
             executable.append(instruction_for_execution)
-
-            self.ledger.transition(
-                record.delivery_key,
-                DeliveryState.DISPATCHED,
-            )
 
             try:
                 success = bool(executor(instruction_for_execution))

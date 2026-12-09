@@ -112,3 +112,35 @@ def test_invalid_stop_fails_closed():
     assert result.status == "INVALID_RISK_INPUT"
     assert result.target_price is None
     assert result.reward_risk is None
+
+def test_non_finite_entry_or_stop_is_invalid_risk_input():
+    for entry, stop in [
+        (float("nan"), 98.0),
+        (100.0, float("inf")),
+        (float("inf"), 98.0),
+    ]:
+        result = calculate_target_rr(
+            trade_mode="SCALP",
+            entry_price=entry,
+            stop_loss=stop,
+            candles_by_timeframe={"5m": [], "15m": [], "1h": [], "4h": []},
+        )
+        assert result.status == "INVALID_RISK_INPUT"
+        assert result.target_price is None
+
+
+def test_non_finite_pivot_high_is_never_selected_as_target():
+    candles = [
+        candle(100, 101, 99, 100),
+        candle(101, 100, 99, float("inf")),
+        candle(100, 101, 99, 101),
+        candle(101, 100, 99, 100),
+        candle(100, 100.5, 99.5, 100.8),
+    ]
+    result = calculate_target_rr(
+        trade_mode="SCALP",
+        entry_price=100.0,
+        stop_loss=98.0,
+        candles_by_timeframe={"5m": candles, "15m": [], "1h": [], "4h": []},
+    )
+    assert result.status == "NO_TARGET_ABOVE_ENTRY"

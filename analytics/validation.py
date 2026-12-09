@@ -1,11 +1,18 @@
 import json
+import math
 import numpy as np
 from typing import List, Dict
 
 class StrictValidationEngine:
     """محرك التحقق الصارم ومصنف استنزاف الأرباح (V18.8 Strict Gatekeeper)"""
     def __init__(self, latency_limit_ms: float = 10.0):
-        self.latency_limit_ms = latency_limit_ms
+        try:
+            normalized_limit = float(latency_limit_ms)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("latency_limit_ms must be finite and positive") from exc
+        if not math.isfinite(normalized_limit) or normalized_limit <= 0:
+            raise ValueError("latency_limit_ms must be finite and positive")
+        self.latency_limit_ms = normalized_limit
         self.loss_attribution_categories = [
             "SLIPPAGE", "FEES", "LOW_LIQUIDITY", "LOW_CONFIDENCE", 
             "REGIME_DRIFT", "LATENCY", "WIDE_SPREAD", "EXCHANGE_REJECTION", 
@@ -13,11 +20,30 @@ class StrictValidationEngine:
         ]
 
     def verify_operational_gate(self, audit_records: List[dict], telemetry_latencies: List[float], exceptions_count: int) -> Dict:
-        stability_pass = exceptions_count == 0
-        p99_latency = np.percentile(telemetry_latencies, 99) if telemetry_latencies else float('inf')
-        performance_pass = p99_latency <= self.latency_limit_ms
+        stability_pass = isinstance(exceptions_count, int) and exceptions_count == 0
+        valid_latencies = True
+        normalized_latencies = []
+        for raw_latency in telemetry_latencies:
+            try:
+                latency = float(raw_latency)
+            except (TypeError, ValueError, OverflowError):
+                valid_latencies = False
+                break
+            if not math.isfinite(latency) or latency < 0:
+                valid_latencies = False
+                break
+            normalized_latencies.append(latency)
+        p99_latency = (
+            float(np.percentile(normalized_latencies, 99))
+            if normalized_latencies and valid_latencies
+            else float("inf")
+        )
+        performance_pass = valid_latencies and math.isfinite(p99_latency) and p99_latency <= self.latency_limit_ms
         
         execution_compliance = True
+        if not isinstance(audit_records, list) or any(not isinstance(record, dict) for record in audit_records):
+            execution_compliance = False
+            audit_records = []
         for r in audit_records:
             if r.get("eligibility_status") == "DENY" and r.get("execution_style") != "NONE":
                 execution_compliance = False

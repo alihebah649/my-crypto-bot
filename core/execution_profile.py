@@ -27,10 +27,16 @@ class ExecutionProfile:
     live_enabled: bool = False
 
     def __post_init__(self) -> None:
-        if not str(self.profile_id).strip():
-            raise ValueError("profile_id must not be empty")
-        if not str(self.exchange).strip():
-            raise ValueError("exchange must not be empty")
+        if not isinstance(self.profile_id, str) or not self.profile_id.strip():
+            raise ValueError("profile_id must be a non-empty string")
+        if not isinstance(self.exchange, str) or not self.exchange.strip():
+            raise ValueError("exchange must be a non-empty string")
+        if not isinstance(self.account_scope, AccountScope):
+            raise ValueError("account_scope must be an AccountScope value")
+        if not isinstance(self.account_ref, str):
+            raise ValueError("account_ref must be a string")
+        if not isinstance(self.live_enabled, bool):
+            raise ValueError("live_enabled must be a boolean")
         if self.live_enabled and self.account_scope is AccountScope.PAPER:
             raise ValueError("Paper execution profile cannot enable live execution")
 

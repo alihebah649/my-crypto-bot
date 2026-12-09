@@ -1,3 +1,7 @@
+from dataclasses import asdict
+
+import pytest
+
 from trade_manager.history import PositionHistoryRecord, PositionHistoryRepository
 
 
@@ -38,3 +42,81 @@ def test_position_history_upsert_does_not_duplicate_ids(tmp_path):
     records = repo.get_all_records()
     assert len(records) == 1
     assert records[0].realized_pnl == 0.5
+
+def test_empty_local_position_history_cannot_certify_incomplete_durable_archive(tmp_path):
+    path = tmp_path / "position_history.json"
+    path.write_text("[]", encoding="utf-8")
+    repo = PositionHistoryRepository(str(path))
+    durable_record = asdict(_record())
+
+    class IncompleteStore:
+        last_error = None
+
+        def __init__(self):
+            self.seed_called = False
+
+        def load_position_history_state(self):
+            return {
+                "complete": False,
+                "expected_record_count": 1,
+                "actual_record_count": 1,
+                "records": [durable_record],
+            }
+
+        def seed_position_history_archive(self, records):
+            self.seed_called = True
+            return True
+
+        def save_position_history_record(self, record):
+            return True
+
+    store = IncompleteStore()
+
+    with pytest.raises(
+        RuntimeError,
+        match="DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE_OR_ABSENT",
+    ):
+        repo.attach_durable_store(store, allow_empty_bootstrap=False)
+
+    assert store.seed_called is False
+    assert repo.get_all_records() == []
+
+@pytest.mark.parametrize(
+    "field_path,bad_value",
+    [
+        (("realized_pnl",), float("nan")),
+        (("gross_pnl",), float("inf")),
+        (("take_profit",), float("nan")),
+        (("metadata", "nested", "value"), float("-inf")),
+        (("entry_context", "factor"), float("nan")),
+    ],
+)
+def test_position_history_rejects_non_finite_values_before_persistence(
+    tmp_path, field_path, bad_value
+):
+    path = tmp_path / "position_history.json"
+    repository = PositionHistoryRepository(str(path))
+    payload = asdict(_record())
+    target = payload
+    for key in field_path[:-1]:
+        target = target.setdefault(key, {})
+    target[field_path[-1]] = bad_value
+
+    with pytest.raises(ValueError, match="finite"):
+        PositionHistoryRecord(**payload)
+
+    assert repository.get_all_records() == []
+    assert not path.exists()
+
+
+def test_mutated_position_history_record_is_revalidated_before_upsert(tmp_path):
+    path = tmp_path / "position_history.json"
+    repository = PositionHistoryRepository(str(path))
+    record = _record()
+    record.realized_pnl = float("nan")
+
+    with pytest.raises(ValueError, match="realized_pnl must be finite"):
+        repository.add_record(record)
+
+    assert repository.get_all_records() == []
+    assert not path.exists()

@@ -11,3 +11,10 @@ def test_fingerprint_changes_when_context_changes():
     a = {"symbol": "BTCUSDT", "pnl_percent": 1.0}
     b = {"symbol": "BTCUSDT", "pnl_percent": 1.1}
     assert brain_context_fingerprint(a) != brain_context_fingerprint(b)
+
+import pytest
+
+
+def test_fingerprint_rejects_non_finite_context():
+    with pytest.raises(ValueError):
+        brain_context_fingerprint({"symbol": "BTCUSDT", "score": float("nan")})

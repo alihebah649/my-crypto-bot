@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import time
+import math
+from collections.abc import Mapping
 
 import pandas as pd
 
@@ -25,20 +27,77 @@ SCALP_PATTERN_POINTS_MAX = 20
 SCALP_STRUCTURAL_BONUS = 4
 
 
+def _finite_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _validated_candles(candles):
+    """Return normalized finite OHLCV rows, or None if any bar is malformed."""
+    if not isinstance(candles, (list, tuple)):
+        return None
+    normalized = []
+    for row in candles:
+        if not isinstance(row, Mapping):
+            return None
+        values = {}
+        for field in ("open", "high", "low", "close", "volume"):
+            number = _finite_number(row.get(field))
+            if number is None:
+                return None
+            values[field] = number
+        open_price = values["open"]
+        high_price = values["high"]
+        low_price = values["low"]
+        close_price = values["close"]
+        volume = values["volume"]
+        if (
+            open_price <= 0 or high_price <= 0 or low_price <= 0 or close_price <= 0
+            or volume < 0
+            or high_price < max(open_price, low_price, close_price)
+            or low_price > min(open_price, high_price, close_price)
+        ):
+            return None
+        normalized.append({**dict(row), **values})
+    return normalized
+
+
 def _closed_candles(candles, captured_at=None):
-    """Use the latest candle when it is closed; otherwise exclude the open candle."""
-    if not candles:
+    """Use the latest candle only with valid finite proof that it is closed."""
+    if not isinstance(candles, (list, tuple)) or not candles:
         return []
-    latest = candles[-1]
-    latest_close = latest.get("close_time") if isinstance(latest, dict) else None
+    # A WebSocket candle explicitly marked unconfirmed must never become
+    # historical evidence, even after a newer candle arrives. This handles a
+    # reconnect where the final confirm event for the previous candle was lost.
+    rows = [
+        row for row in candles
+        if not (
+            isinstance(row, Mapping)
+            and (
+                ("is_closed" in row and not isinstance(row.get("is_closed"), bool))
+                or row.get("is_closed") is False
+            )
+        )
+    ]
+    if not rows:
+        return []
+    latest = rows[-1]
+    latest_close = latest.get("close_time") if isinstance(latest, Mapping) else None
     if latest_close is not None:
-        try:
-            now_ms = float(captured_at if captured_at is not None else time.time()) * 1000.0
-            if now_ms > float(latest_close):
-                return list(candles)
-        except (TypeError, ValueError):
-            pass
-    return list(candles[:-1]) if len(candles) > 1 else []
+        now_seconds = _finite_number(captured_at if captured_at is not None else time.time())
+        close_time_ms = _finite_number(latest_close)
+        now_ms = None if now_seconds is None else now_seconds * 1000.0
+        if (
+            now_ms is None or not math.isfinite(now_ms)
+            or now_seconds <= 0 or close_time_ms is None or close_time_ms <= 0
+        ):
+            return rows[:-1] if len(rows) > 1 else []
+        if now_ms > close_time_ms:
+            return rows
+    return rows[:-1] if len(rows) > 1 else []
 
 
 def _safe_candle_timestamp_ms(candles, field):
@@ -228,6 +287,55 @@ def _scalp_structural_confirmation(candles_5m, candles_15m, mtf, *, confirmed_re
     }
 
 
+def _invalid_market_score(symbol, price, reason):
+    """Stable HOLD-shaped result for malformed market data."""
+    return {
+        "symbol": symbol,
+        "score": 0,
+        "signal": "HOLD",
+        "trade_mode": "NONE",
+        "swing_score": 0,
+        "scalp_score": 0,
+        "swing_signal": "HOLD",
+        "scalp_signal": "HOLD",
+        "scalp_gate": False,
+        "scalp_gate_reasons": [reason],
+        "scalp_confirmed_reversal": False,
+        "scalp_high_confidence_recovery": False,
+        "scalp_recovery_confirmation": False,
+        "scalp_recovery_trigger_count": 0,
+        "scalp_recovery_trigger_reasons": [],
+        "scalp_context_only": False,
+        "scalp_score_raw": 0,
+        "scalp_pre_calibration_score": 0,
+        "scalp_pre_calibration_gate": False,
+        "scalp_pre_calibration_signal": "HOLD",
+        "scalp_structural_confirmation": False,
+        "mtf_context_available": False,
+        "mtf_bias": "UNKNOWN",
+        "mtf_net": 0,
+        "mtf_weighted_bull": 0,
+        "mtf_weighted_bear": 0,
+        "mtf_timeframe_bias": {},
+        "mtf_timeframe_strength": {},
+        "seller_failure_confirmed": False,
+        "reasons": [reason],
+        "swing_reasons": [],
+        "scalp_reasons": [],
+        "price": price if price is not None and math.isfinite(price) else 0.0,
+        "ema100": 0.0,
+        "rsi": 0.0,
+        "rsi5m": 0.0,
+        "atr": 0.0,
+        "atr5m": 0.0,
+        "volume_ratio": 0.0,
+        "volume_ratio_5m": 0.0,
+        "pattern": "NEUTRAL",
+        "pattern_confirmed": False,
+        "data_status": "INVALID_MARKET_DATA",
+    }
+
+
 def score_symbol(symbol, ticker, candles_15m, candles_5m, candles_1h=None, candles_4h=None):
     """Score one symbol while preserving the original four-argument contract.
 
@@ -235,28 +343,26 @@ def score_symbol(symbol, ticker, candles_15m, candles_5m, candles_1h=None, candl
     are context only and can penalize a weak counter-trend recovery, but they
     cannot by themselves authorize an entry.
     """
-    c15 = _closed_candles(candles_15m)
-    c5 = _closed_candles(candles_5m)
-    c1h = _closed_candles(candles_1h) if candles_1h else []
-    c4h = _closed_candles(candles_4h) if candles_4h else []
-    price = float(ticker.get("lastPrice", 0))
-    if len(c15) < 100 or len(c5) < 4 or price <= 0:
-        return {
-            "symbol": symbol,
-            "score": 0,
-            "signal": "HOLD",
-            "swing_score": 0,
-            "scalp_score": 0,
-            "swing_signal": "HOLD",
-            "scalp_signal": "HOLD",
-            "trade_mode": "NONE",
-            "reasons": ["INSUFFICIENT_DATA"],
-            "price": price,
-            "ema100": 0.0,
-            "rsi": 0.0,
-            "rsi5m": 0.0,
-            "atr": 0.0,
-        }
+    if not isinstance(ticker, Mapping):
+        return _invalid_market_score(symbol, None, "INVALID_TICKER")
+    price = _finite_number(ticker.get("lastPrice", ticker.get("c")))
+    if price is None or price <= 0:
+        return _invalid_market_score(symbol, price, "INVALID_TICKER_PRICE")
+
+    c15_raw = _closed_candles(candles_15m)
+    c5_raw = _closed_candles(candles_5m)
+    c1h_raw = _closed_candles(candles_1h) if candles_1h else []
+    c4h_raw = _closed_candles(candles_4h) if candles_4h else []
+    c15 = _validated_candles(c15_raw)
+    c5 = _validated_candles(c5_raw)
+    c1h = _validated_candles(c1h_raw)
+    c4h = _validated_candles(c4h_raw)
+    if c15 is None or c5 is None or (candles_1h and c1h is None) or (candles_4h and c4h is None):
+        return _invalid_market_score(symbol, price, "INVALID_OHLCV_CANDLE")
+    if len(c15) < 100 or len(c5) < 4:
+        result = _invalid_market_score(symbol, price, "INSUFFICIENT_DATA")
+        result["data_status"] = "INSUFFICIENT_DATA"
+        return result
 
     p15 = [x["close"] for x in c15]
     p5 = [x["close"] for x in c5]
@@ -270,6 +376,15 @@ def score_symbol(symbol, ticker, candles_15m, candles_5m, candles_1h=None, candl
     v15 = _volume_ratio(c15)
     v5 = _volume_ratio(c5)
     found, name, confirmed = bullish_pattern(c5)
+
+    indicator_values = (
+        ema100, r15, r5, atr, atr5,
+        lo15, mid15, up15, lo5, mid5, up5, v15, v5,
+    )
+    if not all(_finite_number(value) is not None for value in indicator_values):
+        return _invalid_market_score(symbol, price, "INVALID_INDICATOR_OUTPUT")
+    if not all(value >= 0 for value in (atr, atr5, v15, v5)):
+        return _invalid_market_score(symbol, price, "INVALID_INDICATOR_OUTPUT")
 
     mtf = analyze_multi_timeframe_context({"5m": c5, "15m": c15, "1h": c1h, "4h": c4h})
     mtf_frames = mtf.get("frames", {})

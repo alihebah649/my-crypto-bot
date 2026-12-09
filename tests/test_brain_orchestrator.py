@@ -62,3 +62,19 @@ def test_recovery_score_is_normalized_for_brain():
     assert orchestrator._recovery_score_percent(0) == 0.0
     assert orchestrator._recovery_score_percent(3) == 50.0
     assert orchestrator._recovery_score_percent(6) == 100.0
+
+def test_orchestrator_holds_on_non_finite_position_metrics():
+    decision = BrainPositionOrchestrator().evaluate_position(
+        Position(), current_price=float("nan"), pnl_percent=-1.0
+    )
+    assert decision.action == "HOLD"
+    assert decision.reason == "INVALID_POSITION_METRICS"
+
+
+def test_orchestrator_hard_stop_remains_authoritative_with_invalid_metrics():
+    decision = BrainPositionOrchestrator().evaluate_position(
+        Position(), current_price=float("nan"), pnl_percent=float("nan"),
+        hard_stop_triggered=True,
+    )
+    assert decision.action == "SELL"
+    assert decision.authority == "HARD_EXIT"

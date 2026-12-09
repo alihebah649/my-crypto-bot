@@ -101,3 +101,29 @@ def test_overextended_entry_is_rejected_even_with_good_structure():
     )
     result = ENGINE.evaluate(scenario)
     assert result.decision == "REJECT_OVEREXTENDED"
+
+def test_non_finite_risk_metrics_are_rejected_as_unavailable():
+    scenarios = [
+        replace(
+            SCENARIOS["valid_reversal"],
+            trigger={**SCENARIOS["valid_reversal"].trigger, "volume_ratio_5m": float("nan")},
+        ),
+        replace(
+            SCENARIOS["valid_reversal"],
+            execution={**SCENARIOS["valid_reversal"].execution, "spread_percent": float("inf")},
+        ),
+        replace(
+            SCENARIOS["valid_reversal"],
+            risk={**SCENARIOS["valid_reversal"].risk, "stop_distance_percent": float("nan")},
+        ),
+        replace(
+            SCENARIOS["valid_reversal"],
+            risk={**SCENARIOS["valid_reversal"].risk, "reward_risk": float("inf")},
+        ),
+    ]
+
+    for scenario in scenarios:
+        result = ENGINE.evaluate(scenario)
+        assert result.approved is False
+        assert result.decision == "REJECT_DATA_UNAVAILABLE"
+        assert result.failed_gate == "NON_FINITE_OR_INVALID_RISK_METRIC"

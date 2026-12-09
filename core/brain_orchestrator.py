@@ -11,6 +11,7 @@ keeps the authority boundaries explicit:
 """
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Optional
 
 from core.brain_decision import BrainDecision, BrainDecisionEngine
@@ -41,7 +42,13 @@ class BrainPositionOrchestrator:
     @staticmethod
     def _recovery_score_percent(score: int) -> float:
         """RecoveryEngine uses 0..6 while BrainDecisionEngine uses 0..100."""
-        return max(0.0, min(100.0, (float(score) / 6.0) * 100.0))
+        try:
+            value = float(score)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not math.isfinite(value) or value < 0:
+            return 0.0
+        return max(0.0, min(100.0, (value / 6.0) * 100.0))
 
     def evaluate_position(
         self,
@@ -62,8 +69,13 @@ class BrainPositionOrchestrator:
         The caller supplies Exit Policy signals. An explicit EXIT is authoritative
         and is evaluated before Recovery/Brain; execution remains outside this layer.
         """
-        pnl_percent = float(pnl_percent)
         normalized_exit_signal = str(exit_signal).upper()
+        try:
+            current_price_value = float(current_price)
+            pnl_value = float(pnl_percent)
+            age_value = float(age_minutes)
+        except (TypeError, ValueError, OverflowError):
+            current_price_value = pnl_value = age_value = float("nan")
 
         # Authoritative Exit Policy is evaluated before Recovery/Brain.
         if normalized_exit_signal == "EXIT":
@@ -102,6 +114,20 @@ class BrainPositionOrchestrator:
                 brain=brain,
                 metadata={"authoritative": True},
             )
+
+        if (
+            not all(math.isfinite(value) for value in (current_price_value, pnl_value, age_value))
+            or current_price_value <= 0
+        ):
+            return PositionLifecycleDecision(
+                action="HOLD",
+                reason="INVALID_POSITION_METRICS",
+                authority="BRAIN_ADVISORY",
+                metadata={"invalid_position_metrics": True},
+            )
+        current_price = current_price_value
+        pnl_percent = pnl_value
+        age_minutes = max(0.0, age_value)
 
         # A losing position enters Recovery once it crosses the configured
         # recovery threshold. Existing recovery state is preserved by the

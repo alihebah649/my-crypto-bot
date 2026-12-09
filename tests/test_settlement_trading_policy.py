@@ -20,3 +20,10 @@ def test_disabled_has_same_position_safety_boundary():
     assert policy.allow_new_entries is False
     assert policy.manage_existing_positions is True
     assert policy.force_close_existing_positions is False
+
+def test_settlement_policy_rejects_untyped_state():
+    import pytest
+
+    with pytest.raises(ValueError, match="SettlementState"):
+        SettlementTradingPolicy("CURRENT")
+

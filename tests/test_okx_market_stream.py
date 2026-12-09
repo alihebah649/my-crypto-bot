@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from core.okx_market_stream import OKXMarketStream
 
@@ -157,3 +158,102 @@ def test_okx_rest_ticker_mode_skips_public_ticker_socket_and_keeps_candle_health
         "askPrice": 60001,
     }, transport="REST_POLL") is True
     assert stream.snapshot()["ticker_rest_updates"] == 1
+
+def test_okx_stream_and_rest_publisher_reject_crossed_tickers():
+    stream = OKXMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._consume_ticker(
+        [{
+            "last": "100", "bidPx": "101", "askPx": "99",
+            "vol24h": "10", "volCcy24h": "1000",
+            "open24h": "99", "high24h": "102", "low24h": "98",
+        }],
+        "BTCUSDT", 1_700_000_000.0, "1",
+    )
+    assert stream.get_latest_ticker("BTCUSDT") is None
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT", "lastPrice": 100,
+        "bidPrice": 101, "askPrice": 99,
+    }) is False
+
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT", "lastPrice": 100,
+        "bidPrice": 99, "askPrice": 101,
+    }, received_at=1_700_000_001.0) is True
+
+
+def test_okx_stream_rejects_nonfinite_ticker_volume_and_kline_turnover():
+    stream = OKXMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._consume_ticker(
+        [{
+            "last": "100",
+            "bidPx": "99",
+            "askPx": "101",
+            "open24h": "99",
+            "vol24h": "10",
+            "volCcy24h": "NaN",
+            "high24h": "102",
+            "low24h": "98",
+        }],
+        "BTCUSDT",
+        1_700_000_000.0,
+        "1",
+    )
+    stream._consume_kline(
+        [[
+            "300000", "100", "101", "99", "100", "10", "10",
+            "Infinity", "1",
+        ]],
+        "BTCUSDT",
+        "candle5m",
+        1_700_000_300.0,
+        "1",
+    )
+
+    assert stream.get_latest_ticker("BTCUSDT") is None
+    assert stream.get_latest_kline("BTCUSDT", "5m") is None
+
+def test_okx_event_health_requires_valid_market_data_not_control_or_error_frames():
+    stream = OKXMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._set_connection_state("public", True)
+    stream._set_connection_state("business", True)
+
+    stream._consume_message("pong")
+    stream._consume_message(json.dumps({"event": "subscribe", "code": "0"}))
+    stream._consume_message(json.dumps({
+        "event": "error", "code": "60012", "msg": "invalid request"
+    }))
+    stream._consume_message(json.dumps({
+        "arg": {"channel": "tickers", "instId": "ETH-USDT"},
+        "data": [{
+            "last": "100", "bidPx": "99", "askPx": "101",
+            "open24h": "99", "vol24h": "10", "volCcy24h": "1000",
+            "high24h": "102", "low24h": "98",
+        }],
+    }))
+    stream._consume_message(json.dumps({
+        "arg": {"channel": "tickers", "instId": "BTC-USDT"},
+        "data": [{
+            "last": "NaN", "bidPx": "99", "askPx": "101",
+            "open24h": "99", "vol24h": "10", "volCcy24h": "1000",
+            "high24h": "102", "low24h": "98",
+        }],
+    }))
+
+    before = stream.snapshot()
+    assert before["events_total"] == 0
+    assert before["last_event_age_seconds"] is None
+    assert before["event_stream_healthy"] is False
+
+    stream._consume_message(json.dumps({
+        "arg": {"channel": "tickers", "instId": "BTC-USDT"},
+        "data": [{
+            "last": "100", "bidPx": "99", "askPx": "101",
+            "open24h": "99", "vol24h": "10", "volCcy24h": "1000",
+            "high24h": "102", "low24h": "98",
+        }],
+    }))
+    after = stream.snapshot(now=time.time() + 1.0)
+    assert after["events_total"] == 1
+    assert after["last_event_age_seconds"] is not None
+    assert after["event_stream_healthy"] is True
+

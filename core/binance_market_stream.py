@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import threading
 import time
 from typing import Any, Iterable, Mapping
@@ -254,9 +255,6 @@ class BinanceMarketStream:
                 return
             event_type = str(payload.get("e") or "")
             now = time.time()
-            with self._lock:
-                self._events_total += 1
-                self._last_event_at = now
             if event_type == "24hrTicker":
                 self._consume_ticker(payload, now)
             elif event_type == "kline":
@@ -304,18 +302,19 @@ class BinanceMarketStream:
                 ticker_received_at = min(now, ticker_event_ms / 1000.0) if ticker_event_ms > 0 else 0.0
                 ticker = {
                     "symbol": symbol,
-                    "lastPrice": _float(raw_ticker.get("lastPrice", raw_ticker.get("c"))),
-                    "bidPrice": _float(raw_ticker.get("bidPrice", raw_ticker.get("b"))),
-                    "askPrice": _float(raw_ticker.get("askPrice", raw_ticker.get("a"))),
-                    "quoteVolume": _float(raw_ticker.get("quoteVolume", raw_ticker.get("q"))),
-                    "priceChangePercent": _float(raw_ticker.get("priceChangePercent", raw_ticker.get("P"))),
+                    "lastPrice": _optional_float(raw_ticker.get("lastPrice", raw_ticker.get("c")), missing_default=math.nan),
+                    "bidPrice": _optional_float(raw_ticker.get("bidPrice", raw_ticker.get("b"))),
+                    "askPrice": _optional_float(raw_ticker.get("askPrice", raw_ticker.get("a"))),
+                    "quoteVolume": _optional_float(raw_ticker.get("quoteVolume", raw_ticker.get("q"))),
+                    "priceChangePercent": _optional_float(raw_ticker.get("priceChangePercent", raw_ticker.get("P"))),
                     "event_time": ticker_event_ms,
                     "received_at": ticker_received_at,
                     "market_data_source": "BINANCE",
                     "market_data_transport": "RELAY_BOOTSTRAP",
                 }
-                with self._lock:
-                    self._latest_ticker[symbol] = ticker
+                if _valid_ticker(ticker):
+                    with self._lock:
+                        self._latest_ticker[symbol] = ticker
 
             raw_klines = item.get("klines")
             if not isinstance(raw_klines, Mapping):
@@ -335,12 +334,12 @@ class BinanceMarketStream:
                     rows.append({
                         "open_time": open_time,
                         "close_time": close_time,
-                        "open": _float(row.get("open")),
-                        "high": _float(row.get("high")),
-                        "low": _float(row.get("low")),
-                        "close": _float(row.get("close")),
-                        "volume": _float(row.get("volume")),
-                        "quote_volume": _float(row.get("quote_volume")),
+                        "open": _optional_float(row.get("open"), missing_default=math.nan),
+                        "high": _optional_float(row.get("high"), missing_default=math.nan),
+                        "low": _optional_float(row.get("low"), missing_default=math.nan),
+                        "close": _optional_float(row.get("close"), missing_default=math.nan),
+                        "volume": _optional_float(row.get("volume"), missing_default=math.nan),
+                        "quote_volume": _optional_float(row.get("quote_volume")),
                         "is_closed": True,
                         "event_time": generated_at_ms,
                         "received_at": min(now, close_time / 1000.0),
@@ -362,10 +361,17 @@ class BinanceMarketStream:
         symbol = str(payload.get("s") or "").upper()
         if symbol not in self.symbols:
             return
-        ticker = {"symbol": symbol, "lastPrice": _float(payload.get("c")), "bidPrice": _float(payload.get("b")), "askPrice": _float(payload.get("a")), "quoteVolume": _float(payload.get("q")), "priceChangePercent": _float(payload.get("P")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
+        last_price = _optional_float(payload.get("c"), missing_default=math.nan)
+        if not math.isfinite(last_price) or last_price <= 0:
+            return
+        ticker = {"symbol": symbol, "lastPrice": last_price, "bidPrice": _optional_float(payload.get("b")), "askPrice": _optional_float(payload.get("a")), "quoteVolume": _optional_float(payload.get("q")), "priceChangePercent": _optional_float(payload.get("P")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
+        if not _valid_ticker(ticker):
+            return
         with self._lock:
             self._ticker_events += 1
             self._latest_ticker[symbol] = ticker
+            self._events_total += 1
+            self._last_event_at = now
 
     def _consume_kline(self, payload: Mapping[str, Any], now: float) -> None:
         symbol = str(payload.get("s") or "").upper()
@@ -375,7 +381,9 @@ class BinanceMarketStream:
         interval = str(kline.get("i") or "")
         if interval not in self.intervals:
             return
-        candle = {"open_time": _int(kline.get("t")), "close_time": _int(kline.get("T")), "open": _float(kline.get("o")), "high": _float(kline.get("h")), "low": _float(kline.get("l")), "close": _float(kline.get("c")), "volume": _float(kline.get("v")), "quote_volume": _float(kline.get("q")), "is_closed": bool(kline.get("x")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
+        candle = {"open_time": _int(kline.get("t")), "close_time": _int(kline.get("T")), "open": _optional_float(kline.get("o"), missing_default=math.nan), "high": _optional_float(kline.get("h"), missing_default=math.nan), "low": _optional_float(kline.get("l"), missing_default=math.nan), "close": _optional_float(kline.get("c"), missing_default=math.nan), "volume": _optional_float(kline.get("v"), missing_default=math.nan), "quote_volume": _optional_float(kline.get("q")), "is_closed": bool(kline.get("x")), "event_time": payload.get("E"), "received_at": now, "market_data_source": "BINANCE", "market_data_transport": "WEBSOCKET"}
+        if not _valid_ohlcv(candle):
+            return
         with self._lock:
             self._kline_events += 1
             self._latest_kline[(symbol, interval)] = candle
@@ -384,6 +392,8 @@ class BinanceMarketStream:
             if is_closed:
                 self._closed_kline_events += 1
                 self._latest_closed_kline[(symbol, interval)] = candle
+            self._events_total += 1
+            self._last_event_at = now
         if is_closed:
             self._persist_runtime_kline_to_manager_cache(symbol, interval)
 
@@ -467,7 +477,7 @@ class BinanceMarketStream:
             if not isinstance(item, Mapping):
                 continue
             open_time = _int(item.get("open_time"))
-            if open_time <= 0:
+            if open_time <= 0 or not _valid_ohlcv(item):
                 continue
             normalized[open_time] = dict(item)
         if not normalized:
@@ -863,9 +873,64 @@ class BinanceMarketStream:
             }
 
 
+def _valid_ticker(ticker: Mapping[str, Any]) -> bool:
+    try:
+        last = float(ticker.get("lastPrice"))
+        bid = float(ticker.get("bidPrice", 0.0) or 0.0)
+        ask = float(ticker.get("askPrice", 0.0) or 0.0)
+        quote_volume = float(ticker.get("quoteVolume", 0.0) or 0.0)
+        change = float(ticker.get("priceChangePercent", 0.0) or 0.0)
+        if not all(math.isfinite(value) for value in (last, bid, ask, quote_volume, change)):
+            return False
+        if last <= 0 or bid < 0 or ask < 0 or quote_volume < 0:
+            return False
+        return not (bid > 0 and ask > 0 and bid > ask)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
+    try:
+        open_time = int(candle.get("open_time"))
+        raw_close_time = candle.get("close_time")
+        close_time = open_time if raw_close_time is None else int(raw_close_time)
+        open_price = float(candle.get("open"))
+        high_price = float(candle.get("high"))
+        low_price = float(candle.get("low"))
+        close_price = float(candle.get("close"))
+        volume = float(candle.get("volume"))
+        raw_quote_volume = candle.get("quote_volume")
+        quote_volume = 0.0 if raw_quote_volume in (None, "") else float(raw_quote_volume)
+        return (
+            open_time > 0 and close_time >= open_time
+            and all(math.isfinite(value) and value > 0 for value in
+                    (open_price, high_price, low_price, close_price))
+            and math.isfinite(volume) and volume >= 0
+            and math.isfinite(quote_volume) and quote_volume >= 0
+            and high_price >= max(open_price, close_price, low_price)
+            and low_price <= min(open_price, close_price, high_price)
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _optional_float(value: Any, *, missing_default: float = 0.0) -> float:
+    """Distinguish an absent optional field from a present malformed number."""
+    if value is None or value == "":
+        return float(missing_default)
+    if isinstance(value, bool):
+        return math.nan
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+    return result if math.isfinite(result) else math.nan
+
+
 def _float(value: Any) -> float:
     try:
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else 0.0
     except (TypeError, ValueError):
         return 0.0
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import math
 from typing import Any
 
 from binance.client import Client
@@ -109,6 +110,7 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         api_secret: str,
         *,
         testnet: bool = False,
+        live_orders_enabled: bool = False,
     ) -> None:
 
         super().__init__("BINANCE")
@@ -116,6 +118,10 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         self._api_key = api_key
         self._api_secret = api_secret
         self._testnet = testnet
+        # Connecting and reading account state is permitted for reconciliation;
+        # order mutations are disabled unless a separately reviewed live path
+        # explicitly opts in.
+        self.live_orders_enabled = bool(live_orders_enabled)
 
         self._client: Client | None = None
 
@@ -188,11 +194,13 @@ class BinanceExecutionAdapter(ExecutionAdapter):
             return 0.0
 
         try:
-            return float(value)
+            result = float(value)
+            return result if math.isfinite(result) else 0.0
 
         except (
             TypeError,
             ValueError,
+            OverflowError,
         ):
             return 0.0
 
@@ -222,8 +230,10 @@ class BinanceExecutionAdapter(ExecutionAdapter):
 
         if side == OrderSide.BUY:
             return Client.SIDE_BUY
+        if side == OrderSide.SELL:
+            return Client.SIDE_SELL
 
-        return Client.SIDE_SELL
+        raise ExchangeError(f"Unsupported order side: {side!r}")
 
     def _convert_status(
         self,
@@ -254,23 +264,57 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         request: ExecutionRequest,
     ) -> ExecutionResult:
 
+        if not self.live_orders_enabled:
+            raise ExchangeError(
+                "Binance live order submission is disabled; explicit authorization required."
+            )
+
+        try:
+            quantity = float(request.quantity)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ExchangeError("Binance order quantity must be finite and non-negative") from exc
+        if not math.isfinite(quantity) or quantity < 0:
+            raise ExchangeError("Binance order quantity must be finite and non-negative")
+
+        quote_quantity = None
+        if quantity == 0:
+            if request.side is not OrderSide.BUY or request.order_type is not OrderType.MARKET or request.quote_quantity is None:
+                raise ExchangeError("Binance order requires a positive base quantity or a market-buy quote quantity")
+            try:
+                quote_quantity = float(request.quote_quantity)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ExchangeError("Binance quote quantity must be finite and positive") from exc
+            if not math.isfinite(quote_quantity) or quote_quantity <= 0:
+                raise ExchangeError("Binance quote quantity must be finite and positive")
+        elif request.quote_quantity is not None:
+            raise ExchangeError("Specify either base quantity or quote quantity, not both")
+
+        if request.price is not None:
+            try:
+                price = float(request.price)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ExchangeError("Binance order price must be finite and positive") from exc
+            if not math.isfinite(price) or price <= 0:
+                raise ExchangeError("Binance order price must be finite and positive")
+        if request.stop_price is not None:
+            try:
+                stop_price = float(request.stop_price)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ExchangeError("Binance stop price must be finite and positive") from exc
+            if not math.isfinite(stop_price) or stop_price <= 0:
+                raise ExchangeError("Binance stop price must be finite and positive")
+
         client = self._require_client()
 
         params: dict[str, Any] = {
             "symbol": request.symbol,
             "side": self._convert_side(request.side),
-            "type": self._convert_order_type(
-                request.order_type
-            ),
+            "type": self._convert_order_type(request.order_type),
         }
-
-        if request.quantity > 0:
-            params["quantity"] = request.quantity
-
-        elif request.quote_quantity is not None:
-            params["quoteOrderQty"] = (
-                request.quote_quantity
-            )
+        if quantity > 0:
+            params["quantity"] = quantity
+        else:
+            params["quoteOrderQty"] = quote_quantity
 
         if request.order_type == OrderType.LIMIT:
 
@@ -336,6 +380,18 @@ class BinanceExecutionAdapter(ExecutionAdapter):
                     executed_qty
                 )
 
+        requested_quantity = quantity
+        if quote_quantity is not None:
+            if executed_qty > 0 and avg_price > 0:
+                requested_quantity = quote_quantity / avg_price
+                if not math.isfinite(requested_quantity) or requested_quantity <= 0:
+                    raise ExchangeError(
+                        "Binance quote-order fill cannot be converted to a finite base quantity.",
+                        request.request_id,
+                    )
+            else:
+                requested_quantity = 0.0
+
         requested_price = (
             request.price
             if request.price is not None
@@ -370,12 +426,12 @@ class BinanceExecutionAdapter(ExecutionAdapter):
                 raw.get("status", "")
             ),
             requested_price=request.price,
-            requested_quantity=request.quantity,
+            requested_quantity=requested_quantity,
             executed_price=avg_price,
             executed_quantity=executed_qty,
             remaining_quantity=max(
                 0.0,
-                request.quantity - executed_qty,
+                requested_quantity - executed_qty,
             ),
             average_price=avg_price,
             fees=OrderFees(),
@@ -393,6 +449,11 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         symbol: str,
         order_id: str,
     ) -> bool:
+
+        if not self.live_orders_enabled:
+            raise ExchangeError(
+                "Binance live order cancellation is disabled; explicit authorization required."
+            )
 
         client = self._require_client()
 

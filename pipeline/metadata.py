@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import time
 import uuid
 import platform
@@ -20,13 +21,15 @@ class StrictRunMetadata:
 
 class MetaAuditOrchestrator:
     def __init__(self, strategy_config: dict, dataset_path: str, seed: int = 42):
+        if not isinstance(strategy_config, dict):
+            raise TypeError("strategy_config must be a dictionary")
         self.config = strategy_config
         self.dataset_path = dataset_path
         self.seed = seed
         self.run_id = f"RUN_{uuid.uuid4().hex[:8].upper()}"
 
     def generate_config_hash(self) -> str:
-        config_string = json.dumps(self.config, sort_keys=True)
+        config_string = json.dumps(self.config, sort_keys=True, allow_nan=False)
         return hashlib.sha256(config_string.encode('utf-8')).hexdigest()[:12]
 
     def capture_environment_dna(self) -> dict:
@@ -55,5 +58,5 @@ class MetaAuditOrchestrator:
     def write_baseline_header(self, file_path: str = "data/decision_audit.jsonl") -> str:
         dna = self.capture_environment_dna()
         with open(file_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"METADATA_HEADER": dna}) + "\n")
+            f.write(json.dumps({"METADATA_HEADER": dna}, allow_nan=False) + "\n")
         return self.run_id

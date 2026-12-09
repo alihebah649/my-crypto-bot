@@ -58,3 +58,29 @@ def test_store_ignores_malformed_lines_without_breaking_history(tmp_path):
     store = EntryV2CaptureStore(path)
     assert store.count() == 1
     assert store.recent(1)[0]["symbol"] == "ADAUSDT"
+
+def test_store_rejects_non_finite_numbers_before_persisting(tmp_path):
+    import pytest
+
+    store = EntryV2CaptureStore(tmp_path / "captures.jsonl")
+    record = _record("ADAUSDT", approved=True)
+    record["entry_scenario"] = {"risk": {"reward_risk": float("nan")}}
+
+    with pytest.raises(ValueError, match="NaN or Infinity"):
+        store.append(record)
+
+    assert store.count() == 0
+    assert store.read_all() == []
+
+
+def test_store_skips_legacy_jsonl_rows_containing_non_finite_numbers(tmp_path):
+    path = tmp_path / "captures.jsonl"
+    path.write_text(
+        json.dumps(_record("ADAUSDT", approved=True)) + "\n"
+        + '{"symbol":"BROKEN","metric":NaN}\n',
+        encoding="utf-8",
+    )
+
+    store = EntryV2CaptureStore(path)
+    assert store.count() == 1
+    assert [row["symbol"] for row in store.read_all()] == ["ADAUSDT"]

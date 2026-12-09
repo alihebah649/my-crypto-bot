@@ -368,6 +368,11 @@ def test_monitor_only_scores_candidates_without_opening_positions_or_writing_evi
     )
     lab = runner.labs["BYBIT"]
     try:
+        # MAIN owns the new RENDER_SERVICE_ID state key. Hosted labs retain
+        # their existing venue-scoped PostgresPaperLabState and must not share it.
+        assert lab.runtime._paper_state_store_enabled is False
+        assert lab.runtime.paper_state_store is None
+        assert lab.runtime.last_paper_state_reconciliation["durable_state_required"] is False
         lab.symbols = ("BTCUSDT",)
         lab.universe_ready = True
         frames = {"5m": [{}], "15m": [{}], "1h": [{}], "4h": [{}]}
@@ -1439,6 +1444,14 @@ def test_hosted_lab_part6_sees_main_lane_caps_per_independent_account():
                 metadata={"trade_mode": "SWING"},
             ))
 
+        # Each manually seeded lifecycle record must have the matching
+        # paper-owned asset quantity, just as a successful Paper BUY would.
+        for position in lab.repository.get_open_positions():
+            lab.runtime.execution_adapter.balance.assets[position.symbol] = (
+                lab.runtime.execution_adapter.balance.assets.get(position.symbol, 0.0)
+                + position.quantity
+            )
+
         account = lab.runtime.portfolio_provider.snapshot()
         assert account.open_positions == 25
         assert account.scalp_open_positions == 15
@@ -1493,3 +1506,145 @@ def test_hosted_lab_part6_sees_main_lane_caps_per_independent_account():
         )
     finally:
         runner.close()
+
+def test_main_hosted_venue_ticker_poller_defaults_to_low_egress_interval(monkeypatch):
+    from core.hosted_paper_labs import _VenueLab
+
+    monkeypatch.delenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", raising=False)
+    monkeypatch.setenv("PAPER_HOSTED_LAB_TICKER_TRANSPORT", "REST_POLL")
+
+    class TickerStream(FakeStream):
+        def __init__(self):
+            super().__init__("BYBIT", ["BTCUSDT"])
+            self.websocket_ticker_enabled = None
+
+        def set_ticker_websocket_enabled(self, enabled):
+            self.websocket_ticker_enabled = bool(enabled)
+
+        def publish_ticker(self, ticker, *, transport):
+            return True
+
+    class TickerClient:
+        def fetch_ticker(self, symbol):
+            return {"symbol": symbol, "lastPrice": 100.0}
+
+    stream = TickerStream()
+    lab = _VenueLab(
+        venue="BYBIT",
+        stream=stream,
+        symbols=["BTCUSDT"],
+        database_url=None,
+        owns_stream=False,
+        initial_cash=1000.0,
+        fee_rate=0.001,
+        warmup_client=TickerClient(),
+        monitor_only=True,
+    )
+    try:
+        assert lab.ticker_transport == "REST_POLL"
+        assert lab._ticker_poller is not None
+        assert lab._ticker_poller.interval_seconds == 30.0
+        assert stream.websocket_ticker_enabled is False
+        assert lab._ticker_poller.snapshot()["requests"] == 0
+    finally:
+        lab.close()
+
+
+def test_main_hosted_venue_ticker_poller_preserves_explicit_interval_override(monkeypatch):
+    from core.hosted_paper_labs import _VenueLab
+
+    monkeypatch.setenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", "15")
+    monkeypatch.setenv("PAPER_HOSTED_LAB_TICKER_TRANSPORT", "REST_POLL")
+
+    class TickerStream(FakeStream):
+        def set_ticker_websocket_enabled(self, enabled):
+            self.websocket_ticker_enabled = bool(enabled)
+
+        def publish_ticker(self, ticker, *, transport):
+            return True
+
+    class TickerClient:
+        def fetch_ticker(self, symbol):
+            return {"symbol": symbol, "lastPrice": 100.0}
+
+    lab = _VenueLab(
+        venue="OKX",
+        stream=TickerStream("OKX", ["BTCUSDT"]),
+        symbols=["BTCUSDT"],
+        database_url=None,
+        owns_stream=False,
+        initial_cash=1000.0,
+        fee_rate=0.001,
+        warmup_client=TickerClient(),
+        monitor_only=True,
+    )
+    try:
+        assert lab._ticker_poller is not None
+        assert lab._ticker_poller.interval_seconds == 15.0
+    finally:
+        lab.close()
+
+def test_btc_crash_guard_uses_latest_closed_candle_when_no_open_row_exists():
+    runner = _runner(FakeDatabase())
+    lab = runner.labs["BYBIT"]
+    try:
+        now = 1_720_000_000.0
+        rows = [
+            {
+                "open_time": int((now - age - 3600.0) * 1000),
+                "close_time": int((now - age) * 1000),
+                "open": close,
+                "high": close + 1.0,
+                "low": close - 1.0,
+                "close": close,
+                "volume": 100.0,
+                "is_closed": True,
+                "received_at": now,
+            }
+            for age, close in ((180.0, 100.0), (120.0, 98.0), (60.0, 94.0))
+        ]
+        lab.stream.get_kline_history = lambda symbol, interval, limit: rows
+
+        ready, crashing, drop = lab._btc_crash_state(now)
+
+        assert ready is True
+        assert crashing is True
+        assert drop == pytest.approx(-6.0)
+    finally:
+        runner.close()
+
+
+def test_btc_crash_guard_ignores_stale_unconfirmed_rows_inside_history():
+    runner = _runner(FakeDatabase())
+    lab = runner.labs["OKX"]
+    try:
+        now = 1_720_000_000.0
+        rows = [
+            {
+                "open_time": int((now - age - 3600.0) * 1000),
+                "close_time": int((now - age) * 1000),
+                "open": close,
+                "high": close + 1.0,
+                "low": close - 1.0,
+                "close": close,
+                "volume": 100.0,
+                "is_closed": is_closed,
+                "received_at": now,
+            }
+            for age, close, is_closed in (
+                (240.0, 100.0, True),
+                (180.0, 80.0, False),
+                (120.0, 98.0, True),
+                (60.0, 97.0, True),
+            )
+        ]
+        lab.stream.get_kline_history = lambda symbol, interval, limit: rows
+
+        ready, crashing, drop = lab._btc_crash_state(now)
+
+        assert ready is True
+        assert crashing is True
+        assert drop == pytest.approx(-3.0)
+    finally:
+        runner.close()
+

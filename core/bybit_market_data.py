@@ -7,6 +7,7 @@ existing Binance-oriented Paper strategy code.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Iterable
 
 import requests
@@ -26,6 +27,29 @@ _INTERVAL_TO_BYBIT = {
 
 class BybitMarketDataError(RuntimeError):
     """Raised when a Bybit public market-data request is unsuccessful."""
+
+
+def _valid_ohlcv(candle: dict[str, Any]) -> bool:
+    try:
+        open_time = int(candle["open_time"])
+        close_time = int(candle["close_time"])
+        open_price = float(candle["open"])
+        high_price = float(candle["high"])
+        low_price = float(candle["low"])
+        close_price = float(candle["close"])
+        volume = float(candle["volume"])
+        return (
+            open_time >= 0 and close_time > open_time
+            and all(math.isfinite(value) and value > 0 for value in
+                    (open_price, high_price, low_price, close_price))
+            and math.isfinite(volume) and volume >= 0
+            and math.isfinite(float(candle.get("quote_volume", 0.0)))
+            and float(candle.get("quote_volume", 0.0)) >= 0
+            and high_price >= max(open_price, close_price, low_price)
+            and low_price <= min(open_price, close_price, high_price)
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 @dataclass
@@ -78,30 +102,66 @@ class BybitMarketDataClient:
     @staticmethod
     def _as_float(value: Any, default: float = 0.0) -> float:
         try:
-            return float(value)
-        except (TypeError, ValueError):
+            result = float(value)
+            return result if math.isfinite(result) else default
+        except (TypeError, ValueError, OverflowError):
             return default
 
     @staticmethod
+    def _strict_float(value: Any, *, missing_default: float = 0.0) -> float:
+        """Keep malformed present fields invalid instead of silently turning them into zero."""
+        if value is None or value == "":
+            return float(missing_default)
+        if isinstance(value, bool):
+            return math.nan
+        try:
+            result = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return math.nan
+        return result if math.isfinite(result) else math.nan
+
+    @staticmethod
     def _normalize_ticker(item: dict[str, Any]) -> dict[str, Any]:
-        last = BybitMarketDataClient._as_float(item.get("lastPrice"))
-        bid = BybitMarketDataClient._as_float(item.get("bid1Price"), last)
-        ask = BybitMarketDataClient._as_float(item.get("ask1Price"), last)
-        volume = BybitMarketDataClient._as_float(item.get("volume24h"))
-        turnover = BybitMarketDataClient._as_float(item.get("turnover24h"))
-        price_change_fraction = BybitMarketDataClient._as_float(item.get("price24hPcnt"))
+        last = BybitMarketDataClient._strict_float(item.get("lastPrice"), missing_default=math.nan)
+        raw_bid = item.get("bid1Price")
+        raw_ask = item.get("ask1Price")
+        bid = last if raw_bid in (None, "") else BybitMarketDataClient._strict_float(raw_bid)
+        ask = last if raw_ask in (None, "") else BybitMarketDataClient._strict_float(raw_ask)
+        volume = BybitMarketDataClient._strict_float(item.get("volume24h"))
+        turnover = BybitMarketDataClient._strict_float(item.get("turnover24h"))
+        price_change_fraction = BybitMarketDataClient._strict_float(item.get("price24hPcnt"))
         return {
             "symbol": str(item.get("symbol", "")).upper(),
             "lastPrice": last,
-            "bidPrice": bid or last,
-            "askPrice": ask or last,
+            "bidPrice": bid,
+            "askPrice": ask,
             "volume": volume,
             "quoteVolume": turnover,
             "priceChangePercent": price_change_fraction * 100.0,
-            "highPrice": BybitMarketDataClient._as_float(item.get("highPrice24h")),
-            "lowPrice": BybitMarketDataClient._as_float(item.get("lowPrice24h")),
+            "highPrice": BybitMarketDataClient._strict_float(item.get("highPrice24h")),
+            "lowPrice": BybitMarketDataClient._strict_float(item.get("lowPrice24h")),
             "market_data_source": "BYBIT",
         }
+
+    @staticmethod
+    def _valid_ticker(ticker: dict[str, Any]) -> bool:
+        try:
+            last = float(ticker["lastPrice"])
+            bid = float(ticker["bidPrice"])
+            ask = float(ticker["askPrice"])
+            values = (
+                last, bid, ask, float(ticker["volume"]), float(ticker["quoteVolume"]),
+                float(ticker["priceChangePercent"]), float(ticker["highPrice"]),
+                float(ticker["lowPrice"]),
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        return (
+            all(math.isfinite(value) for value in values)
+            and last > 0
+            and min(bid, ask, values[3], values[4], values[6], values[7]) >= 0
+            and not (bid > 0 and ask > 0 and bid > ask)
+        )
 
     def fetch_tickers(self, symbols: Iterable[str]) -> dict[str, dict[str, Any]]:
         wanted = {str(symbol).upper() for symbol in symbols}
@@ -115,7 +175,9 @@ class BybitMarketDataClient:
                 continue
             symbol = str(item.get("symbol", "")).upper()
             if symbol in wanted:
-                result[symbol] = self._normalize_ticker(item)
+                ticker = self._normalize_ticker(item)
+                if self._valid_ticker(ticker):
+                    result[symbol] = ticker
         return result
 
     def fetch_ticker(self, symbol: str) -> dict[str, Any]:
@@ -140,6 +202,8 @@ class BybitMarketDataClient:
         if item is None:
             raise BybitMarketDataError(f"Bybit ticker missing for {normalized_symbol}")
         ticker = self._normalize_ticker(item)
+        if not self._valid_ticker(ticker):
+            raise BybitMarketDataError(f"Bybit ticker contains invalid or inconsistent values for {normalized_symbol}")
         ticker["event_time"] = payload.get("time") or item.get("ts")
         return ticker
 
@@ -182,16 +246,20 @@ class BybitMarketDataClient:
         for row in reversed(rows):
             if not isinstance(row, list) or len(row) < 6:
                 continue
-            open_time = int(float(row[0]))
-            candles.append(
-                {
-                    "open_time": open_time,
-                    "open": self._as_float(row[1]),
-                    "high": self._as_float(row[2]),
-                    "low": self._as_float(row[3]),
-                    "close": self._as_float(row[4]),
-                    "volume": self._as_float(row[5]),
-                    "close_time": open_time + interval_seconds * 1000 - 1,
-                }
-            )
+            try:
+                open_time = int(float(row[0]))
+            except (TypeError, ValueError, OverflowError, IndexError):
+                continue
+            candle = {
+                "open_time": open_time,
+                "open": self._strict_float(row[1], missing_default=math.nan),
+                "high": self._strict_float(row[2], missing_default=math.nan),
+                "low": self._strict_float(row[3], missing_default=math.nan),
+                "close": self._strict_float(row[4], missing_default=math.nan),
+                "volume": self._strict_float(row[5], missing_default=math.nan),
+                "quote_volume": self._strict_float(row[6]) if len(row) > 6 else 0.0,
+                "close_time": open_time + interval_seconds * 1000 - 1,
+            }
+            if _valid_ohlcv(candle):
+                candles.append(candle)
         return candles

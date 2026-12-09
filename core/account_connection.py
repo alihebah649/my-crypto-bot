@@ -25,9 +25,9 @@ class CredentialReference:
     reference: str
 
     def __post_init__(self) -> None:
-        if not str(self.reference).strip():
-            raise ValueError("credential reference must not be empty")
-        lowered = str(self.reference).lower()
+        if not isinstance(self.reference, str) or not self.reference.strip():
+            raise ValueError("credential reference must be a non-empty string")
+        lowered = self.reference.lower()
         forbidden = ("api_key", "api_secret", "secret_key", "private_key")
         if any(token in lowered for token in forbidden):
             raise ValueError("credential reference must be opaque; do not embed secrets")
@@ -43,8 +43,14 @@ class AccountConnection:
     state: ConnectionState = ConnectionState.DISCONNECTED
 
     def __post_init__(self) -> None:
-        if not str(self.connection_id).strip():
-            raise ValueError("connection_id must not be empty")
+        if not isinstance(self.connection_id, str) or not self.connection_id.strip():
+            raise ValueError("connection_id must be a non-empty string")
+        if not isinstance(self.profile, ExecutionProfile):
+            raise ValueError("profile must be an ExecutionProfile")
+        if not isinstance(self.state, ConnectionState):
+            raise ValueError("state must be a ConnectionState value")
+        if self.credential is not None and not isinstance(self.credential, CredentialReference):
+            raise ValueError("credential must be a CredentialReference")
         if self.profile.is_paper and self.credential is not None:
             raise ValueError("Paper connection must not require exchange credentials")
         if not self.profile.is_paper and self.credential is None:

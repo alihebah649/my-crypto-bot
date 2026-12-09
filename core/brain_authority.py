@@ -7,6 +7,7 @@ Execution safety checks.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Mapping
 
 from .brain_decision import BrainDecision, BrainDecisionEngine
@@ -59,6 +60,14 @@ class GuardedBrainAuthority:
         self.entry_blocked = 0
 
     @staticmethod
+    def _finite_metric(value: Any) -> float | None:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+
+    @staticmethod
     def _lane_strategy(strategy: Mapping[str, Any], mode: str) -> dict[str, Any]:
         lane = str(mode or "NONE").upper()
         result = dict(strategy)
@@ -88,24 +97,46 @@ class GuardedBrainAuthority:
     ) -> BrainAuthorityRecord:
         lane = self._lane_strategy(strategy, trade_mode)
         symbol_view = derive_market_regime(lane)
-        score = float(lane.get("score", 0.0) or 0.0)
-        decision: BrainDecision = self.brain.decide_entry(
-            score=score,
-            signal=str(lane.get("signal", "HOLD")).upper(),
-            scalp_confirmed_reversal=bool(lane.get("scalp_confirmed_reversal", False)),
-            scalp_recovery_confirmation=bool(lane.get("scalp_recovery_confirmation", False)),
-            scalp_structural_confirmation=bool(lane.get("scalp_structural_confirmation", False)),
-            scalp_score=float(lane.get("scalp_score")) if lane.get("scalp_score") is not None else None,
-            swing_score=float(lane.get("swing_score")) if lane.get("swing_score") is not None else None,
-            trade_mode=lane.get("trade_mode", "NONE"),
-            risk_locked=risk_locked,
-            existing_position=existing_position,
-            market_regime=str(market_regime or "NEUTRAL").upper(),
-            volume_ratio_5m=float(lane.get("volume_ratio_5m")) if lane.get("volume_ratio_5m") is not None else None,
-            seller_failure_confirmed=bool(lane.get("seller_failure_confirmed", False)),
-            higher_timeframe_bearish=bool(symbol_view.higher_timeframe_bearish),
-            symbol_regime=symbol_view.regime,
+        normalized_metrics = {
+            "score": self._finite_metric(lane.get("score", 0.0) or 0.0),
+            "scalp_score": self._finite_metric(lane.get("scalp_score")) if lane.get("scalp_score") is not None else None,
+            "swing_score": self._finite_metric(lane.get("swing_score")) if lane.get("swing_score") is not None else None,
+            "volume_ratio_5m": self._finite_metric(lane.get("volume_ratio_5m")) if lane.get("volume_ratio_5m") is not None else None,
+        }
+        invalid_metric = next(
+            (name for name, value in normalized_metrics.items()
+             if (lane.get(name) is not None and value is None)),
+            None,
         )
+        score = normalized_metrics["score"]
+        if score is None:
+            invalid_metric = invalid_metric or "score"
+            score = 0.0
+        if normalized_metrics["volume_ratio_5m"] is not None and normalized_metrics["volume_ratio_5m"] < 0:
+            invalid_metric = invalid_metric or "volume_ratio_5m"
+        if invalid_metric is not None:
+            decision = BrainDecision(
+                "HOLD", 0.0, "INVALID_STRATEGY_NUMERIC_INPUT",
+                metadata={"invalid_metric": invalid_metric},
+            )
+        else:
+            decision = self.brain.decide_entry(
+                score=score,
+                signal=str(lane.get("signal", "HOLD")).upper(),
+                scalp_confirmed_reversal=bool(lane.get("scalp_confirmed_reversal", False)),
+                scalp_recovery_confirmation=bool(lane.get("scalp_recovery_confirmation", False)),
+                scalp_structural_confirmation=bool(lane.get("scalp_structural_confirmation", False)),
+                scalp_score=normalized_metrics["scalp_score"],
+                swing_score=normalized_metrics["swing_score"],
+                trade_mode=lane.get("trade_mode", "NONE"),
+                risk_locked=risk_locked,
+                existing_position=existing_position,
+                market_regime=str(market_regime or "NEUTRAL").upper(),
+                volume_ratio_5m=normalized_metrics["volume_ratio_5m"],
+                seller_failure_confirmed=bool(lane.get("seller_failure_confirmed", False)),
+                higher_timeframe_bearish=bool(symbol_view.higher_timeframe_bearish),
+                symbol_regime=symbol_view.regime,
+            )
 
         paper_trial_veto_applied = bool(
             paper_trial_seller_pressure_veto
@@ -196,23 +227,48 @@ class GuardedBrainAuthority:
         market_regime: str = "NEUTRAL",
     ) -> BrainAuthorityRecord:
         symbol_view = derive_market_regime(strategy)
-        decision = self.brain.decide_position(
-            pnl_percent=float(pnl_percent),
-            hard_stop_triggered=hard_stop_triggered,
-            take_profit_triggered=take_profit_triggered,
-            recovery_active=recovery_active,
-            recovery_score=float(recovery_score),
-            exit_signal=exit_signal,
-            age_minutes=float(age_minutes),
-            market_regime=str(market_regime or "NEUTRAL").upper(),
-            symbol_regime=symbol_view.regime,
+        pnl_value = self._finite_metric(pnl_percent)
+        recovery_value = self._finite_metric(recovery_score)
+        age_value = self._finite_metric(age_minutes)
+        strategy_score = self._finite_metric(strategy.get("score", 0.0) or 0.0)
+        invalid_metric = next(
+            (name for name, value in (
+                ("pnl_percent", pnl_value),
+                ("recovery_score", recovery_value),
+                ("age_minutes", age_value),
+                ("strategy_score", strategy_score),
+            ) if value is None),
+            None,
         )
+        invalid_metric = invalid_metric or (
+            "negative_position_metric"
+            if (recovery_value is not None and recovery_value < 0)
+            or (age_value is not None and age_value < 0)
+            else None
+        )
+        if invalid_metric is not None and not (hard_stop_triggered or take_profit_triggered):
+            decision = BrainDecision(
+                "HOLD", 0.0, "INVALID_POSITION_METRICS",
+                metadata={"invalid_metric": invalid_metric},
+            )
+        else:
+            decision = self.brain.decide_position(
+                pnl_percent=pnl_value if pnl_value is not None else 0.0,
+                hard_stop_triggered=hard_stop_triggered,
+                take_profit_triggered=take_profit_triggered,
+                recovery_active=recovery_active,
+                recovery_score=recovery_value if recovery_value is not None else 0.0,
+                exit_signal=exit_signal,
+                age_minutes=age_value if age_value is not None else 0.0,
+                market_regime=str(market_regime or "NEUTRAL").upper(),
+                symbol_regime=symbol_view.regime,
+            )
         return BrainAuthorityRecord(
             symbol=str(symbol).upper(),
             trade_mode=str(strategy.get("trade_mode", "NONE")).upper(),
             stage="POSITION_OBSERVATION",
             strategy_action=str(exit_signal or "HOLD").upper(),
-            strategy_score=float(strategy.get("score", 0.0) or 0.0),
+            strategy_score=strategy_score if strategy_score is not None else 0.0,
             brain_action=str(decision.action).upper(),
             brain_confidence=float(decision.confidence),
             brain_reason=decision.reason,
@@ -223,8 +279,9 @@ class GuardedBrainAuthority:
                 "safety_boundary": "Risk/TradeManager remain authoritative",
                 "hard_stop_triggered": bool(hard_stop_triggered),
                 "take_profit_triggered": bool(take_profit_triggered),
-                "pnl_percent": float(pnl_percent),
-                "age_minutes": float(age_minutes),
+                "pnl_percent": pnl_value if pnl_value is not None else 0.0,
+                "age_minutes": age_value if age_value is not None else 0.0,
+                "invalid_metric": invalid_metric,
                 "brain_metadata": dict(decision.metadata),
             },
         )

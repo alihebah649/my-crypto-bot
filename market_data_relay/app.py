@@ -12,6 +12,7 @@ import copy
 import hmac
 import json
 import logging
+import math
 import os
 import time
 from collections import deque
@@ -31,10 +32,23 @@ from tools.binance_market_data_relay import (
 )
 
 LOG = logging.getLogger("binance-market-data-relay")
+
+
+def _env_seconds(name: str, default: float, minimum: float) -> float:
+    raw = os.getenv(name, str(default))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number of seconds") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number of seconds")
+    return max(float(minimum), value)
+
+
 LIVE_WS_BASE = os.getenv("BINANCE_WS_BASE", "wss://stream.binance.com:9443/stream").rstrip("/")
-REST_REFRESH_AFTER_SECONDS = max(60.0, float(os.getenv("RELAY_REST_REFRESH_AFTER_SECONDS", "900")))
-EVENT_STALE_AFTER_SECONDS = max(10.0, float(os.getenv("RELAY_EVENT_STALE_AFTER_SECONDS", "45")))
-PERSIST_INTERVAL_SECONDS = max(1.0, float(os.getenv("RELAY_PERSIST_INTERVAL_SECONDS", "3")))
+REST_REFRESH_AFTER_SECONDS = _env_seconds("RELAY_REST_REFRESH_AFTER_SECONDS", 900.0, 60.0)
+EVENT_STALE_AFTER_SECONDS = _env_seconds("RELAY_EVENT_STALE_AFTER_SECONDS", 45.0, 10.0)
+PERSIST_INTERVAL_SECONDS = _env_seconds("RELAY_PERSIST_INTERVAL_SECONDS", 3.0, 1.0)
 # Preserve the full 24-hour structural-stop horizon plus a 1-hour restart buffer.
 CLIENT_HISTORY_LIMITS = {"5m": 300, "15m": 150, "1h": 60, "4h": 60}
 BOOTSTRAP_MAX_AGE_SECONDS = 10 * 365 * 24 * 60 * 60
@@ -55,6 +69,125 @@ def _int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _finite_float(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _valid_ticker(ticker: Any, symbol: str | None = None) -> bool:
+    if not isinstance(ticker, Mapping):
+        return False
+    ticker_symbol = str(ticker.get("symbol") or symbol or "").upper()
+    if symbol is not None and ticker_symbol != symbol.upper():
+        return False
+    last_price = _finite_float(ticker.get("lastPrice", ticker.get("c")))
+    if last_price is None or last_price <= 0:
+        return False
+    optional_nonnegative = (
+        "bidPrice", "askPrice", "quoteVolume", "volume", "highPrice",
+        "lowPrice", "priceChangePercent", "P",
+    )
+    normalized: dict[str, float] = {}
+    for field in optional_nonnegative:
+        if ticker.get(field) is None:
+            continue
+        value = _finite_float(ticker[field])
+        if value is None:
+            return False
+        if field != "priceChangePercent" and field != "P" and value < 0:
+            return False
+        normalized[field] = value
+    bid = normalized.get("bidPrice")
+    ask = normalized.get("askPrice")
+    if bid is not None and ask is not None and bid > 0 and ask > 0 and bid > ask:
+        return False
+    return True
+
+
+def _valid_candle(
+    row: Any,
+    *,
+    require_closed_before_ms: int | None = None,
+) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    open_time = _int(row.get("open_time"), -1)
+    close_time = _int(row.get("close_time"), -1)
+    if open_time <= 0 or close_time <= open_time:
+        return False
+    if require_closed_before_ms is not None and close_time >= require_closed_before_ms:
+        return False
+    prices = tuple(_finite_float(row.get(field)) for field in ("open", "high", "low", "close"))
+    volume = _finite_float(row.get("volume"))
+    if any(value is None or value <= 0 for value in prices):
+        return False
+    if volume is None or volume < 0:
+        return False
+    open_price, high_price, low_price, close_price = prices
+    if high_price < max(open_price, close_price, low_price):
+        return False
+    if low_price > min(open_price, close_price, high_price):
+        return False
+    for field in (
+        "quote_volume", "trade_count", "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+    ):
+        if row.get(field) is None:
+            continue
+        value = _finite_float(row[field])
+        if value is None or value < 0:
+            return False
+    return True
+
+
+def _valid_upstream_market_event(payload: Any) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    event_type = str(payload.get("e") or "")
+    symbol = str(payload.get("s") or "").upper()
+    if event_type == "24hrTicker":
+        if symbol not in SYMBOLS or not _valid_ticker({
+            "symbol": symbol,
+            "lastPrice": payload.get("c"),
+            "bidPrice": payload.get("b"),
+            "askPrice": payload.get("a"),
+            "quoteVolume": payload.get("q"),
+            "priceChangePercent": payload.get("P"),
+        }, symbol):
+            return False
+        return True
+    if event_type == "kline":
+        kline = payload.get("k")
+        if symbol not in SYMBOLS or not isinstance(kline, Mapping):
+            return False
+        interval = str(kline.get("i") or "")
+        if interval not in INTERVALS or not isinstance(kline.get("x"), bool):
+            return False
+        row = {
+            "open_time": kline.get("t"),
+            "close_time": kline.get("T"),
+            "open": kline.get("o"),
+            "high": kline.get("h"),
+            "low": kline.get("l"),
+            "close": kline.get("c"),
+            "volume": kline.get("v"),
+            "quote_volume": kline.get("q"),
+            "trade_count": kline.get("n"),
+            "taker_buy_base_volume": kline.get("V"),
+            "taker_buy_quote_volume": kline.get("Q"),
+        }
+        if not _valid_candle(row):
+            return False
+        if bool(kline.get("x")) and _int(kline.get("T"), -1) >= int(time.time() * 1000):
+            return False
+        return True
+    # Keep non-market/control frames forward-compatible.
+    return True
 
 
 def authorized(authorization_header: str | None, expected_token: str) -> bool:
@@ -94,7 +227,7 @@ def _snapshot_is_valid(snapshot: Any) -> bool:
         item = symbols.get(symbol)
         if not isinstance(item, Mapping):
             return False
-        if not isinstance(item.get("ticker"), Mapping):
+        if not _valid_ticker(item.get("ticker"), symbol):
             return False
         klines = item.get("klines")
         if not isinstance(klines, Mapping):
@@ -107,9 +240,11 @@ def _snapshot_is_valid(snapshot: Any) -> bool:
             for row in rows:
                 if not isinstance(row, Mapping) or not required.issubset(row):
                     return False
-                open_time = _int(row.get("open_time"))
-                close_time = _int(row.get("close_time"))
-                if open_time <= previous_open or close_time <= open_time or close_time >= now_ms:
+                open_time = _int(row.get("open_time"), -1)
+                if (
+                    open_time <= previous_open
+                    or not _valid_candle(row, require_closed_before_ms=now_ms)
+                ):
                     return False
                 previous_open = open_time
     return True
@@ -127,13 +262,17 @@ def compact_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError(f"invalid snapshot symbol: {symbol}")
         ticker = item.get("ticker")
         klines = item.get("klines")
-        if not isinstance(ticker, Mapping) or not isinstance(klines, Mapping):
+        if not _valid_ticker(ticker, symbol) or not isinstance(klines, Mapping):
             raise ValueError(f"invalid snapshot payload: {symbol}")
         compact_klines: dict[str, list[dict[str, Any]]] = {}
         for interval, limit in CLIENT_HISTORY_LIMITS.items():
             rows = klines.get(interval)
-            if not isinstance(rows, list):
-                raise ValueError(f"missing {symbol} {interval} history")
+            now_ms = int(time.time() * 1000)
+            if (
+                not isinstance(rows, list)
+                or any(not _valid_candle(row, require_closed_before_ms=now_ms) for row in rows)
+            ):
+                raise ValueError(f"invalid {symbol} {interval} history")
             compact_klines[interval] = [dict(row) for row in rows[-limit:]]
         symbols_out[symbol] = {"ticker": dict(ticker), "klines": compact_klines}
     generated_ms = _int(snapshot.get("generated_at_ms"))
@@ -178,6 +317,7 @@ class RelayState:
         self._rest_retry_after = 0.0
         self._rest_backoff = 30.0
         self._message_count = 0
+        self._invalid_market_event_count = 0
         self._closed_candle_count = 0
         self._last_downstream_broadcast_at: dict[str, float] = {}
         self._downstream_market_events_sent = 0
@@ -289,6 +429,14 @@ class RelayState:
 
     async def handle_upstream_message(self, message: str | bytes) -> None:
         text = message.decode("utf-8", errors="replace") if isinstance(message, bytes) else str(message)
+        try:
+            raw = json.loads(text)
+        except (TypeError, json.JSONDecodeError):
+            return
+        payload = raw.get("data", raw) if isinstance(raw, Mapping) else raw
+        if not _valid_upstream_market_event(payload):
+            self._invalid_market_event_count += 1
+            return
         self.last_event_at = time.time()
         self._message_count += 1
         if self.snapshot is None:
@@ -306,7 +454,8 @@ class RelayState:
         except json.JSONDecodeError:
             return
         payload = raw.get("data", raw) if isinstance(raw, Mapping) else raw
-        if not isinstance(payload, Mapping):
+        if not isinstance(payload, Mapping) or not _valid_upstream_market_event(payload):
+            self._invalid_market_event_count += 1
             return
         event_type = str(payload.get("e") or "")
         symbol = str(payload.get("s") or "").upper()
@@ -382,7 +531,17 @@ class RelayState:
                 new_item = fresh["symbols"][symbol]
                 old_ticker = old_item.get("ticker", {}) if isinstance(old_item, Mapping) else {}
                 if isinstance(old_ticker, Mapping) and old_ticker.get("_relay_transport") == "WEBSOCKET":
-                    new_item["ticker"] = dict(old_ticker)
+                    event_time_ms = _int(old_ticker.get("_relay_event_time_ms"), -1)
+                    event_age_ms = now_ms - event_time_ms
+                    # Preserve a live observation only while its source event
+                    # is inside the relay freshness window. After a disconnect,
+                    # an old WEBSOCKET label must not override a newer REST
+                    # ticker simply because the transport once was live.
+                    if (
+                        event_time_ms > 0
+                        and -30_000 <= event_age_ms <= EVENT_STALE_AFTER_SECONDS * 1000.0
+                    ):
+                        new_item["ticker"] = dict(old_ticker)
                 old_klines = old_item.get("klines", {}) if isinstance(old_item, Mapping) else {}
                 for interval in INTERVALS:
                     old_rows = old_klines.get(interval, []) if isinstance(old_klines, Mapping) else []
@@ -530,6 +689,7 @@ class RelayState:
         return json.dumps(
             {"type": "snapshot", "snapshot": compact_snapshot(self.snapshot)},
             separators=(",", ":"),
+            allow_nan=False,
         )
 
     async def refresh_loop(self) -> None:
@@ -591,13 +751,18 @@ class RelayState:
         try:
             await asyncio.to_thread(self._write_snapshot_atomic, payload)
             self._snapshot_dirty = False
-        except OSError as exc:
-            LOG.error("snapshot persistence failed: %s", exc)
+        except (OSError, ValueError) as exc:
+            LOG.error("snapshot persistence failed validation or I/O: %s", exc)
 
     def _write_snapshot_atomic(self, payload: dict[str, Any]) -> None:
+        if not _snapshot_is_valid(payload):
+            raise ValueError("refusing to persist invalid market-data snapshot")
         self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.snapshot_path.with_suffix(self.snapshot_path.suffix + ".tmp")
-        temp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        temp.write_text(
+            json.dumps(payload, separators=(",", ":"), allow_nan=False),
+            encoding="utf-8",
+        )
         os.replace(temp, self.snapshot_path)
 
     def health_payload(self) -> dict[str, Any]:
@@ -629,6 +794,7 @@ class RelayState:
             "closed_candles_total": self._closed_candle_count,
             "downstream_market_events_sent": self._downstream_market_events_sent,
             "downstream_market_events_coalesced": self._downstream_market_events_coalesced,
+            "invalid_market_events_total": self._invalid_market_event_count,
             "downstream_market_coalesce_ratio": round(
                 self._downstream_market_events_coalesced
                 / max(1, self._downstream_market_events_sent + self._downstream_market_events_coalesced),
@@ -750,7 +916,12 @@ def main() -> None:
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    port = int(os.getenv("PORT", "8080"))
+    try:
+        port = int(os.getenv("PORT", "8080"))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("PORT must be a valid TCP port") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT must be in the range 1..65535")
     web.run_app(create_app(), host="0.0.0.0", port=port, print=None)
 
 

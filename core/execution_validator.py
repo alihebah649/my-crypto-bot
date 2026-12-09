@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Optional
 
 from core.execution_models import (
     ExecutionRequest,
+    OrderSide,
     OrderType,
 )
 
@@ -71,13 +73,24 @@ class ExecutionValidator:
         allow_empty_client_id: bool = True,
     ):
 
-        self.max_quantity = max_quantity
-
-        self.max_price = max_price
-
-        self.min_price = min_price
-
-        self.max_slippage = max_slippage
+        limits = {
+            "max_quantity": max_quantity,
+            "max_price": max_price,
+            "min_price": min_price,
+            "max_slippage": max_slippage,
+        }
+        for name, raw_value in limits.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            if name in {"max_quantity", "max_price"} and value <= 0:
+                raise ValueError(f"{name} must be positive")
+            if name in {"min_price", "max_slippage"} and value < 0:
+                raise ValueError(f"{name} must be non-negative")
+            setattr(self, name, value)
 
         self.allow_empty_client_id = allow_empty_client_id
 
@@ -93,6 +106,10 @@ class ExecutionValidator:
         report = ValidationReport()
 
         self._validate_symbol(request, report)
+
+        self._validate_side(request, report)
+
+        self._validate_order_type(request, report)
 
         self._validate_quantity(request, report)
 
@@ -133,7 +150,7 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        symbol = request.symbol.strip()
+        symbol = str(request.symbol or "").strip()
 
         if not symbol:
             report.add_error("Symbol is empty.")
@@ -156,6 +173,22 @@ class ExecutionValidator:
             )
 
     # ======================================================
+    # Side
+    # ======================================================
+
+    def _validate_side(self, request: ExecutionRequest, report: ValidationReport) -> None:
+        if request.side not in (OrderSide.BUY, OrderSide.SELL):
+            report.add_error("Order side must be BUY or SELL.")
+
+    # ======================================================
+    # Order Type
+    # ======================================================
+
+    def _validate_order_type(self, request: ExecutionRequest, report: ValidationReport) -> None:
+        if request.order_type not in tuple(OrderType):
+            report.add_error("Order type must be MARKET, LIMIT, STOP_MARKET or STOP_LIMIT.")
+
+    # ======================================================
     # Quantity
     # ======================================================
 
@@ -165,12 +198,41 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        qty = request.quantity
+        try:
+            qty = float(request.quantity)
+        except (TypeError, ValueError):
+            report.add_error("Quantity must be a finite number.")
+            return
+        if not isfinite(qty):
+            report.add_error("Quantity must be a finite number.")
+            return
 
-        if qty <= 0:
+        if qty < 0:
+            report.add_error("Quantity must not be negative.")
+            return
+
+        if qty == 0:
+            if (
+                request.order_type == OrderType.MARKET
+                and request.side == OrderSide.BUY
+                and request.quote_quantity is not None
+            ):
+                try:
+                    quote_quantity = float(request.quote_quantity)
+                except (TypeError, ValueError, OverflowError):
+                    report.add_error("Quote quantity must be a finite positive number.")
+                    return
+                if not isfinite(quote_quantity) or quote_quantity <= 0:
+                    report.add_error("Quote quantity must be a finite positive number.")
+                    return
+                return
             report.add_error(
-                "Quantity must be greater than zero."
+                "Quantity must be positive, except for a market BUY with valid quote_quantity."
             )
+            return
+
+        if request.quote_quantity is not None:
+            report.add_error("Specify either base quantity or quote quantity, not both.")
             return
 
         if qty > self.max_quantity:
@@ -188,21 +250,32 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        if request.order_type == OrderType.MARKET:
-            return
-
         if request.price is None:
-            report.add_error(
-                "Price is required."
-            )
+            if request.order_type == OrderType.MARKET:
+                return
+            report.add_error("Price is required.")
             return
 
-        if request.price <= self.min_price:
+        try:
+            price = float(request.price)
+        except (TypeError, ValueError):
+            report.add_error("Price must be a finite number.")
+            return
+        if not isfinite(price):
+            report.add_error("Price must be a finite number.")
+            return
+
+        if request.order_type == OrderType.MARKET:
+            if price <= 0:
+                report.add_error("Market price, when supplied, must be positive.")
+            return
+
+        if price <= self.min_price:
             report.add_error(
                 "Price must be positive."
             )
 
-        if request.price > self.max_price:
+        if price > self.max_price:
             report.add_error(
                 f"Price exceeds maximum ({self.max_price})."
             )
@@ -220,12 +293,21 @@ class ExecutionValidator:
         if request.stop_price is None:
             return
 
-        if request.stop_price <= 0:
+        try:
+            stop_price = float(request.stop_price)
+        except (TypeError, ValueError):
+            report.add_error("Stop price must be a finite number.")
+            return
+        if not isfinite(stop_price):
+            report.add_error("Stop price must be a finite number.")
+            return
+
+        if stop_price <= 0:
             report.add_error(
                 "Stop price must be greater than zero."
             )
 
-        if request.stop_price > self.max_price:
+        if stop_price > self.max_price:
             report.add_error(
                 "Stop price exceeds maximum."
             )
@@ -240,12 +322,21 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        if request.max_slippage < 0:
+        try:
+            max_slippage = float(request.max_slippage)
+        except (TypeError, ValueError):
+            report.add_error("Maximum slippage must be a finite number.")
+            return
+        if not isfinite(max_slippage):
+            report.add_error("Maximum slippage must be a finite number.")
+            return
+
+        if max_slippage < 0:
             report.add_error(
                 "Negative slippage is invalid."
             )
 
-        if request.max_slippage > self.max_slippage:
+        if max_slippage > self.max_slippage:
             report.add_warning(
                 "Maximum slippage is unusually high."
             )
@@ -260,12 +351,21 @@ class ExecutionValidator:
         report: ValidationReport,
     ) -> None:
 
-        if request.timeout_seconds <= 0:
+        try:
+            timeout_seconds = float(request.timeout_seconds)
+        except (TypeError, ValueError):
+            report.add_error("Timeout must be a finite number.")
+            return
+        if not isfinite(timeout_seconds):
+            report.add_error("Timeout must be a finite number.")
+            return
+
+        if timeout_seconds <= 0:
             report.add_error(
                 "Timeout must be greater than zero."
             )
 
-        elif request.timeout_seconds > 300:
+        elif timeout_seconds > 300:
             report.add_warning(
                 "Very large timeout."
             )
@@ -283,7 +383,7 @@ class ExecutionValidator:
         if self.allow_empty_client_id:
             return
 
-        if not request.client_order_id.strip():
+        if not str(request.client_order_id or "").strip():
             report.add_error(
                 "Client order id is required."
             )
@@ -296,33 +396,22 @@ class ExecutionValidator:
         self,
         request: ExecutionRequest,
     ) -> None:
+        # Keep this legacy public API as strict as validate()/validate_or_raise;
+        # it must never mark a malformed request as validated.
+        report = self.validate(request)
+        if report.valid:
+            request.mark_validated()
+            return
 
-        if (
-            request.order_type == OrderType.LIMIT
-            and request.price is None
-        ):
-            raise InvalidPriceError(
-                0.0,
-                request.request_id,
-            )
-
-        if (
-            request.quantity <= 0
-        ):
-            raise InvalidQuantityError(
-                request.quantity,
-                request.request_id,
-            )
-
-        if (
-            not request.symbol.strip()
-        ):
-            raise InvalidSymbolError(
-                request.symbol,
-                request.request_id,
-            )
-
-        request.mark_validated()
+        errors = "; ".join(report.errors)
+        if any("quantity" in error.lower() for error in report.errors):
+            raise InvalidQuantityError(request.quantity, request.request_id)
+        if any("price" in error.lower() for error in report.errors):
+            raw_price = request.price if request.price is not None else 0.0
+            raise InvalidPriceError(raw_price, request.request_id)
+        if any("symbol" in error.lower() for error in report.errors):
+            raise InvalidSymbolError(request.symbol, request.request_id)
+        raise ValidationError(errors, request.request_id)
 
     # ======================================================
     # Convenience

@@ -29,7 +29,7 @@ def test_score_can_reach_buy_without_requiring_btc_specific_conditions():
     for i in range(20):
         base = 106.0 - i * 0.05
         candles_15m[-20 + i] = candle(base + 0.5, base + 0.6, base - 0.2, base)
-    candles_15m[-2] = candle(102.0, 102.5, 100.5, 104.5, 150.0)
+    candles_15m[-2] = candle(102.0, 104.6, 100.5, 104.5, 150.0)
     candles_15m[-1] = candle(105.0, 105.3, 101.0, 101.5, 100.0)
     candles_5m = rising_series(20, 100.0)
     candles_5m[-2] = candle(99.0, 103.0, 98.8, 102.5, 120.0)

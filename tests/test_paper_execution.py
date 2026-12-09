@@ -96,3 +96,78 @@ def test_paper_order_is_rejected_without_sufficient_cash():
     assert result.reject_reason.value == "INSUFFICIENT_BALANCE"
     assert adapter.balance.cash == pytest.approx(100.0)
     assert adapter.balance.assets == {}
+
+@pytest.mark.parametrize(
+    "field,ledger",
+    [
+        ("assets", {"BTCUSDT": 0.5, "btcusdt": 0.5}),
+        ("market_prices", {"ETHUSDT": 100.0, "ethusdt": 101.0}),
+    ],
+)
+def test_paper_restore_rejects_duplicate_normalized_symbol_keys(field, ledger):
+    adapter = PaperExecutionAdapter(initial_cash=1000.0, fee_rate=0.001)
+    payload = {
+        "version": 1,
+        "cash": 1000.0,
+        "reserved": 0.0,
+        "assets": {},
+        "market_prices": {},
+        "fee_rate": 0.001,
+    }
+    payload[field] = ledger
+
+    with pytest.raises(ValueError, match="duplicate normalized symbol"):
+        adapter.restore_snapshot(payload)
+
+    assert adapter.balance.cash == pytest.approx(1000.0)
+    assert adapter.balance.assets == {}
+    assert adapter.market_prices == {}
+
+@pytest.mark.parametrize("side", [OrderSide.BUY, OrderSide.SELL])
+def test_paper_fill_rolls_back_balance_and_order_when_persistence_fails(monkeypatch, side):
+    adapter = PaperExecutionAdapter(initial_cash=1000.0, fee_rate=0.001)
+    adapter.set_market_price("BTCUSDT", 100.0)
+    if side is OrderSide.SELL:
+        adapter.balance.assets["BTCUSDT"] = 1.0
+
+    cash_before = adapter.balance.cash
+    assets_before = dict(adapter.balance.assets)
+
+    def fail_persistence():
+        raise OSError("simulated Paper state write failure")
+
+    monkeypatch.setattr(adapter, "_persist_state", fail_persistence)
+
+    request = make_request(
+        "BTCUSDT",
+        side,
+        1.0,
+        f"paper-persist-failure-{side.value.lower()}",
+        TradeType.SCALPING,
+    )
+    with pytest.raises(OSError, match="simulated Paper state write failure"):
+        adapter.execute(request)
+
+    assert adapter.balance.cash == pytest.approx(cash_before)
+    assert adapter.balance.assets == assets_before
+    assert adapter.orders == {}
+
+
+def test_rejected_paper_order_is_not_kept_in_memory_when_persistence_fails(monkeypatch):
+    adapter = PaperExecutionAdapter(initial_cash=100.0, fee_rate=0.001)
+    adapter.set_market_price("BTCUSDT", 100.0)
+
+    def fail_persistence():
+        raise OSError("simulated Paper state write failure")
+
+    monkeypatch.setattr(adapter, "_persist_state", fail_persistence)
+    request = make_request(
+        "BTCUSDT", OrderSide.BUY, 2.0, "paper-rejected-persist-failure", TradeType.SCALPING
+    )
+
+    with pytest.raises(OSError, match="simulated Paper state write failure"):
+        adapter.execute(request)
+
+    assert adapter.balance.cash == pytest.approx(100.0)
+    assert adapter.balance.assets == {}
+    assert adapter.orders == {}

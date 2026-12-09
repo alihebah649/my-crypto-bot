@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 import time
 from typing import Any, Iterable, Mapping
@@ -178,9 +179,6 @@ class BybitMarketStream:
                 return
             topic = str(raw.get("topic") or "")
             now = time.time()
-            with self._lock:
-                self._events_total += 1
-                self._last_event_at = now
             if topic.startswith("tickers."):
                 self._consume_ticker(raw, now)
             elif topic.startswith("kline."):
@@ -193,6 +191,7 @@ class BybitMarketStream:
     def _consume_ticker(self, payload: Mapping[str, Any], now: float) -> None:
         data = payload.get("data")
         items = data if isinstance(data, list) else [data]
+        accepted = False
         for item in items:
             if not isinstance(item, Mapping):
                 continue
@@ -201,22 +200,29 @@ class BybitMarketStream:
                 continue
             row = {
                 "symbol": symbol,
-                "lastPrice": _float(item.get("lastPrice")),
-                "bidPrice": _float(item.get("bid1Price")),
-                "askPrice": _float(item.get("ask1Price")),
-                "quoteVolume": _float(item.get("turnover24h")),
-                "volume": _float(item.get("volume24h")),
-                "priceChangePercent": _float(item.get("price24hPcnt")) * 100.0,
-                "highPrice": _float(item.get("highPrice24h")),
-                "lowPrice": _float(item.get("lowPrice24h")),
+                "lastPrice": _strict_float(item.get("lastPrice"), missing_default=math.nan),
+                "bidPrice": _strict_float(item.get("bid1Price")),
+                "askPrice": _strict_float(item.get("ask1Price")),
+                "quoteVolume": _strict_float(item.get("turnover24h")),
+                "volume": _strict_float(item.get("volume24h")),
+                "priceChangePercent": _strict_float(item.get("price24hPcnt")) * 100.0,
+                "highPrice": _strict_float(item.get("highPrice24h")),
+                "lowPrice": _strict_float(item.get("lowPrice24h")),
                 "event_time": payload.get("ts"),
                 "received_at": now,
                 "market_data_source": "BYBIT",
                 "market_data_transport": "WEBSOCKET",
             }
+            if not _valid_ticker(row):
+                continue
             with self._lock:
                 self._ticker_events += 1
                 self._latest_ticker[symbol] = row
+            accepted = True
+        if accepted:
+            with self._lock:
+                self._events_total += 1
+                self._last_event_at = now
 
     def _consume_kline(self, payload: Mapping[str, Any], now: float) -> None:
         topic = str(payload.get("topic") or "")
@@ -233,24 +239,27 @@ class BybitMarketStream:
             return
         data = payload.get("data")
         items = data if isinstance(data, list) else [data]
+        accepted = False
         for item in items:
             if not isinstance(item, Mapping):
                 continue
             candle = {
                 "open_time": _int(item.get("start")),
                 "close_time": _int(item.get("end")),
-                "open": _float(item.get("open")),
-                "high": _float(item.get("high")),
-                "low": _float(item.get("low")),
-                "close": _float(item.get("close")),
-                "volume": _float(item.get("volume")),
-                "quote_volume": _float(item.get("turnover")),
+                "open": _strict_float(item.get("open"), missing_default=math.nan),
+                "high": _strict_float(item.get("high"), missing_default=math.nan),
+                "low": _strict_float(item.get("low"), missing_default=math.nan),
+                "close": _strict_float(item.get("close"), missing_default=math.nan),
+                "volume": _strict_float(item.get("volume"), missing_default=math.nan),
+                "quote_volume": _strict_float(item.get("turnover")),
                 "is_closed": bool(item.get("confirm")),
                 "event_time": payload.get("ts"),
                 "received_at": now,
                 "market_data_source": "BYBIT",
                 "market_data_transport": "WEBSOCKET",
             }
+            if not _valid_ohlcv(candle):
+                continue
             with self._lock:
                 self._kline_events += 1
                 self._latest_kline[(symbol, interval)] = candle
@@ -258,6 +267,11 @@ class BybitMarketStream:
                 if candle["is_closed"]:
                     self._closed_kline_events += 1
                     self._latest_closed_kline[(symbol, interval)] = dict(candle)
+            accepted = True
+        if accepted:
+            with self._lock:
+                self._events_total += 1
+                self._last_event_at = now
 
     def _merge_history_locked(
         self,
@@ -267,7 +281,7 @@ class BybitMarketStream:
     ) -> None:
         key = (symbol, interval)
         open_time = _int(candle.get("open_time"))
-        if open_time <= 0:
+        if open_time <= 0 or not _valid_ohlcv(candle):
             return
         history = self._runtime_kline_history.setdefault(key, [])
         replacement = dict(candle)
@@ -329,11 +343,24 @@ class BybitMarketStream:
     ) -> bool:
         """Publish a normalized public ticker into the venue-local cache."""
         symbol = str(ticker.get("symbol") or "").upper()
-        if symbol not in self.symbols or _float(ticker.get("lastPrice")) <= 0.0:
+        if symbol not in self.symbols:
             return False
         row = dict(ticker)
         row["symbol"] = symbol
-        row["received_at"] = time.time() if received_at is None else float(received_at)
+        row["lastPrice"] = _float(ticker.get("lastPrice"), math.nan)
+        row["bidPrice"] = _float(ticker.get("bidPrice"), math.nan) if ticker.get("bidPrice") not in (None, "") else 0.0
+        row["askPrice"] = _float(ticker.get("askPrice"), math.nan) if ticker.get("askPrice") not in (None, "") else 0.0
+        row["quoteVolume"] = _float(ticker.get("quoteVolume"), math.nan) if ticker.get("quoteVolume") not in (None, "") else 0.0
+        row["volume"] = _float(ticker.get("volume"), math.nan) if ticker.get("volume") not in (None, "") else 0.0
+        row["priceChangePercent"] = _float(ticker.get("priceChangePercent"), math.nan) if ticker.get("priceChangePercent") not in (None, "") else 0.0
+        if not _valid_ticker(row):
+            return False
+        try:
+            row["received_at"] = time.time() if received_at is None else float(received_at)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(row["received_at"]):
+            return False
         row["market_data_source"] = "BYBIT"
         row["market_data_transport"] = str(transport).upper()
         with self._lock:
@@ -394,11 +421,70 @@ class BybitMarketStream:
             }
 
 
-def _float(value: Any) -> float:
+def _valid_ticker(ticker: Mapping[str, Any]) -> bool:
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
+        last = float(ticker.get("lastPrice"))
+        bid = float(ticker.get("bidPrice", 0.0) or 0.0)
+        ask = float(ticker.get("askPrice", 0.0) or 0.0)
+        volume = float(ticker.get("volume", 0.0) or 0.0)
+        quote_volume = float(ticker.get("quoteVolume", 0.0) or 0.0)
+        change = float(ticker.get("priceChangePercent", 0.0) or 0.0)
+        if not all(math.isfinite(value) for value in (last, bid, ask, volume, quote_volume, change)):
+            return False
+        if last <= 0 or bid < 0 or ask < 0 or volume < 0 or quote_volume < 0:
+            return False
+        return not (bid > 0 and ask > 0 and bid > ask)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _valid_ohlcv(candle: Mapping[str, Any]) -> bool:
+    try:
+        open_time = int(candle.get("open_time"))
+        close_time = int(candle.get("close_time"))
+        open_price = float(candle.get("open"))
+        high_price = float(candle.get("high"))
+        low_price = float(candle.get("low"))
+        close_price = float(candle.get("close"))
+        volume = float(candle.get("volume"))
+        raw_quote_volume = candle.get("quote_volume")
+        quote_volume = 0.0 if raw_quote_volume in (None, "") else float(raw_quote_volume)
+        return (
+            open_time > 0 and close_time >= open_time
+            and all(math.isfinite(value) and value > 0 for value in
+                    (open_price, high_price, low_price, close_price))
+            and math.isfinite(volume) and volume >= 0
+            and math.isfinite(quote_volume) and quote_volume >= 0
+            and high_price >= max(open_price, close_price, low_price)
+            and low_price <= min(open_price, close_price, high_price)
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _strict_float(value: Any, *, missing_default: float = 0.0) -> float:
+    """Preserve a malformed present field as NaN so the row validator rejects it."""
+    if value is None or value == "":
+        return float(missing_default)
+    if isinstance(value, bool):
+        return math.nan
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+    return result if math.isfinite(result) else math.nan
+
+
+def _float(value: Any, default: float = 0.0) -> float:
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else float(default)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            fallback = float(default)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return fallback if math.isfinite(fallback) else 0.0
 
 
 def _int(value: Any) -> int:

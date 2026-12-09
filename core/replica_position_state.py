@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from enum import Enum
 import json
+import math
 import os
 import tempfile
 import threading
@@ -47,14 +48,67 @@ class ReplicaPositionRecord:
 
     def __post_init__(self) -> None:
         for name in ("position_id", "connection_id", "source_intent_id", "symbol"):
-            if not str(getattr(self, name)).strip():
-                raise ValueError(f"{name} must not be empty")
-        if self.quantity <= 0.0:
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+        if not isinstance(self.status, PositionStatus):
+            raise ValueError("status must be a PositionStatus value")
+        for name in (
+            "master_position_id",
+            "user_position_id",
+            "idempotency_key",
+        ):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"{name} must be a string")
+        for name in (
+            "close_intent_id",
+            "master_close_position_id",
+            "client_order_id",
+            "exchange_order_id",
+        ):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{name} must be a string or None")
+
+        numeric_fields = {
+            "quantity": self.quantity,
+            "remaining_quantity": self.remaining_quantity,
+            "entry_price": self.entry_price,
+            "opened_at": self.opened_at,
+            "updated_at": self.updated_at,
+        }
+        if self.stop_loss_price is not None:
+            numeric_fields["stop_loss_price"] = self.stop_loss_price
+        if self.closed_at is not None:
+            numeric_fields["closed_at"] = self.closed_at
+
+        normalized = {}
+        for name, raw_value in numeric_fields.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            normalized[name] = value
+
+        quantity = normalized["quantity"]
+        remaining_quantity = normalized["remaining_quantity"]
+        entry_price = normalized["entry_price"]
+        if quantity <= 0.0:
             raise ValueError("quantity must be positive")
-        if self.remaining_quantity < 0.0 or self.remaining_quantity > self.quantity + 1e-12:
+        if remaining_quantity < 0.0 or remaining_quantity > quantity + 1e-12:
             raise ValueError("remaining_quantity must be within [0, quantity]")
-        if self.entry_price <= 0.0:
+        if entry_price <= 0.0:
             raise ValueError("entry_price must be positive")
+        if self.stop_loss_price is not None and normalized["stop_loss_price"] <= 0.0:
+            raise ValueError("stop_loss_price must be positive")
+        for name in ("opened_at", "updated_at", "closed_at"):
+            if name in normalized and normalized[name] < 0.0:
+                raise ValueError(f"{name} must not be negative")
+
+        for name, value in normalized.items():
+            object.__setattr__(self, name, value)
 
         now = time.time()
         master_position_id = self.master_position_id.strip() or self.position_id
@@ -66,6 +120,7 @@ class ReplicaPositionRecord:
         opened_at = self.opened_at or now
         updated_at = self.updated_at or opened_at
 
+        object.__setattr__(self, "symbol", self.symbol.strip().upper())
         object.__setattr__(self, "master_position_id", master_position_id)
         object.__setattr__(self, "user_position_id", user_position_id)
         object.__setattr__(self, "idempotency_key", idempotency_key)
@@ -93,9 +148,12 @@ class ReplicaPositionRecord:
         )
 
     def close_quantity(self, close_fraction: float) -> float:
-        fraction = float(close_fraction)
-        if not 0.0 < fraction <= 1.0:
-            raise ValueError("close_fraction must be in (0, 1]")
+        try:
+            fraction = float(close_fraction)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("close_fraction must be finite and in (0, 1]") from exc
+        if not math.isfinite(fraction) or not 0.0 < fraction <= 1.0:
+            raise ValueError("close_fraction must be finite and in (0, 1]")
         if not self.is_active:
             return 0.0
         return self.remaining_quantity * fraction
@@ -115,8 +173,19 @@ class ReplicaPositionStateStore:
         with self._lock:
             if position.position_id in self._positions:
                 raise ValueError(f"replica position already exists: {position.position_id}")
+            if any(
+                existing.idempotency_key == position.idempotency_key
+                for existing in self._positions.values()
+            ):
+                raise ValueError(
+                    f"replica idempotency key already exists: {position.idempotency_key}"
+                )
             self._positions[position.position_id] = position
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._positions.pop(position.position_id, None)
+                raise
 
     def get(self, position_id: str) -> ReplicaPositionRecord | None:
         with self._lock:
@@ -217,9 +286,12 @@ class ReplicaPositionStateStore:
         master_close_position_id: str | None = None,
         exchange_order_id: str | None = None,
     ) -> ReplicaPositionRecord:
-        quantity = float(executed_quantity)
-        if quantity <= 0.0:
-            raise ValueError("executed_quantity must be positive")
+        try:
+            quantity = float(executed_quantity)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("executed_quantity must be finite and positive") from exc
+        if not math.isfinite(quantity) or quantity <= 0.0:
+            raise ValueError("executed_quantity must be finite and positive")
 
         with self._lock:
             current = self._positions.get(position_id)
@@ -259,7 +331,11 @@ class ReplicaPositionStateStore:
                 exchange_order_id=exchange_order_id or current.exchange_order_id,
             )
             self._positions[position_id] = updated
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except Exception:
+                self._positions[position_id] = current
+                raise
             return updated
 
     def all(self) -> tuple[ReplicaPositionRecord, ...]:
@@ -308,7 +384,7 @@ class ReplicaPositionStateStore:
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_path, self.persistence_path)
@@ -322,16 +398,38 @@ class ReplicaPositionStateStore:
         try:
             with open(self.persistence_path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
-            if payload.get("version") not in {1, 2}:
+            if not isinstance(payload, dict):
+                raise ValueError("replica position snapshot must be an object")
+            version = payload.get("version")
+            if type(version) is not int or version not in {1, 2}:
                 raise ValueError("unsupported replica position state version")
+            if "positions" not in payload:
+                raise ValueError("replica position snapshot is missing positions")
+            raw_positions = payload["positions"]
+            if not isinstance(raw_positions, list):
+                raise ValueError("replica position snapshot positions must be a list")
             restored: dict[str, ReplicaPositionRecord] = {}
-            for raw in payload.get("positions", []):
+            idempotency_keys: set[str] = set()
+            for raw in raw_positions:
+                if not isinstance(raw, dict):
+                    raise ValueError("replica position snapshot entries must be objects")
                 data = self._decode(raw)
-                if payload.get("version") == 1:
+                if not isinstance(data, dict):
+                    raise ValueError("replica position snapshot entries must decode to objects")
+                if version == 1:
                     data.setdefault("master_position_id", data.get("position_id", ""))
                     data.setdefault("user_position_id", data.get("position_id", ""))
                 position = ReplicaPositionRecord(**data)
+                if position.position_id in restored:
+                    raise ValueError(
+                        f"duplicate replica position id in snapshot: {position.position_id}"
+                    )
+                if position.idempotency_key in idempotency_keys:
+                    raise ValueError(
+                        f"duplicate replica idempotency key in snapshot: {position.idempotency_key}"
+                    )
                 restored[position.position_id] = position
+                idempotency_keys.add(position.idempotency_key)
             self._positions = restored
         except Exception as exc:
             raise RuntimeError(f"Unable to restore ReplicaPositionStateStore: {exc}") from exc

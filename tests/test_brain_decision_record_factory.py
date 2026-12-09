@@ -29,3 +29,12 @@ def test_factory_does_not_mutate_context():
     result = BrainDecisionPipeline(DeterministicBrainReasoner()).evaluate(context)
     build_brain_decision_record(context, result, timestamp=456.0)
     assert context == original
+
+import pytest
+
+
+def test_factory_rejects_non_finite_timestamp():
+    context = {"symbol": "BTCUSDT", "exit_policy": {"decision": "HOLD"}}
+    result = BrainDecisionPipeline(DeterministicBrainReasoner()).evaluate(context)
+    with pytest.raises(ValueError, match="finite"):
+        build_brain_decision_record(context, result, timestamp=float("nan"))

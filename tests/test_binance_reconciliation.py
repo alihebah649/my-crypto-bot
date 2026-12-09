@@ -129,3 +129,55 @@ def test_account_scoped_orphan_does_not_depend_on_other_account_state():
     assert result.safe_to_resume is False
     assert result.issues[0].code == "ORPHAN_POSITION"
     assert result.issues[0].account_id == "acct-1"
+
+import pytest
+
+
+@pytest.mark.parametrize("quantity", [float("nan"), float("inf"), float("-inf"), -1.0])
+def test_exchange_asset_rejects_non_finite_or_negative_quantity(quantity):
+    with pytest.raises(ValueError):
+        ExchangeAsset("ADAUSDT", quantity)
+
+
+@pytest.mark.parametrize("quantity", [float("nan"), float("inf"), 0.0, -1.0])
+def test_local_position_rejects_invalid_quantity(quantity):
+    with pytest.raises(ValueError):
+        LocalPositionView("ADAUSDT", quantity)
+
+
+@pytest.mark.parametrize("stop_price", [float("nan"), float("inf"), 0.0, -1.0])
+def test_local_position_rejects_invalid_stop_price(stop_price):
+    with pytest.raises(ValueError):
+        LocalPositionView("ADAUSDT", 10.0, stop_price=stop_price)
+
+
+def test_legacy_reconciliation_rejects_duplicate_local_symbol_positions():
+    result = reconcile_spot_positions(
+        [ExchangeAsset("ADAUSDT", 15.0)],
+        [
+            LocalPositionView("ADAUSDT", 10.0, "p1"),
+            LocalPositionView("ADAUSDT", 5.0, "p2"),
+        ],
+        {"ADAUSDT": True},
+    )
+    assert result.safe_to_resume is False
+    assert any(i.code == "MULTIPLE_LOCAL_POSITIONS_SAME_SYMBOL" for i in result.issues)
+
+
+def test_reconciliation_rejects_non_finite_tolerances():
+    with pytest.raises(ValueError, match="finite"):
+        reconcile_spot_positions([], [], {}, quantity_tolerance=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        reconcile_account_spot_positions("acct-1", [], [], {}, dust_tolerance=float("inf"))
+
+
+def test_account_local_position_rejects_non_finite_quantity_or_stop():
+    base = {
+        "account_id": "acct-1", "position_id": "pos-1",
+        "master_position_id": "master-1", "user_position_id": "user-pos-1",
+        "symbol": "ADAUSDT", "quantity": 10.0,
+    }
+    with pytest.raises(ValueError, match="finite"):
+        AccountLocalPositionView(**{**base, "quantity": float("nan")})
+    with pytest.raises(ValueError, match="finite"):
+        AccountLocalPositionView(**{**base, "stop_price": float("inf")})

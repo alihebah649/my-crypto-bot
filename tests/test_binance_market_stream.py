@@ -352,19 +352,25 @@ def test_runtime_kline_history_keeps_full_structural_stop_buffer():
     feed._seed_runtime_kline_history(
         "BTCUSDT",
         "5m",
-        [{"open_time": index, "close": 100.0} for index in range(400)],
+        [{
+            "open_time": index, "open": 100.0, "high": 101.0,
+            "low": 99.0, "close": 100.0, "volume": 1.0,
+        } for index in range(1, 401)],
         required_limit=300,
     )
     feed._seed_runtime_kline_history(
         "BTCUSDT",
         "15m",
-        [{"open_time": index, "close": 100.0} for index in range(200)],
+        [{
+            "open_time": index, "open": 100.0, "high": 101.0,
+            "low": 99.0, "close": 100.0, "volume": 1.0,
+        } for index in range(1, 201)],
         required_limit=150,
     )
 
     five_minute = feed._runtime_kline_history[("BTCUSDT", "5m")]
     assert len(five_minute) == 300
-    assert five_minute[0]["open_time"] == 100
+    assert five_minute[0]["open_time"] == 101
     assert len(feed._runtime_kline_history[("BTCUSDT", "15m")]) == 150
 
 def test_public_kline_history_accessor_returns_bounded_copy():
@@ -372,15 +378,18 @@ def test_public_kline_history_accessor_returns_bounded_copy():
     feed._seed_runtime_kline_history(
         "BTCUSDT",
         "5m",
-        [{"open_time": index, "close": float(index)} for index in range(10)],
+        [{
+            "open_time": index + 1, "open": float(index + 100), "high": float(index) + 101,
+            "low": float(index) + 99, "close": float(index + 100), "volume": 1.0,
+        } for index in range(10)],
         required_limit=10,
     )
 
     rows = feed.get_kline_history("BTCUSDT", "5m", 4)
 
-    assert [row["open_time"] for row in rows] == [6, 7, 8, 9]
+    assert [row["open_time"] for row in rows] == [7, 8, 9, 10]
     rows[-1]["close"] = 999.0
-    assert feed.get_kline_history("BTCUSDT", "5m", 1)[0]["close"] == 9.0
+    assert feed.get_kline_history("BTCUSDT", "5m", 1)[0]["close"] == 109.0
 
 
 
@@ -599,3 +608,105 @@ def test_kline_updates_replace_the_same_open_time_instead_of_duplicating_it():
     after_next_open = feed.get_kline_history("BTCUSDT", "5m", 10)
     assert [row["open_time"] for row in after_next_open] == [1_000, 301_000]
     assert feed.get_latest_closed_kline("BTCUSDT", "5m")["open_time"] == 1_000
+
+def test_binance_stream_drops_crossed_or_non_finite_ticker_book():
+    feed = BinanceMarketStream(["BTCUSDT"])
+    feed._consume_ticker(
+        {"s": "BTCUSDT", "c": "100", "b": "101", "a": "99", "q": "1000", "P": "1"},
+        now=1_700_000_000.0,
+    )
+    assert feed.get_latest_ticker("BTCUSDT") is None
+
+    feed._consume_ticker(
+        {"s": "BTCUSDT", "c": "100", "b": "99", "a": "101", "q": "1000", "P": "1"},
+        now=1_700_000_001.0,
+    )
+    assert feed.get_latest_ticker("BTCUSDT")["lastPrice"] == 100.0
+
+
+def test_binance_relay_bootstrap_does_not_cache_bad_ticker():
+    feed = BinanceMarketStream(["BTCUSDT"])
+    snapshot = {
+        "symbols": {
+            "BTCUSDT": {
+                "ticker": {
+                    "lastPrice": "100", "bidPrice": "101", "askPrice": "99",
+                    "quoteVolume": "1000", "priceChangePercent": "1",
+                },
+                "klines": {interval: [] for interval in feed.intervals},
+            }
+        },
+    }
+    try:
+        feed.seed_from_external_relay(snapshot, now=1_700_000_000.0)
+    except Exception:
+        # The relay bootstrap may reject the invalid snapshot as a whole, but
+        # it must never publish its crossed ticker into the active cache.
+        pass
+    assert feed.get_latest_ticker("BTCUSDT") is None
+
+
+def test_binance_stream_rejects_present_nonfinite_ticker_and_kline_fields():
+    feed = BinanceMarketStream(["BTCUSDT"])
+
+    feed._consume_ticker(
+        {
+            "s": "BTCUSDT", "c": "100", "b": "99", "a": "101",
+            "q": "NaN", "P": "0",
+        },
+        now=1_770_000_000.0,
+    )
+    feed._consume_kline(
+        {
+            "s": "BTCUSDT",
+            "k": {
+                "i": "5m", "t": 1_770_000_000_000, "T": 1_770_000_299_999,
+                "o": "100", "h": "101", "l": "99", "c": "100",
+                "v": "10", "q": "Infinity", "x": True,
+            },
+        },
+        now=1_770_000_300.0,
+    )
+
+    assert feed.get_latest_ticker("BTCUSDT") is None
+    assert feed.get_latest_kline("BTCUSDT", "5m") is None
+
+def test_binance_event_health_requires_valid_subscribed_market_data():
+    import json
+    import time
+
+    feed = BinanceMarketStream(["BTCUSDT"])
+    feed._connected = True
+
+    feed._consume_message(json.dumps({
+        "data": {"e": "executionReport", "s": "BTCUSDT"}
+    }))
+    feed._consume_message(json.dumps({
+        "data": {
+            "e": "24hrTicker", "s": "ETHUSDT", "c": "100",
+            "b": "99", "a": "101", "q": "1000", "P": "1",
+        }
+    }))
+    feed._consume_message(json.dumps({
+        "data": {
+            "e": "24hrTicker", "s": "BTCUSDT", "c": "NaN",
+            "b": "99", "a": "101", "q": "1000", "P": "1",
+        }
+    }))
+
+    before = feed.snapshot()
+    assert before["events_total"] == 0
+    assert before["last_event_age_seconds"] is None
+    assert before["event_stream_healthy"] is False
+
+    feed._consume_message(json.dumps({
+        "data": {
+            "e": "24hrTicker", "s": "BTCUSDT", "c": "100",
+            "b": "99", "a": "101", "q": "1000", "P": "1",
+        }
+    }))
+    after = feed.snapshot(now=time.time() + 1.0)
+    assert after["events_total"] == 1
+    assert after["last_event_age_seconds"] is not None
+    assert after["event_stream_healthy"] is True
+

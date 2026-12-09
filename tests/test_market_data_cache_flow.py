@@ -9,7 +9,17 @@ def test_kline_cache_expires_for_5m_and_15m(monkeypatch):
 
     def fake_fetch(symbol, interval, limit):
         calls.append((symbol, interval, limit))
-        return [{"open_time": len(calls), "close": float(len(calls))}]
+        close = float(len(calls) + 1)
+        open_time = len(calls) * 300_000
+        return [{
+            "open_time": open_time,
+            "close_time": open_time + 299_999,
+            "open": close,
+            "high": close + 1.0,
+            "low": close - 0.5,
+            "close": close,
+            "volume": 10.0,
+        }]
 
     monkeypatch.setattr(base, "_original_fetch_klines", fake_fetch)
     monkeypatch.setattr(base, "_binance_guard_active", lambda: False)
@@ -45,7 +55,15 @@ def test_real_legacy_strategy_fetch_uses_current_kline_wrapper(monkeypatch):
             lambda: {"TESTUSDT": {"lastPrice": "1", "bidPrice": "1", "askPrice": "1", "quoteVolume": "1"}},
         )
         seen = []
-        legacy.fetch_klines = lambda symbol, interval, limit: seen.append((symbol, interval, limit)) or [{"open_time": 1, "close": 1.0}]
+        legacy.fetch_klines = lambda symbol, interval, limit: seen.append((symbol, interval, limit)) or [{
+            "open_time": 1,
+            "close_time": 300_000,
+            "open": 1.0,
+            "high": 1.5,
+            "low": 0.5,
+            "close": 1.0,
+            "volume": 10.0,
+        }]
         result = base._original_fetch_strategy_data()
         assert result[0]["TESTUSDT"]["lastPrice"] == "1"
         # The legacy stage must request its two execution timeframes. The

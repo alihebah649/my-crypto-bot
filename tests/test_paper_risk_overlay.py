@@ -221,3 +221,93 @@ def test_net_floor_shadow_recorder_persists_once_and_skips_partial_exit():
     )
     assert record_profit_protection_net_floor_shadow(partial, calculator) is True
     assert partial.metadata["paper_profit_protection_shadow"]["status"] == "SKIPPED_PARTIAL_EXIT"
+
+
+def test_paper_entry_economics_never_approves_non_finite_inputs():
+    for field in ("entry_price", "stop_loss", "target_price", "reward_risk", "fee_rate"):
+        kwargs = {
+            "trade_mode": "SCALP",
+            "entry_price": 100.0,
+            "stop_loss": 99.0,
+            "target_price": 103.0,
+            "target_status": "VALID",
+            "reward_risk": 3.0,
+            "fee_rate": 0.001,
+        }
+        kwargs[field] = float("nan")
+        result = paper_entry_economics(**kwargs)
+        assert result["approved"] is False
+        assert result["reason"].startswith("INVALID_")
+
+
+def test_bullish_btc_exception_does_not_treat_infinity_as_high_confidence():
+    strong = {
+        "swing_signal": "BUY",
+        "swing_score": float("inf"),
+        "swing_reasons": ["EMA100_TREND"],
+        "pattern_confirmed": True,
+        "mtf_aligned_bullish": True,
+    }
+    assert strong_bullish_btc_exception(strong) is False
+
+
+def test_btc_recovery_gate_rejects_non_finite_pnl_and_scores():
+    from core.paper_risk_overlay import btc_recovery_eligible
+
+    valid = {
+        "swing_signal": "BUY",
+        "swing_score": 90.0,
+        "rsi5m": 40.0,
+        "swing_reasons": ["EMA100_TREND"],
+        "mtf_aligned_bullish": True,
+    }
+    assert not btc_recovery_eligible(valid, btc_crashing=False, pnl_percent=float("nan"))
+    assert not btc_recovery_eligible(
+        dict(valid, swing_score=float("inf")),
+        btc_crashing=False,
+        pnl_percent=-0.8,
+    )
+    assert not btc_recovery_eligible(
+        dict(valid, rsi5m=float("nan")),
+        btc_crashing=False,
+        pnl_percent=-0.8,
+    )
+
+
+def test_profit_protection_helpers_reject_non_finite_values():
+    import pytest
+    from core.paper_risk_overlay import (
+        btc_recovery_stop,
+        paper_stop_fill_price,
+        profit_protection_net_floor_shadow_snapshot,
+    )
+
+    snapshot = profit_protection_snapshot(
+        entry_price=100.0,
+        current_price=float("nan"),
+        highest_price=101.0,
+        max_profit_percent=1.0,
+    )
+    assert snapshot["triggered"] is False
+    assert snapshot["invalid_input"] is True
+
+    net_floor = profit_protection_net_floor_shadow_snapshot(
+        entry_price=100.0,
+        current_price=100.5,
+        highest_price=101.0,
+        max_profit_percent=1.0,
+        quantity=1.0,
+        entry_fee_paid=0.1,
+        exit_fee_rate=float("nan"),
+    )
+    assert net_floor["triggered"] is False
+    assert net_floor["invalid_input"] is True
+
+    with pytest.raises(ValueError, match="finite positive"):
+        paper_stop_fill_price(float("nan"), 100.0)
+    with pytest.raises(ValueError, match="finite positive"):
+        btc_recovery_stop(float("inf"))
+
+
+def test_loss_cooldown_fails_closed_when_clock_is_invalid():
+    assert loss_cooldown_remaining([], "BTCUSDT", now=float("nan")) > 0

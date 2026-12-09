@@ -22,6 +22,10 @@ class SettlementTradingPolicy:
 
     state: SettlementState
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.state, SettlementState):
+            raise ValueError("state must be a SettlementState value")
+
     @property
     def allow_new_entries(self) -> bool:
         return self.state is SettlementState.CURRENT

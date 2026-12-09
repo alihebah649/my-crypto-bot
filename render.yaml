@@ -10,9 +10,11 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: python shadow_main.py
     healthCheckPath: /health/paper
-    autoDeployTrigger: commit
+    # Keep manual deployment: applying this Blueprint must not redeploy a
+    # running Paper service merely because a commit landed on GitHub.
+    autoDeployTrigger: "off"
     envVars:
+      # The existing service is configured to use Neon. Never replace that
+      # connection with the former Render PostgreSQL resource on Blueprint sync.
       - key: PAPER_EVIDENCE_DATABASE_URL
-        fromDatabase:
-          name: shadow-paper-evidence
-          property: connectionString
+        sync: false

@@ -11,15 +11,46 @@ from datetime import datetime, timezone
 from math import isfinite
 from typing import Any, Iterable
 
+def _finite_float(value: Any) -> float | None:
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if isfinite(result) else None
+
+
+def _env_finite(name: str, default: str, *, minimum: float, maximum: float | None = None) -> float:
+    raw = os.getenv(name, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not isfinite(value) or value < minimum or (maximum is not None and value > maximum):
+        raise ValueError(f"{name} is outside its finite supported range")
+    return value
+
+
 REENTRY_COOLDOWN_SECONDS = 2.0 * 60.0 * 60.0
-PROFIT_PROTECTION_MIN_GAIN_PERCENT = float(os.getenv("PAPER_PROFIT_PROTECTION_MIN_GAIN_PERCENT", "0.60"))
-PROFIT_PROTECTION_MIN_RETRACE_PERCENT = float(os.getenv("PAPER_PROFIT_PROTECTION_MIN_RETRACE_PERCENT", "0.35"))
+PROFIT_PROTECTION_MIN_GAIN_PERCENT = _env_finite(
+    "PAPER_PROFIT_PROTECTION_MIN_GAIN_PERCENT", "0.60", minimum=0.0, maximum=100.0
+)
+PROFIT_PROTECTION_MIN_RETRACE_PERCENT = _env_finite(
+    "PAPER_PROFIT_PROTECTION_MIN_RETRACE_PERCENT", "0.35", minimum=0.0, maximum=100.0
+)
 BTC_RECOVERY_MAX_DRAWDOWN_PERCENT = 1.20
 
-PAPER_SCALP_MIN_REWARD_RISK = float(os.getenv("PAPER_SCALP_MIN_REWARD_RISK", "1.20"))
-PAPER_SWING_MIN_REWARD_RISK = float(os.getenv("PAPER_SWING_MIN_REWARD_RISK", "1.50"))
-PAPER_MIN_NET_REWARD_PERCENT = float(os.getenv("PAPER_MIN_NET_REWARD_PERCENT", "0.20"))
-PAPER_DEFAULT_FEE_RATE = float(os.getenv("PAPER_DEFAULT_FEE_RATE", "0.001"))
+PAPER_SCALP_MIN_REWARD_RISK = _env_finite(
+    "PAPER_SCALP_MIN_REWARD_RISK", "1.20", minimum=0.0
+)
+PAPER_SWING_MIN_REWARD_RISK = _env_finite(
+    "PAPER_SWING_MIN_REWARD_RISK", "1.50", minimum=0.0
+)
+PAPER_MIN_NET_REWARD_PERCENT = _env_finite(
+    "PAPER_MIN_NET_REWARD_PERCENT", "0.20", minimum=0.0, maximum=100.0
+)
+PAPER_DEFAULT_FEE_RATE = _env_finite(
+    "PAPER_DEFAULT_FEE_RATE", "0.001", minimum=0.0, maximum=0.5
+)
 
 
 def paper_entry_economics(
@@ -41,24 +72,59 @@ def paper_entry_economics(
         if mode == "SWING"
         else max(PAPER_SCALP_MIN_REWARD_RISK, PAPER_SWING_MIN_REWARD_RISK)
     )
-    entry = float(entry_price or 0.0)
-    stop = float(stop_loss or 0.0)
-    target = float(target_price or 0.0)
-    fee = max(0.0, float(fee_rate or 0.0))
-    round_trip_fee_percent = fee * 2.0 * 100.0
+
+    try:
+        entry = float(entry_price)
+        stop = float(stop_loss)
+        fee = float(fee_rate)
+    except (TypeError, ValueError, OverflowError):
+        entry = stop = fee = float("nan")
+    target: float | None = None
+    if target_price is not None:
+        try:
+            target = float(target_price)
+        except (TypeError, ValueError, OverflowError):
+            target = float("nan")
+    rr_input: float | None = None
+    if reward_risk is not None:
+        try:
+            rr_input = float(reward_risk)
+        except (TypeError, ValueError, OverflowError):
+            rr_input = float("nan")
 
     result = {
-        "available": bool(target_status is not None or reward_risk is not None or target > 0.0),
+        "available": bool(target_status is not None or reward_risk is not None or target_price is not None),
         "trade_mode": mode,
-        "entry_price": entry,
-        "stop_loss": stop,
-        "target_price": target if target > 0.0 else None,
+        "entry_price": entry if isfinite(entry) else None,
+        "stop_loss": stop if isfinite(stop) else None,
+        "target_price": target if target is not None and isfinite(target) else None,
         "target_status": str(target_status or ""),
-        "reward_risk": float(reward_risk) if reward_risk is not None else None,
+        "reward_risk": rr_input if rr_input is not None and isfinite(rr_input) else None,
         "required_reward_risk": required_rr,
-        "round_trip_fee_percent": round_trip_fee_percent,
+        "round_trip_fee_percent": fee * 2.0 * 100.0 if isfinite(fee) else None,
         "minimum_net_reward_percent": PAPER_MIN_NET_REWARD_PERCENT,
     }
+
+    # Invalid financial inputs must never pass a boolean comparison as an
+    # apparently valid setup (notably NaN, for which ordered comparisons are false).
+    if (
+        not all(isfinite(value) for value in (entry, stop, fee))
+        or entry <= 0.0 or stop <= 0.0 or fee < 0.0 or fee >= 0.5
+    ):
+        result.update({"approved": False, "reason": "INVALID_FINANCIAL_INPUT", "net_reward_percent": None})
+        return result
+    if target is not None and (not isfinite(target) or target <= 0.0):
+        result.update({"approved": False, "reason": "INVALID_TARGET_PRICE", "net_reward_percent": None})
+        return result
+    if rr_input is not None and (not isfinite(rr_input) or rr_input <= 0.0):
+        result.update({"approved": False, "reason": "INVALID_REWARD_RISK", "net_reward_percent": None})
+        return result
+    if stop >= entry:
+        result.update({"approved": False, "reason": "INVALID_STOP_DISTANCE", "net_reward_percent": None})
+        return result
+
+    round_trip_fee_percent = fee * 2.0 * 100.0
+    result["round_trip_fee_percent"] = round_trip_fee_percent
 
     # Entry v2 remains advisory: if no target evidence is available, record a
     # bypass rather than inventing a target or vetoing a Legacy entry.
@@ -70,29 +136,26 @@ def paper_entry_economics(
         })
         return result
 
-    if entry <= 0.0 or stop <= 0.0 or stop >= entry:
+    if target is None or str(target_status or "").upper() != "VALID" or target <= entry:
         result.update({
             "approved": False,
-            "reason": "INVALID_STOP_DISTANCE",
+            "reason": "NO_VALID_TARGET",
+            "risk_percent": (entry - stop) / entry * 100.0,
+            "gross_reward_percent": max(0.0, (target - entry) / entry * 100.0) if target is not None else 0.0,
             "net_reward_percent": None,
         })
         return result
 
     risk_percent = (entry - stop) / entry * 100.0
-    if target <= entry or str(target_status or "").upper() != "VALID":
-        result.update({
-            "approved": False,
-            "reason": "NO_VALID_TARGET",
-            "risk_percent": risk_percent,
-            "gross_reward_percent": max(0.0, (target - entry) / entry * 100.0) if target > 0.0 else 0.0,
-            "net_reward_percent": None,
-        })
-        return result
-
     gross_reward_percent = (target - entry) / entry * 100.0
     computed_rr = (target - entry) / (entry - stop)
-    rr = computed_rr if reward_risk is None else float(reward_risk)
+    rr = computed_rr if rr_input is None else rr_input
     net_reward_percent = gross_reward_percent - round_trip_fee_percent
+    derived = (risk_percent, gross_reward_percent, computed_rr, rr, net_reward_percent)
+    if not all(isfinite(value) for value in derived):
+        result.update({"approved": False, "reason": "INVALID_ECONOMIC_CALCULATION", "net_reward_percent": None})
+        return result
+
     result.update({
         "risk_percent": risk_percent,
         "gross_reward_percent": gross_reward_percent,
@@ -114,25 +177,38 @@ def paper_entry_economics(
 
 
 def loss_cooldown_remaining(positions: Iterable[Any], symbol: str, *, now: float, cooldown_seconds: float = REENTRY_COOLDOWN_SECONDS) -> float:
+    try:
+        current = float(now)
+        cooldown = float(cooldown_seconds)
+    except (TypeError, ValueError, OverflowError):
+        return REENTRY_COOLDOWN_SECONDS
+    if not isfinite(current) or not isfinite(cooldown) or cooldown < 0:
+        return REENTRY_COOLDOWN_SECONDS
     target = str(symbol).upper()
     latest_loss = 0.0
     for position in positions:
         if str(getattr(position, "symbol", "")).upper() != target:
             continue
-        if float(getattr(position, "realized_pnl", 0.0) or 0.0) >= 0.0:
+        pnl = _finite_float(getattr(position, "realized_pnl", 0.0) or 0.0)
+        closed_at = _finite_float(getattr(position, "closed_at", 0.0) or 0.0)
+        if pnl is None or closed_at is None or pnl >= 0.0 or closed_at <= 0.0:
             continue
-        closed_at = float(getattr(position, "closed_at", 0.0) or 0.0)
         latest_loss = max(latest_loss, closed_at)
     if latest_loss <= 0.0:
         return 0.0
-    return max(0.0, latest_loss + cooldown_seconds - float(now))
+    return max(0.0, latest_loss + cooldown - current)
 
 
 def strong_bullish_btc_exception(score: dict[str, Any]) -> bool:
+    if not isinstance(score, dict):
+        return False
+    swing_score = _finite_float(score.get("swing_score", 0.0) or 0.0)
+    if swing_score is None:
+        return False
     swing_reasons = set(score.get("swing_reasons", []) or [])
     return bool(
         score.get("swing_signal") == "BUY"
-        and float(score.get("swing_score", 0.0) or 0.0) >= 90.0
+        and swing_score >= 90.0
         and "EMA100_TREND" in swing_reasons
         and bool(score.get("pattern_confirmed"))
         and bool(score.get("mtf_aligned_bullish"))
@@ -148,30 +224,59 @@ def profit_protection_snapshot(
     min_gain_percent: float = PROFIT_PROTECTION_MIN_GAIN_PERCENT,
     min_retrace_percent: float = PROFIT_PROTECTION_MIN_RETRACE_PERCENT,
 ) -> dict[str, float | bool]:
-    if entry_price <= 0 or current_price <= 0 or highest_price <= 0:
+    normalized = tuple(_finite_float(value) for value in (
+        entry_price, current_price, highest_price, max_profit_percent,
+        min_gain_percent, min_retrace_percent,
+    ))
+    if any(value is None for value in normalized):
         return {
             "triggered": False,
+            "invalid_input": True,
             "current_gain_percent": 0.0,
-            "peak_gain_percent": float(max_profit_percent),
+            "peak_gain_percent": 0.0,
             "retrace_percent": 0.0,
-            "min_gain_percent": float(min_gain_percent),
-            "min_retrace_percent": float(min_retrace_percent),
+            "min_gain_percent": PROFIT_PROTECTION_MIN_GAIN_PERCENT,
+            "min_retrace_percent": PROFIT_PROTECTION_MIN_RETRACE_PERCENT,
         }
-    current_gain = (current_price - entry_price) / entry_price * 100.0
-    retrace = (highest_price - current_price) / highest_price * 100.0
+    entry, current, highest, peak_gain, min_gain, min_retrace = normalized
+    if (
+        entry <= 0 or current <= 0 or highest <= 0
+        or min_gain < 0 or min_retrace < 0
+    ):
+        return {
+            "triggered": False,
+            "invalid_input": True,
+            "current_gain_percent": 0.0,
+            "peak_gain_percent": peak_gain,
+            "retrace_percent": 0.0,
+            "min_gain_percent": min_gain,
+            "min_retrace_percent": min_retrace,
+        }
+    current_gain = (current - entry) / entry * 100.0
+    retrace = (highest - current) / highest * 100.0
+    if not all(isfinite(value) for value in (current_gain, retrace)):
+        return {
+            "triggered": False,
+            "invalid_input": True,
+            "current_gain_percent": 0.0,
+            "peak_gain_percent": peak_gain,
+            "retrace_percent": 0.0,
+            "min_gain_percent": min_gain,
+            "min_retrace_percent": min_retrace,
+        }
     triggered = bool(
-        max_profit_percent >= min_gain_percent
-        and current_gain >= min_gain_percent
-        and retrace >= min_retrace_percent
-        and current_price < highest_price
+        peak_gain >= min_gain
+        and current_gain >= min_gain
+        and retrace >= min_retrace
+        and current < highest
     )
     return {
         "triggered": triggered,
         "current_gain_percent": round(current_gain, 6),
-        "peak_gain_percent": round(float(max_profit_percent), 6),
+        "peak_gain_percent": round(peak_gain, 6),
         "retrace_percent": round(retrace, 6),
-        "min_gain_percent": float(min_gain_percent),
-        "min_retrace_percent": float(min_retrace_percent),
+        "min_gain_percent": min_gain,
+        "min_retrace_percent": min_retrace,
     }
 
 
@@ -187,50 +292,58 @@ def profit_protection_net_floor_shadow_snapshot(
     min_gain_percent: float = PROFIT_PROTECTION_MIN_GAIN_PERCENT,
     min_retrace_percent: float = PROFIT_PROTECTION_MIN_RETRACE_PERCENT,
 ) -> dict[str, float | bool]:
-    """Evaluate the Paper-only net-floor alternative without executing an exit.
-
-    The existing peak-gain and retracement thresholds are retained. The
-    existing current-gain floor is replaced only in this shadow calculation
-    by estimated realized PnL after the already-paid entry fee and estimated
-    exit fee. A result is diagnostic only.
-    """
-    values = (
+    """Evaluate the Paper-only net-floor alternative without executing an exit."""
+    names = (
+        "entry_price", "current_price", "highest_price", "max_profit_percent",
+        "quantity", "entry_fee_paid", "exit_fee_rate", "min_gain_percent",
+        "min_retrace_percent",
+    )
+    raw_values = (
         entry_price, current_price, highest_price, max_profit_percent,
         quantity, entry_fee_paid, exit_fee_rate, min_gain_percent,
         min_retrace_percent,
     )
-    if not all(isfinite(float(value)) for value in values):
-        return {"triggered": False, "net_pnl_estimate_after_fees": 0.0}
+    values = {name: _finite_float(value) for name, value in zip(names, raw_values)}
+    if any(value is None for value in values.values()):
+        return {"triggered": False, "invalid_input": True, "net_pnl_estimate_after_fees": 0.0}
+    (
+        entry, current, highest, peak_gain, qty, paid_entry_fee,
+        fee_rate, min_gain, min_retrace,
+    ) = (values[name] for name in names)
     if (
-        entry_price <= 0 or current_price <= 0 or highest_price <= 0
-        or quantity <= 0 or entry_fee_paid < 0
-        or not 0 <= exit_fee_rate < 1
+        entry <= 0 or current <= 0 or highest <= 0 or qty <= 0
+        or paid_entry_fee < 0 or not 0 <= fee_rate < 1
+        or min_gain < 0 or min_retrace < 0
     ):
-        return {"triggered": False, "net_pnl_estimate_after_fees": 0.0}
+        return {"triggered": False, "invalid_input": True, "net_pnl_estimate_after_fees": 0.0}
 
-    current_gain = (current_price - entry_price) / entry_price * 100.0
-    retrace = (highest_price - current_price) / highest_price * 100.0
-    gross_estimate = (current_price - entry_price) * quantity
-    exit_fee_estimate = current_price * quantity * exit_fee_rate
-    net_estimate = gross_estimate - entry_fee_paid - exit_fee_estimate
+    current_gain = (current - entry) / entry * 100.0
+    retrace = (highest - current) / highest * 100.0
+    gross_estimate = (current - entry) * qty
+    exit_fee_estimate = current * qty * fee_rate
+    net_estimate = gross_estimate - paid_entry_fee - exit_fee_estimate
+    if not all(isfinite(value) for value in (
+        current_gain, retrace, gross_estimate, exit_fee_estimate, net_estimate
+    )):
+        return {"triggered": False, "invalid_input": True, "net_pnl_estimate_after_fees": 0.0}
     triggered = bool(
-        max_profit_percent >= min_gain_percent
-        and retrace >= min_retrace_percent
-        and current_price < highest_price
+        peak_gain >= min_gain
+        and retrace >= min_retrace
+        and current < highest
         and net_estimate > 0.0
     )
     return {
         "triggered": triggered,
         "current_gain_percent": round(current_gain, 6),
-        "peak_gain_percent": round(float(max_profit_percent), 6),
+        "peak_gain_percent": round(peak_gain, 6),
         "retrace_percent": round(retrace, 6),
-        "min_gain_percent": float(min_gain_percent),
-        "min_retrace_percent": float(min_retrace_percent),
+        "min_gain_percent": min_gain,
+        "min_retrace_percent": min_retrace,
         "gross_pnl_estimate": round(gross_estimate, 8),
-        "entry_fee_paid": round(entry_fee_paid, 8),
+        "entry_fee_paid": round(paid_entry_fee, 8),
         "estimated_exit_fee": round(exit_fee_estimate, 8),
         "net_pnl_estimate_after_fees": round(net_estimate, 8),
-        "exit_fee_rate": round(float(exit_fee_rate), 8),
+        "exit_fee_rate": round(fee_rate, 8),
     }
 
 
@@ -253,7 +366,10 @@ def record_profit_protection_net_floor_shadow(
     existing = metadata.get("paper_profit_protection_shadow")
     created = not isinstance(existing, dict)
     stamp = observed_at or datetime.now(timezone.utc).isoformat()
-    if float(getattr(position, "exit_fee", 0.0) or 0.0) > 0.0:
+    existing_exit_fee = _finite_float(getattr(position, "exit_fee", 0.0) or 0.0)
+    if existing_exit_fee is None:
+        return False
+    if existing_exit_fee > 0.0:
         previous_first_seen = (
             existing.get("first_observed_at")
             if isinstance(existing, dict) else stamp
@@ -277,15 +393,28 @@ def record_profit_protection_net_floor_shadow(
         if status in {"TRIGGERED", "SKIPPED_PARTIAL_EXIT"}:
             return False
 
-    entry = float(getattr(position, "entry_price", 0.0) or 0.0)
-    current = float(getattr(position, "current_price", 0.0) or 0.0)
-    highest = float(getattr(position, "highest_price", 0.0) or 0.0)
-    quantity = float(getattr(position, "quantity", 0.0) or 0.0)
-    entry_fee_rate = float(getattr(calculator, "entry_fee_rate", 0.001) or 0.0)
-    exit_fee_rate = float(getattr(calculator, "exit_fee_rate", 0.001) or 0.0)
-    entry_fee_paid = float(getattr(position, "entry_fee", 0.0) or 0.0)
-    if entry_fee_paid <= 0.0 and entry > 0.0 and quantity > 0.0:
+    entry = _finite_float(getattr(position, "entry_price", 0.0) or 0.0)
+    current = _finite_float(getattr(position, "current_price", 0.0) or 0.0)
+    highest = _finite_float(getattr(position, "highest_price", 0.0) or 0.0)
+    quantity = _finite_float(getattr(position, "quantity", 0.0) or 0.0)
+    entry_fee_rate = _finite_float(getattr(calculator, "entry_fee_rate", 0.001))
+    exit_fee_rate = _finite_float(getattr(calculator, "exit_fee_rate", 0.001))
+    entry_fee_paid = _finite_float(getattr(position, "entry_fee", 0.0) or 0.0)
+    max_profit = _finite_float(getattr(position, "max_profit_percent", 0.0) or 0.0)
+    if any(value is None for value in (
+        entry, current, highest, quantity, entry_fee_rate, exit_fee_rate,
+        entry_fee_paid, max_profit,
+    )):
+        return False
+    if (
+        entry <= 0 or current <= 0 or highest <= 0 or quantity <= 0
+        or entry_fee_rate < 0 or not 0 <= exit_fee_rate < 1 or entry_fee_paid < 0
+    ):
+        return False
+    if entry_fee_paid <= 0.0:
         entry_fee_paid = entry * quantity * entry_fee_rate
+        if not isfinite(entry_fee_paid):
+            return False
 
     if not isinstance(existing, dict):
         existing = {
@@ -304,7 +433,7 @@ def record_profit_protection_net_floor_shadow(
         entry_price=entry,
         current_price=current,
         highest_price=highest,
-        max_profit_percent=float(getattr(position, "max_profit_percent", 0.0) or 0.0),
+        max_profit_percent=max_profit,
         quantity=quantity,
         entry_fee_paid=entry_fee_paid,
         exit_fee_rate=exit_fee_rate,
@@ -346,22 +475,40 @@ def profit_protection_trigger(
 
 
 def btc_recovery_eligible(score: dict[str, Any], *, btc_crashing: bool, pnl_percent: float, max_drawdown_percent: float = BTC_RECOVERY_MAX_DRAWDOWN_PERCENT) -> bool:
-    if btc_crashing or pnl_percent >= 0.0 or abs(pnl_percent) > max_drawdown_percent:
+    pnl = _finite_float(pnl_percent)
+    max_drawdown = _finite_float(max_drawdown_percent)
+    if (
+        not isinstance(score, dict) or btc_crashing or pnl is None or max_drawdown is None
+        or max_drawdown <= 0 or pnl >= 0.0 or abs(pnl) > max_drawdown
+    ):
+        return False
+    swing_score = _finite_float(score.get("swing_score", 0.0) or 0.0)
+    rsi5m = _finite_float(score.get("rsi5m", 100.0) or 100.0)
+    if swing_score is None or rsi5m is None:
         return False
     return bool(
-        float(score.get("swing_score", 0.0) or 0.0) >= 80.0
+        swing_score >= 80.0
         and score.get("swing_signal") == "BUY"
-        and float(score.get("rsi5m", 100.0) or 100.0) <= 45.0
+        and rsi5m <= 45.0
         and ("EMA100_TREND" in set(score.get("swing_reasons", []) or []) or bool(score.get("mtf_aligned_bullish")))
     )
 
 
 def btc_recovery_stop(entry_price: float, *, max_drawdown_percent: float = BTC_RECOVERY_MAX_DRAWDOWN_PERCENT) -> float:
-    return float(entry_price) * (1.0 - float(max_drawdown_percent) / 100.0)
+    entry = _finite_float(entry_price)
+    drawdown = _finite_float(max_drawdown_percent)
+    if entry is None or drawdown is None or entry <= 0 or not 0 < drawdown < 100:
+        raise ValueError("BTC recovery stop requires finite positive entry and drawdown in (0, 100)")
+    result = entry * (1.0 - drawdown / 100.0)
+    if not isfinite(result) or result <= 0:
+        raise ValueError("BTC recovery stop calculation is invalid")
+    return result
 
 
 def paper_stop_fill_price(stop_price: float, current_price: float) -> float:
     """Use the configured stop as the Paper fill when polling detects a breach."""
-    if stop_price <= 0 or current_price <= 0:
-        return float(current_price)
-    return float(stop_price) if current_price < stop_price else float(current_price)
+    stop = _finite_float(stop_price)
+    current = _finite_float(current_price)
+    if stop is None or current is None or stop <= 0 or current <= 0:
+        raise ValueError("Paper stop fill requires finite positive prices")
+    return stop if current < stop else current

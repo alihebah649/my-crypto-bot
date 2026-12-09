@@ -6,6 +6,7 @@ risk, and exit-policy facts for Brain reasoning without mutating trading state.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
 from typing import Any, Mapping, Optional
 
 
@@ -53,9 +54,23 @@ class BrainContextBuilder:
         recovery: Optional[Mapping[str, Any]] = None,
         exit_policy: Optional[Mapping[str, Any]] = None,
     ) -> BrainContext:
-        entry = float(getattr(position, "entry_price", 0.0) or 0.0)
-        current = float(getattr(position, "current_price", 0.0) or 0.0)
+        try:
+            entry = float(getattr(position, "entry_price", 0.0) or 0.0)
+            current = float(getattr(position, "current_price", 0.0) or 0.0)
+            age = float(age_minutes)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Brain position context contains invalid numeric values") from exc
+        if (
+            not all(math.isfinite(value) for value in (entry, current, age))
+            or entry < 0 or current < 0
+        ):
+            raise ValueError("Brain position context contains non-finite or negative values")
+        # Legacy lifecycle callers pass a negative age for unknown/clock-skewed
+        # positions; retain their established safe normalization to zero.
+        age = max(0.0, age)
         pnl = ((current - entry) / entry * 100.0) if entry > 0 else 0.0
+        if not math.isfinite(pnl):
+            raise ValueError("Brain position PnL calculation overflowed")
         return BrainContext(
             symbol=str(getattr(position, "symbol", "")),
             trade_mode=BrainContextBuilder._trade_mode(position),
@@ -63,7 +78,7 @@ class BrainContextBuilder:
             current_price=current,
             entry_price=entry,
             pnl_percent=pnl,
-            age_minutes=max(0.0, float(age_minutes)),
+            age_minutes=age,
             stop_loss=getattr(position, "stop_loss", None),
             take_profit=getattr(position, "take_profit", None),
             market=dict(market or {}),

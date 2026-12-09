@@ -7,6 +7,7 @@ The existing Binance WebSocket remains responsible for live updates.
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -26,7 +27,28 @@ SUPPORTED_INTERVALS = ("5m", "15m", "1h", "4h")
 DEFAULT_LIMITS = {"5m": 60, "15m": 150, "1h": 60, "4h": 60}
 
 
+def _finite_positive(value: Any, name: str) -> float:
+    try:
+        normalized = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BinanceSnapshotError(f"{name} must be finite and positive") from exc
+    if not math.isfinite(normalized) or normalized <= 0.0:
+        raise BinanceSnapshotError(f"{name} must be finite and positive")
+    return normalized
+
+
+def _validated_clock(value: Any) -> float:
+    try:
+        current = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BinanceSnapshotError("snapshot clock must be finite") from exc
+    if not math.isfinite(current) or current <= 0.0:
+        raise BinanceSnapshotError("snapshot clock must be finite and positive")
+    return current
+
+
 def _fetch_json(url: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> dict[str, Any]:
+    timeout = _finite_positive(timeout, "snapshot request timeout")
     request = urllib.request.Request(
         str(url),
         headers={"User-Agent": "shadow-trading-bot-binance-snapshot-consumer/1.0"},
@@ -44,7 +66,7 @@ def _fetch_json(url: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> dict[s
 
 def _normalise_candle(row: dict[str, Any]) -> dict[str, Any]:
     try:
-        return {
+        candle = {
             "open_time": int(row["open_time"]),
             "open": float(row["open"]),
             "high": float(row["high"]),
@@ -53,8 +75,21 @@ def _normalise_candle(row: dict[str, Any]) -> dict[str, Any]:
             "volume": float(row["volume"]),
             "close_time": int(row["close_time"]),
         }
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise BinanceSnapshotError("invalid kline row in snapshot") from exc
+
+    prices = (candle["open"], candle["high"], candle["low"], candle["close"])
+    if (
+        candle["open_time"] <= 0
+        or candle["close_time"] < candle["open_time"]
+        or not all(math.isfinite(value) and value > 0 for value in prices)
+        or not math.isfinite(candle["volume"])
+        or candle["volume"] < 0
+        or candle["high"] < max(candle["open"], candle["close"], candle["low"])
+        or candle["low"] > min(candle["open"], candle["close"], candle["high"])
+    ):
+        raise BinanceSnapshotError("non-finite or inconsistent kline row in snapshot")
+    return candle
 
 
 def _validate_snapshot(
@@ -65,27 +100,37 @@ def _validate_snapshot(
     max_stale_seconds: float,
     bootstrap_max_stale_seconds: float = DEFAULT_BOOTSTRAP_MAX_STALE_SECONDS,
 ) -> tuple[dict[str, Any], float, bool]:
-    if int(snapshot.get("schema_version", 0)) != 1:
+    current = _validated_clock(now)
+    max_stale = _finite_positive(max_stale_seconds, "max_stale_seconds")
+    bootstrap_max_stale = _finite_positive(
+        bootstrap_max_stale_seconds,
+        "bootstrap_max_stale_seconds",
+    )
+    if bootstrap_max_stale < max_stale:
+        raise BinanceSnapshotError(
+            "bootstrap_max_stale_seconds must be >= max_stale_seconds"
+        )
+    if type(snapshot.get("schema_version")) is not int or snapshot["schema_version"] != 1:
         raise BinanceSnapshotError("unsupported snapshot schema")
     if str(snapshot.get("source", "")) != "binance_spot_public_rest":
         raise BinanceSnapshotError("unexpected snapshot source")
 
     try:
         generated_at_ms = int(snapshot["generated_at_ms"])
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise BinanceSnapshotError("missing generated_at_ms") from exc
 
     generated_at = generated_at_ms / 1000.0
-    age = now - generated_at
+    age = current - generated_at
     if age < -30.0:
         raise BinanceSnapshotError("snapshot timestamp is unexpectedly in the future")
     bootstrap_stale = False
-    if age > float(max_stale_seconds):
-        if age <= float(bootstrap_max_stale_seconds):
+    if age > max_stale:
+        if age <= bootstrap_max_stale:
             bootstrap_stale = True
         else:
             raise BinanceSnapshotError(
-                f"snapshot is too stale: age={age:.1f}s max={max_stale_seconds:.1f}s bootstrap_max={bootstrap_max_stale_seconds:.1f}s"
+                f"snapshot is too stale: age={age:.1f}s max={max_stale:.1f}s bootstrap_max={bootstrap_max_stale:.1f}s"
             )
 
     expected = {str(symbol).upper() for symbol in expected_symbols}
@@ -99,6 +144,28 @@ def _validate_snapshot(
         payload = symbols.get(symbol)
         if not isinstance(payload, dict):
             raise BinanceSnapshotError(f"{symbol} payload is invalid")
+        ticker = payload.get("ticker")
+        if not isinstance(ticker, dict):
+            raise BinanceSnapshotError(f"{symbol} ticker is invalid")
+        try:
+            last_price = float(ticker.get("lastPrice", ticker.get("c")))
+        except (TypeError, ValueError) as exc:
+            raise BinanceSnapshotError(f"{symbol} ticker price is invalid") from exc
+        if not math.isfinite(last_price) or last_price <= 0:
+            raise BinanceSnapshotError(f"{symbol} ticker price must be finite and positive")
+        for field in ("bidPrice", "askPrice", "quoteVolume", "volume"):
+            if field not in ticker:
+                continue
+            try:
+                ticker_value = float(ticker[field])
+            except (TypeError, ValueError) as exc:
+                raise BinanceSnapshotError(f"{symbol} ticker {field} is invalid") from exc
+            if not math.isfinite(ticker_value) or ticker_value < 0:
+                raise BinanceSnapshotError(f"{symbol} ticker {field} must be finite and non-negative")
+        bid = float(ticker.get("bidPrice", 0.0) or 0.0)
+        ask = float(ticker.get("askPrice", 0.0) or 0.0)
+        if bid > 0 and ask > 0 and bid > ask:
+            raise BinanceSnapshotError(f"{symbol} ticker bid exceeds ask")
         klines = payload.get("klines")
         if not isinstance(klines, dict):
             raise BinanceSnapshotError(f"{symbol} klines container is invalid")
@@ -113,7 +180,7 @@ def _validate_snapshot(
                 candle = _normalise_candle(row)
                 if candle["open_time"] <= previous:
                     raise BinanceSnapshotError(f"{symbol} {interval} is not strictly chronological")
-                if candle["close_time"] >= int(now * 1000):
+                if candle["close_time"] >= int(current * 1000):
                     raise BinanceSnapshotError(f"{symbol} {interval} contains an unclosed candle")
                 previous = candle["open_time"]
     return symbols, generated_at, bootstrap_stale
@@ -151,14 +218,24 @@ def hydrate_market_data_manager(
             "cache_symbols contains symbols outside the validated universe"
         )
 
-    current = time.time() if now is None else float(now)
+    current = _validated_clock(time.time() if now is None else now)
+    timeout = _finite_positive(timeout, "snapshot request timeout")
+    max_stale = _finite_positive(max_stale_seconds, "max_stale_seconds")
+    bootstrap_max_stale = _finite_positive(
+        bootstrap_max_stale_seconds,
+        "bootstrap_max_stale_seconds",
+    )
+    if bootstrap_max_stale < max_stale:
+        raise BinanceSnapshotError(
+            "bootstrap_max_stale_seconds must be >= max_stale_seconds"
+        )
     snapshot = _fetch_json(snapshot_url, timeout=timeout)
     symbols, generated_at, bootstrap_stale = _validate_snapshot(
         snapshot,
         expected,
         now=current,
-        max_stale_seconds=max_stale_seconds,
-        bootstrap_max_stale_seconds=bootstrap_max_stale_seconds,
+        max_stale_seconds=max_stale,
+        bootstrap_max_stale_seconds=bootstrap_max_stale,
     )
 
     written = 0

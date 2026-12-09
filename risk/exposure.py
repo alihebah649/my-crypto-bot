@@ -1,3 +1,5 @@
+import math
+
 from core.portfolio_engine import PortfolioState
 
 
@@ -19,14 +21,21 @@ class PortfolioExposure:
         exposure = 0.0
 
         for position in self.portfolio.open_positions.values():
-
-            if position.is_open:
-
-                exposure += (
-                    position.quantity
-                    * position.entry_price
-                )
-
+            if not position.is_open:
+                continue
+            try:
+                quantity = float(position.quantity)
+                entry_price = float(position.entry_price)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("open position exposure must be finite") from exc
+            if (
+                not math.isfinite(quantity) or quantity <= 0
+                or not math.isfinite(entry_price) or entry_price <= 0
+            ):
+                raise ValueError("open position exposure must be finite and positive")
+            exposure += quantity * entry_price
+            if not math.isfinite(exposure):
+                raise ValueError("portfolio exposure overflowed")
         return exposure
 
     # ---------------------------------------------------------
@@ -41,7 +50,17 @@ class PortfolioExposure:
         if not p.is_open:
             return 0.0
 
-        return p.quantity * p.entry_price
+        try:
+            quantity = float(p.quantity)
+            entry_price = float(p.entry_price)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("position value must be finite") from exc
+        value = quantity * entry_price
+        if not math.isfinite(quantity) or not math.isfinite(entry_price) or not math.isfinite(value):
+            raise ValueError("position value must be finite")
+        if quantity < 0 or entry_price < 0 or value < 0:
+            raise ValueError("position value must be non-negative")
+        return value
 
     # ---------------------------------------------------------
 

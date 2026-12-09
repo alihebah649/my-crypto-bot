@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import math
 import os
 import threading
 import time
@@ -157,6 +158,17 @@ _market_data_manager = MarketDataManager(
 _legacy.market_data_manager = _market_data_manager
 _legacy._market_data_manager_installed = True
 
+def _finite_seconds_env(name: str, default: float, minimum: float) -> float:
+    raw = os.getenv(name, str(default))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number of seconds") from exc
+    if not math.isfinite(value) or value < minimum:
+        raise ValueError(f"{name} must be finite and >= {minimum}")
+    return value
+
+
 # Warm-start Binance-owned market data only when the release-asset URL is
 # explicitly configured. MIXED mode hydrates Binance's shard only; it must never
 # populate Bybit-owned cache entries with Binance candles.
@@ -171,18 +183,12 @@ _BINANCE_MARKET_DATA_RELAY_FALLBACK_TOKEN = os.getenv(
 _BINANCE_MARKET_DATA_SNAPSHOT_URL = os.getenv(
     "BINANCE_MARKET_DATA_SNAPSHOT_URL", ""
 ).strip()
-try:
-    _BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE = float(
-        os.getenv("BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE", "900")
-    )
-except (TypeError, ValueError):
-    _BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE = 900.0
-try:
-    _BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE = float(
-        os.getenv("BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE", "21600")
-    )
-except (TypeError, ValueError):
-    _BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE = 21600.0
+_BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE = _finite_seconds_env(
+    "BINANCE_MARKET_DATA_SNAPSHOT_MAX_AGE", 900.0, 60.0
+)
+_BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE = _finite_seconds_env(
+    "BINANCE_MARKET_DATA_SNAPSHOT_BOOTSTRAP_MAX_AGE", 21600.0, 60.0
+)
 
 if (
     PAPER_VENUE_MODE in {"MIXED", "BINANCE_ONLY_LAB"}
@@ -256,9 +262,11 @@ def _retry_after_seconds(exc: Exception, default: float) -> float:
     header = response.headers.get("Retry-After") if response is not None else None
     if header:
         try:
-            return max(1.0, float(header))
-        except (TypeError, ValueError):
-            pass
+            retry_after = float(header)
+        except (TypeError, ValueError, OverflowError):
+            retry_after = float("nan")
+        if math.isfinite(retry_after):
+            return max(1.0, retry_after)
     return default
 
 
@@ -371,6 +379,40 @@ def _lab_kline_payload_matches_venue(payload) -> bool:
     )
 
 
+def _valid_kline_history(payload) -> bool:
+    """Validate cached candles before they can be used as market evidence."""
+    if not isinstance(payload, (list, tuple)) or not payload:
+        return False
+    previous_open_time = -1.0
+    for row in payload:
+        if not isinstance(row, dict):
+            return False
+        try:
+            open_time = float(row.get("open_time"))
+            close_time = float(row.get("close_time"))
+            open_price = float(row.get("open"))
+            high_price = float(row.get("high"))
+            low_price = float(row.get("low"))
+            close_price = float(row.get("close"))
+            volume = float(row.get("volume"))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        values = (open_time, close_time, open_price, high_price, low_price, close_price, volume)
+        if not all(math.isfinite(value) for value in values):
+            return False
+        if (
+            open_time <= 0 or close_time <= open_time
+            or open_time <= previous_open_time
+            or open_price <= 0 or high_price <= 0 or low_price <= 0 or close_price <= 0
+            or volume < 0
+            or high_price < max(open_price, low_price, close_price)
+            or low_price > min(open_price, high_price, close_price)
+        ):
+            return False
+        previous_open_time = open_time
+    return True
+
+
 def _lab_ticker_fallback(symbols: list[str]) -> dict[str, dict]:
     global _LAB_TICKER_FALLBACK_CACHE
     now = time.time()
@@ -452,16 +494,18 @@ def _guarded_fetch_24h_tickers(symbols=None):
                 try:
                     ticker = stream.get_latest_ticker(symbol)
                     received_at = float((ticker or {}).get("received_at", 0.0) or 0.0)
-                    stale_after = float(
-                        getattr(stream, "stale_after_seconds", 30.0)
-                    )
+                    stale_after = float(getattr(stream, "stale_after_seconds", 30.0))
                 except Exception:
                     ticker = None
                     received_at = 0.0
                     stale_after = 30.0
                 if (
                     isinstance(ticker, dict)
+                    and math.isfinite(received_at)
                     and received_at > 0.0
+                    and received_at <= time.time() + 30.0
+                    and math.isfinite(stale_after)
+                    and stale_after > 0.0
                     and time.time() - received_at <= stale_after
                 ):
                     result[symbol] = dict(ticker)
@@ -664,7 +708,13 @@ def _lab_kline_cold_start(
             _set_okx_block(exc, f"/api/v5/market/candles:{symbol}:{interval}")
             return []
 
-    if not data:
+    if not _valid_kline_history(data):
+        _legacy.logger.warning(
+            "[MARKET-DATA-VALIDATION] rejected malformed candle history venue=%s symbol=%s interval=%s",
+            PAPER_VENUE_MODE,
+            symbol,
+            interval,
+        )
         return []
     fetched_at = time.time()
     with _kline_cache_lock:
@@ -704,11 +754,8 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
                 if isinstance(mtf_by_symbol, dict)
                 else []
             )
-            if isinstance(mtf_hourly, list) and len(mtf_hourly) >= 6:
-                return [
-                    dict(candle) if isinstance(candle, dict) else candle
-                    for candle in mtf_hourly[-6:]
-                ]
+            if isinstance(mtf_hourly, list) and len(mtf_hourly) >= 6 and _valid_kline_history(mtf_hourly[-6:]):
+                return [dict(candle) for candle in mtf_hourly[-6:]]
         except Exception:
             # A failed cache reuse must not replace the original crash-guard
             # fetch/cache fallback.
@@ -722,13 +769,30 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
     cache_key = f"{str(interval)}:{str(symbol).upper()}:{int(limit)}"
     if manager is not None:
         try:
-            manager_cache = manager.cache.get(cache_key)
+            manager_cache = manager.get_for_analysis(str(interval), cache_key, now=now)
+            if manager_cache is not None and not _valid_kline_history(manager_cache.payload):
+                manager_cache = None
         except Exception:
             manager_cache = None
 
     with _kline_cache_lock:
         cached = _kline_cache.get(key)
-        cached_age = None if cached is None else max(0.0, now - cached[0])
+        try:
+            cached_timestamp = float(cached[0]) if cached is not None else float("nan")
+        except (TypeError, ValueError, OverflowError):
+            cached_timestamp = float("nan")
+        if (
+            cached is not None
+            and (
+                not math.isfinite(cached_timestamp)
+                or cached_timestamp <= 0.0
+                or cached_timestamp - now > 30.0
+                or not _valid_kline_history(cached[1])
+            )
+        ):
+            _kline_cache.pop(key, None)
+            cached = None
+        cached_age = None if cached is None else max(0.0, now - cached_timestamp)
         if PAPER_VENUE_LAB and cached is not None and not _lab_kline_payload_matches_venue(cached[1]):
             # A service may be switched from Binance to OKX while its state
             # directory survives. Never seed or return another venue's candles.
@@ -742,7 +806,7 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
                     try:
                         stream.seed_kline_history(symbol, interval, cached[1])
                         ws_rows = stream.get_kline_history(symbol, interval, limit)
-                        if len(ws_rows) >= int(limit):
+                        if len(ws_rows) >= int(limit) and _valid_kline_history(ws_rows):
                             _sync_bybit_ws_kline_manager_cache(manager, cache_key, ws_rows, stream)
                             return ws_rows
                     except Exception:
@@ -757,16 +821,24 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
 
     if manager_cache is not None:
         try:
-            manager_age = max(0.0, now - float(manager_cache.fetched_at))
-            payload = manager_cache.payload
-            if manager_age < ttl:
+            manager_fetched_at = float(manager_cache.fetched_at)
+            if (
+                not math.isfinite(manager_fetched_at)
+                or manager_fetched_at <= 0.0
+                or manager_fetched_at - now > 30.0
+            ):
+                manager_cache = None
+            else:
+                manager_age = max(0.0, now - manager_fetched_at)
+            payload = manager_cache.payload if manager_cache is not None else None
+            if manager_cache is not None and manager_age < ttl:
                 if PAPER_VENUE_LAB:
                     stream = _lab_stream_for_mode()
                     if stream is not None:
                         try:
                             stream.seed_kline_history(symbol, interval, payload)
                             ws_rows = stream.get_kline_history(symbol, interval, limit)
-                            if len(ws_rows) >= int(limit):
+                            if len(ws_rows) >= int(limit) and _valid_kline_history(ws_rows):
                                 _sync_bybit_ws_kline_manager_cache(manager, cache_key, ws_rows, stream)
                                 return ws_rows
                         except Exception:
@@ -784,7 +856,7 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
                 ws_rows = stream.get_kline_history(symbol, interval, limit)
             except Exception:
                 ws_rows = []
-            if len(ws_rows) >= int(limit):
+            if len(ws_rows) >= int(limit) and _valid_kline_history(ws_rows):
                 _sync_bybit_ws_kline_manager_cache(manager, cache_key, ws_rows, stream)
                 return ws_rows
 
@@ -812,12 +884,18 @@ def _guarded_fetch_klines(symbol: str, interval: str, limit: int):
             if manager_cache is None:
                 return cached[1] if cached is not None else []
             try:
-                stale_age = max(0.0, now - float(manager_cache.fetched_at))
-                stale_max = float(
-                    manager.policies[str(interval)].stale_max_age_seconds
-                )
-                if stale_age <= stale_max:
-                    return manager_cache.payload
+                manager_fetched_at = float(manager_cache.fetched_at)
+                stale_max = float(manager.policies[str(interval)].stale_max_age_seconds)
+                if (
+                    math.isfinite(manager_fetched_at)
+                    and manager_fetched_at > 0.0
+                    and manager_fetched_at - now <= 30.0
+                    and math.isfinite(stale_max)
+                    and stale_max > 0.0
+                ):
+                    stale_age = max(0.0, now - manager_fetched_at)
+                    if stale_age <= stale_max:
+                        return manager_cache.payload
             except (KeyError, TypeError, ValueError, AttributeError):
                 pass
             return cached[1] if cached is not None else []
@@ -1432,6 +1510,10 @@ def _home():
         "scalp_max_open_positions": runtime.risk_config.exposure.max_scalp_positions,
         "swing_max_open_positions": runtime.risk_config.exposure.max_swing_positions,
         "metrics": getattr(metrics, "__dict__", str(metrics)),
+        "paper_state_reconciliation": runtime.last_paper_state_reconciliation,
+        "paper_state_ready_for_entry": bool(
+            runtime.last_paper_state_reconciliation.get("ready_for_entry", False)
+        ),
         "score_threshold": SWING_SCORE_THRESHOLD,
         "scalp_score_threshold": SCALP_SCORE_THRESHOLD,
         "swing_score_threshold": SWING_SCORE_THRESHOLD,
@@ -1492,6 +1574,7 @@ def _diagnostics():
         "scores": rows,
         "score_errors": getattr(_legacy, "last_score_diagnostics", {}),
         "market_data_guard": _market_data_guard_snapshot(),
+        "paper_state_reconciliation": runtime.last_paper_state_reconciliation,
         "entry_diagnostics": runtime.last_entry_diagnostics,
     }
     # Keep the core diagnostics route fast and bounded. Do not execute the

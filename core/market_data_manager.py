@@ -8,7 +8,9 @@ data that may be used for a new paper entry.
 from __future__ import annotations
 
 import json
+import math
 import os
+from copy import deepcopy
 import threading
 import time
 from dataclasses import dataclass
@@ -23,6 +25,21 @@ class CachePolicy:
     fresh_ttl_seconds: float
     stale_max_age_seconds: float
 
+    def __post_init__(self) -> None:
+        try:
+            fresh = float(self.fresh_ttl_seconds)
+            stale = float(self.stale_max_age_seconds)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("cache freshness windows must be finite and positive") from exc
+        if not math.isfinite(fresh) or fresh <= 0:
+            raise ValueError("fresh_ttl_seconds must be finite and positive")
+        if not math.isfinite(stale) or stale <= 0:
+            raise ValueError("stale_max_age_seconds must be finite and positive")
+        if stale < fresh:
+            raise ValueError("stale_max_age_seconds must be >= fresh_ttl_seconds")
+        object.__setattr__(self, "fresh_ttl_seconds", fresh)
+        object.__setattr__(self, "stale_max_age_seconds", stale)
+
 
 @dataclass(frozen=True)
 class CacheSnapshot:
@@ -31,9 +48,50 @@ class CacheSnapshot:
     fetched_at: float
     payload: Any
 
+    def __post_init__(self) -> None:
+        try:
+            fetched_at = float(self.fetched_at)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("cache fetched_at must be finite") from exc
+        if not math.isfinite(fetched_at) or not _contains_only_finite_numbers(self.payload):
+            raise ValueError("cache timestamp and payload must contain only finite numbers")
+        object.__setattr__(self, "fetched_at", fetched_at)
+
     @property
     def age_seconds(self) -> float:
-        return max(0.0, time.time() - self.fetched_at)
+        age = time.time() - self.fetched_at
+        if not math.isfinite(age):
+            raise ValueError("cache age is not finite")
+        return max(0.0, age)
+
+
+def _contains_only_finite_numbers(value: Any) -> bool:
+    """Validate JSON-shaped cache data without accepting NaN/Infinity/overflow."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return False
+    if isinstance(value, Mapping):
+        return all(
+            isinstance(key, (str, int, float, bool))
+            and _contains_only_finite_numbers(key)
+            and _contains_only_finite_numbers(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return all(_contains_only_finite_numbers(item) for item in value)
+    return True
+
+
+def _validated_now(now: float | None) -> float:
+    try:
+        current = float(time.time() if now is None else now)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("market-data clock must be finite") from exc
+    if not math.isfinite(current):
+        raise ValueError("market-data clock must be finite")
+    return current
 
 
 class PersistentMarketDataCache:
@@ -44,21 +102,38 @@ class PersistentMarketDataCache:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._data: dict[str, dict[str, Any]] = {}
+        self._persisted_data: dict[str, dict[str, Any]] = {}
         self._load()
+        self._persisted_data = deepcopy(self._data)
 
     def _load(self) -> None:
         try:
             with self.path.open("r", encoding="utf-8") as handle:
                 raw = json.load(handle)
-            self._data = raw if isinstance(raw, dict) else {}
+            if not isinstance(raw, dict):
+                self._data = {}
+                return
+            valid: dict[str, dict[str, Any]] = {}
+            for key, row in raw.items():
+                if not isinstance(row, dict) or "fetched_at" not in row:
+                    continue
+                try:
+                    fetched_at = float(row["fetched_at"])
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                payload = row.get("payload")
+                if math.isfinite(fetched_at) and _contains_only_finite_numbers(payload):
+                    valid[str(key)] = {"fetched_at": fetched_at, "payload": payload}
+            self._data = valid
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             self._data = {}
 
     def _save(self) -> None:
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(self._data, handle, ensure_ascii=False, separators=(",", ":"))
+            json.dump(self._data, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         os.replace(temporary, self.path)
+        self._persisted_data = deepcopy(self._data)
 
     def put(
         self,
@@ -68,18 +143,41 @@ class PersistentMarketDataCache:
         fetched_at: float | None = None,
         persist: bool = True,
     ) -> None:
+        timestamp = _validated_now(fetched_at)
+        if not _contains_only_finite_numbers(payload):
+            raise ValueError("cache payload must contain only finite numbers")
+        normalized_key = str(key)
         with self._lock:
-            self._data[str(key)] = {
-                "fetched_at": float(time.time() if fetched_at is None else fetched_at),
-                "payload": payload,
+            existed = normalized_key in self._data
+            previous = self._data.get(normalized_key)
+            self._data[normalized_key] = {
+                "fetched_at": timestamp,
+                "payload": deepcopy(payload),
             }
             if persist:
-                self._save()
+                try:
+                    self._save()
+                except Exception:
+                    # Keep the in-memory view aligned with the last durable
+                    # snapshot. A failed write must not expose an uncommitted
+                    # cache value that disappears after process restart.
+                    if existed:
+                        self._data[normalized_key] = previous
+                    else:
+                        self._data.pop(normalized_key, None)
+                    raise
 
     def flush(self) -> None:
         """Persist the current in-memory cache snapshot atomically."""
         with self._lock:
-            self._save()
+            try:
+                self._save()
+            except Exception:
+                # Deferred puts are a batch. If the durable flush fails,
+                # restore the last fully committed cache rather than leaving
+                # an unpersisted batch visible only until the next restart.
+                self._data = deepcopy(self._persisted_data)
+                raise
 
     def get(self, key: str) -> CacheSnapshot | None:
         with self._lock:
@@ -87,7 +185,7 @@ class PersistentMarketDataCache:
             if not isinstance(row, dict) or "fetched_at" not in row:
                 return None
             try:
-                return CacheSnapshot(float(row["fetched_at"]), row.get("payload"))
+                return CacheSnapshot(float(row["fetched_at"]), deepcopy(row.get("payload")))
             except (TypeError, ValueError):
                 return None
 
@@ -115,10 +213,10 @@ class MarketDataManager:
         policies: Mapping[str, CachePolicy] | None = None,
     ):
         symbols = [str(symbol).upper() for symbol in ticker_symbols]
-        if ticker_batch_size <= 0:
+        if int(ticker_batch_size) <= 0:
             raise ValueError("ticker_batch_size must be positive")
-        if ticker_group_interval_seconds <= 0:
-            raise ValueError("ticker_group_interval_seconds must be positive")
+        if not math.isfinite(float(ticker_group_interval_seconds)) or ticker_group_interval_seconds <= 0:
+            raise ValueError("ticker_group_interval_seconds must be finite and positive")
         self.cache = cache
         self.symbols = symbols
         self.ticker_batch_size = int(ticker_batch_size)
@@ -127,8 +225,8 @@ class MarketDataManager:
         self.kline_wave_interval_seconds = float(kline_wave_interval_seconds)
         if self.kline_wave_count <= 0:
             raise ValueError("kline_wave_count must be positive")
-        if self.kline_wave_interval_seconds <= 0:
-            raise ValueError("kline_wave_interval_seconds must be positive")
+        if not math.isfinite(self.kline_wave_interval_seconds) or self.kline_wave_interval_seconds <= 0:
+            raise ValueError("kline_wave_interval_seconds must be finite and positive")
         self.policies = dict(policies or {
             "ticker": CachePolicy(fresh_ttl_seconds=75.0, stale_max_age_seconds=300.0),
             "5m": CachePolicy(fresh_ttl_seconds=310.0, stale_max_age_seconds=900.0),
@@ -170,7 +268,7 @@ class MarketDataManager:
         use bounded-stale cache data for analysis; entry freshness remains a
         separate safety gate.
         """
-        current = time.time() if now is None else float(now)
+        current = _validated_now(now)
         with self._lock:
             if current < self._next_kline_wave_at:
                 return dict(self._last_kline_wave, claimed=False)
@@ -218,7 +316,9 @@ class MarketDataManager:
         snapshot = self.cache.get(key)
         if snapshot is None:
             return True
-        current = time.time() if now is None else float(now)
+        current = _validated_now(now)
+        if snapshot.fetched_at - current > 30.0:
+            return True
         return current - snapshot.fetched_at >= policy.fresh_ttl_seconds
 
     def get_for_analysis(self, dataset: str, key: str, *, now: float | None = None) -> CacheSnapshot | None:
@@ -227,7 +327,9 @@ class MarketDataManager:
         snapshot = self.cache.get(key)
         if snapshot is None:
             return None
-        current = time.time() if now is None else float(now)
+        current = _validated_now(now)
+        if snapshot.fetched_at - current > 30.0:
+            return None
         age = max(0.0, current - snapshot.fetched_at)
         if age <= policy.stale_max_age_seconds:
             return snapshot
@@ -239,7 +341,9 @@ class MarketDataManager:
         snapshot = self.cache.get(key)
         if snapshot is None:
             return False
-        current = time.time() if now is None else float(now)
+        current = _validated_now(now)
+        if snapshot.fetched_at - current > 30.0:
+            return False
         return max(0.0, current - snapshot.fetched_at) < policy.fresh_ttl_seconds
 
     def refresh_ticker_group(
@@ -249,7 +353,7 @@ class MarketDataManager:
         now: float | None = None,
     ) -> dict[str, Any]:
         """Fetch at most one ticker group and merge it into the persistent cache."""
-        current = time.time() if now is None else float(now)
+        current = _validated_now(now)
         with self._lock:
             if current < self._next_ticker_refresh_at:
                 return {}
@@ -286,13 +390,16 @@ class MarketDataManager:
                 snapshot = self.cache.get(key)
                 if snapshot is None:
                     continue
+                clock_skew = snapshot.fetched_at - now
                 age = max(0.0, now - snapshot.fetched_at)
+                future_timestamp = clock_skew > 30.0
                 entries.append({
                     "key": key,
                     "age_seconds": round(age, 3),
-                    "fresh": age < policy.fresh_ttl_seconds,
-                    "analysis_available": age <= policy.stale_max_age_seconds,
-                    "entry_safe": age < policy.fresh_ttl_seconds,
+                    "fresh": not future_timestamp and age < policy.fresh_ttl_seconds,
+                    "analysis_available": not future_timestamp and age <= policy.stale_max_age_seconds,
+                    "entry_safe": not future_timestamp and age < policy.fresh_ttl_seconds,
+                    "future_timestamp": future_timestamp,
                 })
             report[dataset] = {
                 "fresh_ttl_seconds": policy.fresh_ttl_seconds,

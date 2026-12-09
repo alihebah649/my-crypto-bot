@@ -173,3 +173,19 @@ def test_account_replica_startup_scope_mismatch_blocks_resume():
     )
     assert snapshot.result.safe_to_resume is False
     assert any(i.code == "ACCOUNT_SCOPE_MISMATCH" for i in snapshot.result.issues)
+
+import pytest
+
+
+@pytest.mark.parametrize("field,value", [
+    ("free", "NaN"),
+    ("locked", "Infinity"),
+    ("free", "-1"),
+    ("locked", "-0.5"),
+])
+def test_startup_reconciliation_rejects_non_finite_or_negative_exchange_balances(field, value):
+    row = {"asset": "ADA", "free": "10", "locked": "0"}
+    row[field] = value
+    client = FakeClient([row], {})
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        BinanceStartupReconciliation(client, ["ADAUSDT"]).reconcile([])

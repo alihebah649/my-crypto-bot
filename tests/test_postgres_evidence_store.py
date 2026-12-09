@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from core.postgres_evidence_store import PostgresEvidenceStore
+from core.postgres_evidence_store import PostgresEvidenceStore, safe_database_error
 from core import render_egress_metrics
 
 
@@ -549,3 +549,73 @@ def test_retention_count_checks_are_amortized_without_changing_record_ceiling(mo
 
     assert calls["count"] == 2
     assert store.count() == 3
+
+
+def test_postgres_store_rejects_nested_non_finite_values_before_database_io():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_OUTCOME",
+        connect_factory=connect,
+    )
+
+    assert store.append({
+        "record_id": "BAD-NAN",
+        "metrics": {"net_pnl": float("nan")},
+    }) is False
+    assert store.append_many([{
+        "record_id": "BAD-INF",
+        "rows": [{"fee": float("inf")}],
+    }]) == 0
+    assert store.upsert({
+        "record_id": "BAD-NEG-INF",
+        "metrics": {"drawdown": float("-inf")},
+    }) is False
+
+    assert store.last_error is not None
+    assert "non-finite" in store.last_error
+    assert db.schema_created is False
+    assert db.rows == {}
+
+
+def test_postgres_store_continues_accepting_finite_numeric_evidence():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_OUTCOME",
+        connect_factory=connect,
+    )
+
+    assert store.append({
+        "record_id": "FINITE",
+        "metrics": {"net_pnl": -1.25, "win_rate": 0.5},
+    }) is True
+    assert store.last_error is None
+    assert len(db.rows) == 1
+
+
+
+def test_safe_database_error_redacts_embedded_connection_urls_and_key_value_secrets():
+    error = RuntimeError(
+        'invalid channel_binding value: "require://paper_user:supersecret@ep-neon.example/neondb"'
+    )
+
+    sanitized = safe_database_error(error)
+
+    assert "supersecret" not in sanitized
+    assert "paper_user" not in sanitized
+    assert "[REDACTED_DATABASE_URL]" in sanitized
+
+    key_value = safe_database_error("OperationalError: password=secret user=paper")
+    assert "secret" not in key_value
+    assert "paper" not in key_value
+    assert "password=[REDACTED]" in key_value
+    assert "user=[REDACTED]" in key_value

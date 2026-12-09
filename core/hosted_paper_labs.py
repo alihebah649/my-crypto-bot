@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import replace
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -37,7 +38,7 @@ from core.paper_risk_overlay import (
     record_profit_protection_net_floor_shadow,
     strong_bullish_btc_exception,
 )
-from core.postgres_evidence_store import PostgresEvidenceStore
+from core.postgres_evidence_store import PostgresEvidenceStore, safe_database_error
 from core.venue_ticker_poller import VenueTickerPoller
 from dual_mode_strategy import score_symbol
 from engine.entry_v2_adapter import EntryV2MarketFacts
@@ -222,11 +223,14 @@ class _VenueLab:
             and callable(ticker_publisher)
         ):
             try:
+                # MAIN-hosted BYBIT/OKX labs run beside the authoritative bot
+                # on Render. Keep this REST fallback aligned with the validated
+                # 30-second low-egress cadence; ticker freshness accepts <=60s.
                 ticker_poll_interval = float(
-                    os.getenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", "5")
+                    os.getenv("PAPER_HOSTED_LAB_TICKER_POLL_INTERVAL_SECONDS", "30")
                 )
             except (TypeError, ValueError):
-                ticker_poll_interval = 5.0
+                ticker_poll_interval = 30.0
             ticker_poll_interval = max(5.0, min(30.0, ticker_poll_interval))
             ticker_mode_setter(False)
             self._ticker_poller = VenueTickerPoller(
@@ -305,6 +309,9 @@ class _VenueLab:
             fee_rate=fee_rate,
             execution_adapter=self.adapter,
             position_repository=self.repository,
+            # This lab already owns a venue-specific PostgresPaperLabState.
+            # Do not attach it to MAIN's RENDER_SERVICE_ID runtime-state key.
+            paper_state_store_enabled=False,
         )
         # The MAIN runtime installs this lane-aware account view so Part-6
         # enforces the separate 15-SCALP / 10-SWING ceilings correctly.
@@ -576,19 +583,55 @@ class _VenueLab:
     def _btc_crash_state(self, now: float) -> tuple[bool, bool, float | None]:
         """Return (context_ready, crashing, drop_percent) from this venue's BTC feed."""
         rows = self.stream.get_kline_history("BTCUSDT", "1h", 60)
-        closed = rows[:-1] if len(rows) > 1 else rows
-        if len(closed) < 3 or not rows:
+        if not rows:
             return False, False, None
         try:
+            current_time = float(now)
             received = float(rows[-1].get("received_at") or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, AttributeError):
             return False, False, None
-        if received <= 0.0 or max(0.0, float(now) - received) > 180.0:
+        if (
+            not math.isfinite(current_time)
+            or current_time <= 0.0
+            or not math.isfinite(received)
+            or received <= 0.0
+            or max(0.0, current_time - received) > 180.0
+        ):
             return False, False, None
-        recent_high = max(float(row.get("close") or 0.0) for row in closed[-3:])
-        current = float(closed[-1].get("close") or 0.0)
-        if recent_high <= 0.0 or current <= 0.0:
+
+        now_ms = current_time * 1000.0
+        closed: list[Mapping[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            # Explicit exchange confirmation takes precedence over row order.
+            # This also removes stale unconfirmed candles left behind after a
+            # WebSocket reconnect missed their final confirmation event.
+            if (
+                ("is_closed" in row and not isinstance(row.get("is_closed"), bool))
+                or row.get("is_closed") is False
+            ):
+                continue
+            try:
+                close_time = float(row.get("close_time"))
+                close_price = float(row.get("close"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if (
+                not math.isfinite(close_time)
+                or close_time <= 0.0
+                or close_time >= now_ms
+                or not math.isfinite(close_price)
+                or close_price <= 0.0
+            ):
+                continue
+            closed.append(row)
+
+        if len(closed) < 3:
             return False, False, None
+        recent = closed[-3:]
+        recent_high = max(float(row["close"]) for row in recent)
+        current = float(recent[-1]["close"])
         drop_percent = (current - recent_high) / recent_high * 100.0
         return True, drop_percent <= -3.0, drop_percent
 
@@ -1325,7 +1368,7 @@ class _VenueLab:
             self.persistence_error = None
             return True
         except Exception as exc:
-            self.persistence_error = f"{type(exc).__name__}: {exc}"
+            self.persistence_error = safe_database_error(exc)
             logger.error(
                 "[HOSTED-PAPER-LAB] state persistence blocked venue=%s error=%s",
                 self.venue,
@@ -1650,7 +1693,7 @@ class HostedPaperLabRunner:
                     pass
             self.labs.clear()
             self.enabled = False
-            self.start_error = f"{type(exc).__name__}: {exc}"
+            self.start_error = safe_database_error(exc)
             logger.error("[HOSTED-PAPER-LABS] disabled during restore: %s", self.start_error)
 
     def _sample_startup_memory(self, venue: str) -> None:
@@ -1810,10 +1853,10 @@ class HostedPaperLabRunner:
             )
         except Exception as exc:
             self._warmup_sequence_status = "ERROR"
-            self.start_error = f"{type(exc).__name__}: {exc}"
+            self.start_error = safe_database_error(exc)
             self._apply_resource_shutdown(status="ERROR")
             self._warmup_sequence_current = None
-            logger.exception("[HOSTED-PAPER-LABS] sequential warmup failed")
+            logger.error("[HOSTED-PAPER-LABS] sequential warmup failed error=%s", safe_database_error(exc))
 
     def process_cycle(self) -> None:
         if not self.enabled:
@@ -1831,8 +1874,8 @@ class HostedPaperLabRunner:
                 try:
                     lab.process_cycle(scan_new_entries=scan_enabled)
                 except Exception as exc:
-                    lab.last_error = f"{type(exc).__name__}: {exc}"
-                    logger.exception("[HOSTED-PAPER-LAB] cycle failed venue=%s", venue)
+                    lab.last_error = safe_database_error(exc)
+                    logger.error("[HOSTED-PAPER-LAB] cycle failed venue=%s error=%s", venue, safe_database_error(exc))
             self._cycles += 1
             self._last_cycle_seconds = round(time.monotonic() - started, 4)
             self._max_memory_mb = max(self._max_memory_mb, self._memory_mb())
@@ -1978,7 +2021,7 @@ def create_hosted_paper_lab_runner(**kwargs) -> HostedPaperLabRunner | None:
     try:
         return HostedPaperLabRunner(**kwargs)
     except Exception as exc:
-        logger.exception("[HOSTED-PAPER-LABS] initialization failed")
+        logger.error("[HOSTED-PAPER-LABS] initialization failed error=%s", safe_database_error(exc))
         # A lab integration failure must never prevent the MAIN Paper bot boot.
         return None
 

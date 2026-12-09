@@ -25,7 +25,8 @@ def test_kline_fetch_syncs_the_manager_cache_and_hydrates_memory():
     base = (ROOT / "shadow_main_base.py").read_text(encoding="utf-8")
     assert 'manager.cache.put(' in base
     assert 'f"{str(interval)}:{str(symbol).upper()}:{int(limit)}"' in base
-    assert 'manager_cache = manager.cache.get(' in base
+    assert 'manager_cache = manager.get_for_analysis(str(interval), cache_key, now=now)' in base
+    assert 'manager_cache = manager.cache.get(' not in base
     assert '_kline_cache[key] = (float(manager_cache.fetched_at), payload)' in base
 
 

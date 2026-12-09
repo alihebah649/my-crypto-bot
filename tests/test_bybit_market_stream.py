@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from core.bybit_market_stream import BybitMarketStream
 
@@ -132,3 +133,109 @@ def test_bybit_rest_ticker_mode_subscribes_to_klines_only_and_accepts_polled_tic
     assert snapshot["ticker_transport"] == "REST_POLL"
     assert snapshot["ticker_rest_updates"] == 1
     assert snapshot["coverage_ticker_percent"] == 50.0
+
+def test_bybit_stream_and_rest_publisher_reject_crossed_tickers():
+    stream = BybitMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._consume_ticker(
+        {"data": {
+            "symbol": "BTCUSDT", "lastPrice": "100",
+            "bid1Price": "101", "ask1Price": "99",
+            "turnover24h": "1000", "volume24h": "10",
+            "price24hPcnt": "0.01",
+        }},
+        now=1_700_000_000.0,
+    )
+    assert stream.get_latest_ticker("BTCUSDT") is None
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT", "lastPrice": 100,
+        "bidPrice": 101, "askPrice": 99,
+    }) is False
+
+    assert stream.publish_ticker({
+        "symbol": "BTCUSDT", "lastPrice": 100,
+        "bidPrice": 99, "askPrice": 101,
+    }, received_at=1_700_000_001.0) is True
+
+
+def test_bybit_stream_rejects_nonfinite_ticker_volume_and_kline_turnover():
+    stream = BybitMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._consume_ticker(
+        {"data": {
+            "symbol": "BTCUSDT",
+            "lastPrice": "100",
+            "bid1Price": "99",
+            "ask1Price": "101",
+            "turnover24h": "NaN",
+            "volume24h": "10",
+            "price24hPcnt": "0.01",
+            "highPrice24h": "102",
+            "lowPrice24h": "98",
+        }},
+        now=1_700_000_000.0,
+    )
+    stream._consume_kline(
+        {
+            "topic": "kline.5.BTCUSDT",
+            "data": [{
+                "start": 1_700_000_000_000,
+                "end": 1_700_000_299_999,
+                "open": "100",
+                "high": "101",
+                "low": "99",
+                "close": "100",
+                "volume": "10",
+                "turnover": "Infinity",
+                "confirm": True,
+            }],
+        },
+        now=1_700_000_300.0,
+    )
+
+    assert stream.get_latest_ticker("BTCUSDT") is None
+    assert stream.get_kline_history("BTCUSDT", "5m", 60) == []
+
+def test_bybit_event_health_requires_a_valid_subscribed_market_update():
+    stream = BybitMarketStream(["BTCUSDT"], intervals=("5m",))
+    stream._connected = True
+
+    # Subscription acknowledgements and data for unknown symbols are not
+    # market events and must not make the stream appear fresh.
+    stream._consume_message(json.dumps({"op": "subscribe", "success": True}))
+    stream._consume_message(json.dumps({
+        "topic": "tickers.ETHUSDT",
+        "data": {
+            "symbol": "ETHUSDT", "lastPrice": "100",
+            "bid1Price": "99", "ask1Price": "101",
+            "turnover24h": "1000", "volume24h": "10",
+            "price24hPcnt": "0.01",
+        },
+    }))
+    stream._consume_message(json.dumps({
+        "topic": "tickers.BTCUSDT",
+        "data": {
+            "symbol": "BTCUSDT", "lastPrice": "NaN",
+            "bid1Price": "99", "ask1Price": "101",
+            "turnover24h": "1000", "volume24h": "10",
+            "price24hPcnt": "0.01",
+        },
+    }))
+
+    before = stream.snapshot()
+    assert before["events_total"] == 0
+    assert before["last_event_age_seconds"] is None
+    assert before["event_stream_healthy"] is False
+
+    stream._consume_message(json.dumps({
+        "topic": "tickers.BTCUSDT",
+        "data": {
+            "symbol": "BTCUSDT", "lastPrice": "100",
+            "bid1Price": "99", "ask1Price": "101",
+            "turnover24h": "1000", "volume24h": "10",
+            "price24hPcnt": "0.01",
+        },
+    }))
+    after = stream.snapshot(now=time.time() + 1.0)
+    assert after["events_total"] == 1
+    assert after["last_event_age_seconds"] is not None
+    assert after["event_stream_healthy"] is True
+

@@ -1,3 +1,4 @@
+import pytest
 from core.account_connection import AccountConnection, ConnectionState, CredentialReference
 from core.account_registry import AccountRegistry, AccountRole, RegisteredAccount
 from core.execution_models import OrderSide, OrderStatus
@@ -216,3 +217,161 @@ def test_same_close_intent_is_idempotent_after_process_restart(tmp_path):
     retry = restored_executor.execute(first_close.instructions[0])
     assert retry is True
     assert restored_adapter.balance.assets.get("BTCUSDT", 0.0) == 0.0
+
+
+def _replica_instruction(action="OPEN", *, reference_close_price=105.0):
+    from core.execution_models import OrderSide
+    from core.trade_replication import (
+        FollowerAccount,
+        MasterTradeIntent,
+        TradeReplicationPlanner,
+    )
+
+    if action == "OPEN":
+        intent = MasterTradeIntent.open(
+            symbol="BTCUSDT",
+            side=OrderSide.BUY,
+            reference_capital=1000.0,
+            target_position_value=50.0,
+            reference_entry_price=100.0,
+            stop_loss_price=98.0,
+            master_position_id="MASTER-RECEIPT-1",
+            intent_id="INTENT-RECEIPT-OPEN",
+        )
+    else:
+        intent = MasterTradeIntent.close(
+            symbol="BTCUSDT",
+            side=OrderSide.SELL,
+            reference_close_price=reference_close_price,
+            master_position_id="MASTER-RECEIPT-1",
+            close_fraction=1.0,
+            intent_id="INTENT-RECEIPT-CLOSE",
+        )
+    return TradeReplicationPlanner.plan(
+        intent, [FollowerAccount("user-20", 350.0)]
+    )[0]
+
+
+def test_open_fill_receipt_prevents_duplicate_after_replica_store_write_failure_and_restart(tmp_path):
+    from core.replica_position_state import ReplicaPositionStateStore
+
+    adapter_path = tmp_path / "paper-account.json"
+    replica_path = tmp_path / "replica-state.json"
+    adapter = PaperExecutionAdapter(
+        initial_cash=350.0, fee_rate=0.001, state_path=str(adapter_path)
+    )
+    instruction = _replica_instruction("OPEN")
+
+    class FailingRegisterStore(ReplicaPositionStateStore):
+        def register(self, position):
+            raise OSError("replica state write failed after Paper fill")
+
+    failing_store = FailingRegisterStore(str(replica_path))
+    first_executor = PaperReplicaExecutor(
+        {"user-20": adapter}, position_store=failing_store
+    )
+    with pytest.raises(OSError, match="replica state write failed"):
+        first_executor.execute(instruction)
+
+    cash_after_first_fill = adapter.balance.cash
+    quantity_after_first_fill = adapter.balance.assets["BTCUSDT"]
+    assert quantity_after_first_fill == pytest.approx(0.175)
+    assert len(adapter._replication_execution_receipts) == 1
+
+    restored_adapter = PaperExecutionAdapter(
+        initial_cash=350.0, fee_rate=0.001, state_path=str(adapter_path)
+    )
+    restored_store = ReplicaPositionStateStore(str(replica_path))
+    restored_executor = PaperReplicaExecutor(
+        {"user-20": restored_adapter}, position_store=restored_store
+    )
+
+    assert restored_executor.execute(instruction) is True
+    assert restored_adapter.balance.cash == pytest.approx(cash_after_first_fill)
+    assert restored_adapter.balance.assets["BTCUSDT"] == pytest.approx(
+        quantity_after_first_fill
+    )
+    assert len(restored_adapter.orders) == 1
+    recovered = restored_store.by_master_position("MASTER-RECEIPT-1", "user-20")
+    assert len(recovered) == 1
+    assert recovered[0].quantity == pytest.approx(0.175)
+
+
+def test_close_fill_receipt_prevents_duplicate_after_replica_close_write_failure_and_restart(tmp_path):
+    from core.replica_position_state import ReplicaPositionStateStore
+
+    adapter_path = tmp_path / "paper-account.json"
+    replica_path = tmp_path / "replica-state.json"
+    adapter = PaperExecutionAdapter(
+        initial_cash=350.0, fee_rate=0.001, state_path=str(adapter_path)
+    )
+    store = ReplicaPositionStateStore(str(replica_path))
+    executor = PaperReplicaExecutor({"user-20": adapter}, position_store=store)
+    open_instruction = _replica_instruction("OPEN")
+    assert executor.execute(open_instruction) is True
+
+    close_instruction = _replica_instruction("CLOSE")
+
+    def fail_close_persistence(**kwargs):
+        raise OSError("replica close state write failed after Paper fill")
+
+    store.apply_close = fail_close_persistence
+    with pytest.raises(OSError, match="replica close state write failed"):
+        executor.execute(close_instruction)
+
+    cash_after_first_close = adapter.balance.cash
+    assert adapter.balance.assets.get("BTCUSDT", 0.0) == pytest.approx(0.0)
+    assert len(adapter._replication_execution_receipts) == 2
+
+    restored_adapter = PaperExecutionAdapter(
+        initial_cash=350.0, fee_rate=0.001, state_path=str(adapter_path)
+    )
+    restored_store = ReplicaPositionStateStore(str(replica_path))
+    restored_executor = PaperReplicaExecutor(
+        {"user-20": restored_adapter}, position_store=restored_store
+    )
+
+    assert restored_executor.execute(close_instruction) is True
+    assert restored_adapter.balance.cash == pytest.approx(cash_after_first_close)
+    assert restored_adapter.balance.assets.get("BTCUSDT", 0.0) == pytest.approx(0.0)
+    position = restored_store.by_master_position(
+        "MASTER-RECEIPT-1", "user-20"
+    )[0]
+    assert position.is_active is False
+
+
+def test_replication_receipt_rejects_reused_client_order_id_with_changed_parameters():
+    from dataclasses import replace
+    from core.execution_models import ExecutionContext, ExecutionRequest, OrderSide, OrderType, ExecutionSource
+
+    adapter = PaperExecutionAdapter(initial_cash=350.0, fee_rate=0.001)
+    instruction = _replica_instruction("OPEN")
+    executor = PaperReplicaExecutor({"user-20": adapter})
+    assert executor.execute(instruction) is True
+
+    changed = replace(instruction, reference_entry_price=101.0)
+    request = ExecutionRequest(
+        symbol=changed.symbol,
+        side=changed.side,
+        order_type=OrderType.MARKET,
+        price=changed.reference_entry_price,
+        stop_price=changed.stop_loss_price,
+        quantity=changed.target_quote_value / changed.reference_entry_price,
+        client_order_id=(
+            f"REPL-{changed.intent_id[:12]}-{changed.connection_id[:12]}"
+        ),
+        context=ExecutionContext(
+            exchange_name=adapter.exchange_name,
+            source=ExecutionSource.PAPER,
+            metadata={
+                "replication_connection_id": changed.connection_id,
+                "replication_intent_id": changed.intent_id,
+                "replication_action": changed.action.value,
+                "master_position_id": changed.master_position_id,
+            },
+        ),
+    )
+    with pytest.raises(ValueError, match="reused with different order parameters"):
+        adapter.execute(request)
+    assert adapter.balance.assets["BTCUSDT"] == pytest.approx(0.175)
+

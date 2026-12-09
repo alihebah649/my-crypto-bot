@@ -6,6 +6,7 @@ persistent HTTP session and spaced evenly across the polling interval.
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from typing import Any, Mapping
@@ -27,7 +28,13 @@ class VenueTickerPoller:
         self.client = client
         self.stream = stream
         self._symbols = tuple(dict.fromkeys(str(s).upper() for s in symbols if str(s).strip()))
-        self.interval_seconds = max(5.0, min(30.0, float(interval_seconds)))
+        try:
+            configured_interval = float(interval_seconds)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("ticker poll interval must be finite") from exc
+        if not math.isfinite(configured_interval):
+            raise ValueError("ticker poll interval must be finite")
+        self.interval_seconds = max(5.0, min(30.0, configured_interval))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
@@ -79,8 +86,20 @@ class VenueTickerPoller:
                 raise ValueError("INVALID_TICKER_RESPONSE")
             returned_symbol = str(ticker.get("symbol") or symbol).upper()
             price = float(ticker.get("lastPrice") or 0.0)
-            if returned_symbol != symbol or price <= 0.0:
+            if returned_symbol != symbol or not math.isfinite(price) or price <= 0.0:
                 raise ValueError("INVALID_TICKER_SYMBOL_OR_PRICE")
+            for field in ("bidPrice", "askPrice", "volume", "quoteVolume", "highPrice", "lowPrice", "priceChangePercent"):
+                if ticker.get(field) is None:
+                    continue
+                value = float(ticker[field])
+                if not math.isfinite(value):
+                    raise ValueError(f"INVALID_TICKER_{field.upper()}")
+                if field in {"bidPrice", "askPrice", "volume", "quoteVolume", "highPrice", "lowPrice"} and value < 0:
+                    raise ValueError(f"INVALID_TICKER_{field.upper()}")
+            bid = float(ticker.get("bidPrice") or price)
+            ask = float(ticker.get("askPrice") or price)
+            if bid > 0 and ask > 0 and bid > ask:
+                raise ValueError("INVALID_TICKER_CROSSED_BOOK")
             accepted = bool(self.stream.publish_ticker(ticker, transport="REST_POLL"))
             if not accepted:
                 raise ValueError("TICKER_PUBLISH_REJECTED")
@@ -102,26 +121,38 @@ class VenueTickerPoller:
         return True
 
     def _run(self) -> None:
+        # Keep a rolling next-request deadline. Scheduling every symbol against
+        # fixed offsets from cycle_started can bunch requests together when one
+        # slow HTTP call makes several later offsets overdue.
+        next_request_at = time.monotonic()
         while not self._stop.is_set():
             cycle_started = time.monotonic()
             with self._lock:
                 symbols = self._symbols
             spacing = self.interval_seconds / max(1, len(symbols))
-            for index, symbol in enumerate(symbols):
-                target = cycle_started + index * spacing
-                wait_seconds = max(0.0, target - time.monotonic())
+            for symbol in symbols:
+                wait_seconds = max(0.0, next_request_at - time.monotonic())
                 if wait_seconds and self._stop.wait(wait_seconds):
                     return
                 if self._stop.is_set():
                     return
+                request_started = time.monotonic()
                 self._poll_symbol(symbol)
+                # Advance from the actual request start, not a stale cycle
+                # offset. A slow request delays the cycle but never compresses
+                # the remaining symbols into a burst.
+                next_request_at = request_started + spacing
 
             duration = max(0.0, time.monotonic() - cycle_started)
             with self._lock:
                 self._cycles += 1
                 self._last_cycle_seconds = round(duration, 4)
                 self._last_cycle_at = time.monotonic()
-            self._stop.wait(max(0.0, self.interval_seconds - duration))
+            next_cycle_at = cycle_started + self.interval_seconds
+            resume_at = max(next_cycle_at, next_request_at)
+            wait_seconds = max(0.0, resume_at - time.monotonic())
+            if wait_seconds and self._stop.wait(wait_seconds):
+                return
 
     def stop(self, *, join_timeout: float = 2.0) -> bool:
         self._stop.set()
@@ -132,6 +163,8 @@ class VenueTickerPoller:
 
     def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
         current = time.monotonic() if now is None else float(now)
+        if not math.isfinite(current):
+            raise ValueError("ticker poll clock must be finite")
         with self._lock:
             thread = self._thread
             age = (
