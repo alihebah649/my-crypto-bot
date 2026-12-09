@@ -31,8 +31,8 @@ from core.venue_universe import TRADING_SYMBOLS
 BASELINE_PATH = ROOT / "tests" / "fixtures" / "dual_mode_strategy_baseline.py"
 DEFAULT_BASE_URL = "https://data-api.binance.vision"
 INTERVALS = ("5m", "15m", "1h", "4h")
-DEFAULT_LIMIT = 200
-DEFAULT_POINTS = 48
+DEFAULT_LIMIT = 1000
+DEFAULT_POINTS = 800
 MAX_LIMIT = 1000
 USER_AGENT = "shadow-trading-bot-historical-replay/1.0"
 
@@ -338,8 +338,8 @@ def _default_output() -> Path:
 
 def run_replay(args: argparse.Namespace) -> tuple[int, dict[str, Any], Path]:
     symbols = parse_symbols(args.symbols)
-    if not 1 <= args.points <= 100:
-        raise ValueError("--points must be between 1 and 100")
+    if not 1 <= args.points <= 800:
+        raise ValueError("--points must be between 1 and 800")
     if not 120 <= args.limit <= MAX_LIMIT:
         raise ValueError(f"--limit must be between 120 and {MAX_LIMIT}")
 
