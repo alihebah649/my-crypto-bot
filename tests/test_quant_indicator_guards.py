@@ -32,13 +32,15 @@ def test_sma_keeps_only_expected_warmup_nan_values():
     assert result.iloc[2:].tolist() == pytest.approx([2.0, 3.0])
 
 
-def test_rsi_boundary_conditions_preserve_legacy_neutral_fill():
+def test_rsi_boundary_conditions_preserve_legacy_values():
     rising = QuantIndicators.calculate_rsi(pd.Series([1.0, 2.0, 3.0, 4.0]), 2)
     falling = QuantIndicators.calculate_rsi(pd.Series([4.0, 3.0, 2.0, 1.0]), 2)
     flat = QuantIndicators.calculate_rsi(pd.Series([2.0, 2.0, 2.0, 2.0]), 2)
 
+    # Legacy fillna(50): a zero-loss rise is undefined -> 50; a pure fall is
+    # an actual RSI value of 0; a flat series remains neutral at 50.
     assert rising.iloc[-1] == pytest.approx(50.0)
-    assert falling.iloc[-1] == pytest.approx(50.0)
+    assert falling.iloc[-1] == pytest.approx(0.0)
     assert flat.iloc[-1] == pytest.approx(50.0)
 
 
