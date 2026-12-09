@@ -17,6 +17,7 @@ from core.execution_validator import (
 from core.execution_adapter import (
     ExecutionAdapter,
 )
+from core.paper_execution_adapter import PaperExecutionAdapter
 from core.account_connection import AccountConnection, ConnectionState
 from core.execution_profile import ExecutionProfile
 
@@ -63,7 +64,32 @@ class ExecutionEngine:
         # This low-level engine bypasses CoreExecutionGateway, so every
         # non-Paper adapter must carry the same explicit live authorization.
         adapter_exchange = str(getattr(adapter, "exchange_name", "")).upper()
-        if adapter_exchange != "PAPER":
+        if adapter_exchange == "PAPER":
+            # A self-reported exchange name is not proof that an adapter is the
+            # trusted Paper implementation. This engine is a lower-level path
+            # that bypasses CoreExecutionGateway, so enforce the same concrete
+            # adapter boundary here.
+            if type(adapter) is not PaperExecutionAdapter:
+                raise ValueError(
+                    "Paper ExecutionEngine requires the concrete PaperExecutionAdapter"
+                )
+            if execution_profile is not None and (
+                not execution_profile.is_paper or execution_profile.live_enabled
+            ):
+                raise ValueError(
+                    "Paper ExecutionEngine requires a non-live Paper execution profile"
+                )
+            if account_connection is not None:
+                paper_profile = execution_profile or ExecutionProfile.paper()
+                if (
+                    account_connection.profile != paper_profile
+                    or account_connection.state is not ConnectionState.READY
+                    or account_connection.credential is not None
+                ):
+                    raise ValueError(
+                        "Paper ExecutionEngine connection must be ready, credential-free, and Paper-scoped"
+                    )
+        else:
             if execution_profile is None or account_connection is None:
                 raise ValueError("Non-Paper ExecutionEngine requires an explicit live profile and AccountConnection")
             if execution_profile.is_paper or not execution_profile.live_enabled:
