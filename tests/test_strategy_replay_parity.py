@@ -191,6 +191,9 @@ def test_unconfirmed_historical_candle_is_removed_before_scoring():
     assert after["volume_ratio_5m"] == pytest.approx(cleaned["volume_ratio_5m"])
     assert before["rsi5m"] != pytest.approx(after["rsi5m"])
     assert before["volume_ratio_5m"] != pytest.approx(after["volume_ratio_5m"])
+    # The old version treated this unconfirmed row as valid history, so its
+    # Scalp score must differ; the guarded version scores only confirmed bars.
+    assert before["scalp_score"] != after["scalp_score"]
 
 
 def test_strategy_thresholds_remain_unchanged_during_replay():
