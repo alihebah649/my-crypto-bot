@@ -480,7 +480,8 @@ def test_gateway_preserves_partial_fill_when_exchange_order_was_cancelled():
 
 class _TimeoutAfterAdapterSubmission(ExecutionAdapter):
     def __init__(self):
-        super().__init__("PAPER")
+        super().__init__("BINANCE")
+        self.live_orders_enabled = True
         self.connected = False
         self.execute_calls = 0
 
@@ -508,7 +509,24 @@ class _TimeoutAfterAdapterSubmission(ExecutionAdapter):
 
 def test_execution_engine_never_retries_after_order_was_marked_submitted():
     adapter = _TimeoutAfterAdapterSubmission()
-    engine = ExecutionEngine(adapter)
+    profile = ExecutionProfile(
+        profile_id="execution-engine-timeout-test",
+        exchange="BINANCE",
+        account_scope=AccountScope.BINANCE_LEAD_SPOT,
+        account_ref="timeout-test-account",
+        live_enabled=True,
+    )
+    connection = AccountConnection(
+        connection_id="execution-engine-timeout-test",
+        profile=profile,
+        credential=CredentialReference("vault://test/execution-engine-timeout"),
+        state=ConnectionState.READY,
+    )
+    engine = ExecutionEngine(
+        adapter,
+        execution_profile=profile,
+        account_connection=connection,
+    )
     engine.connect()
     request = ExecutionRequest(
         symbol="BTCUSDT",
