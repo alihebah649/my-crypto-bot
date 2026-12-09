@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from core.account_connection import AccountConnection, ConnectionState
 from core.execution_adapter import ExecutionAdapter
 from core.execution_engine import ExecutionEngine
-from core.execution_profile import ExecutionProfile
+from core.execution_profile import AccountScope, ExecutionProfile
 from core.execution_models import ExecutionRequest, ExecutionResult
 from core.paper_execution_adapter import PaperExecutionAdapter
 
@@ -57,10 +56,7 @@ def test_low_level_execution_engine_rejects_non_paper_profile_for_paper_adapter(
     mismatched_profile = ExecutionProfile(
         profile_id="not-paper",
         exchange="PAPER",
-        account_scope=__import__(
-            "core.execution_profile",
-            fromlist=["AccountScope"],
-        ).AccountScope.USER_SPOT,
+        account_scope=AccountScope.USER_SPOT,
         live_enabled=True,
     )
 
