@@ -191,6 +191,166 @@ class RiskController:
         self.config=config or RiskConfig();self.loss_tracker=loss_tracker or LossTracker();self.lock_manager=lock_manager or RiskLockManager()
     def evaluate(self, *, account: PortfolioSnapshot, symbol: str, signal: Any, market: MarketContext, symbol_exposure: Optional[SymbolExposure]=None, correlation_score: float=0.0)->RiskEvaluation:
         c=self.config; loss=self.loss_tracker.snapshot(); limits=c.daily_risk
+
+        # Validate the complete account/market context before any risk
+        # comparisons. NaN compares false against ordinary limits and can
+        # otherwise bypass spread, exposure, volume and correlation gates.
+        invalid_context_fields: list[str] = []
+        context_values = {
+            "account_balance": account.account_balance,
+            "account_equity": account.account_equity,
+            "used_margin": account.used_margin,
+            "free_margin": account.free_margin,
+            "floating_pnl": account.floating_pnl,
+            "account_daily_pnl": account.daily_pnl,
+            "account_weekly_pnl": account.weekly_pnl,
+            "account_monthly_pnl": account.monthly_pnl,
+            "market.last_price": market.last_price,
+            "market.bid": market.bid,
+            "market.ask": market.ask,
+            "market.spread_percent": market.spread_percent,
+            "market.atr": market.atr,
+            "market.volume": market.volume,
+            "market.volatility": market.volatility,
+            "market.timestamp": market.timestamp,
+            "correlation_score": correlation_score,
+        }
+        normalized_context: dict[str, float] = {}
+        for field_name, raw_value in context_values.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError):
+                invalid_context_fields.append(field_name)
+                continue
+            if (
+                isinstance(raw_value, bool)
+                or raw_value != value
+                or not math.isfinite(value)
+            ):
+                invalid_context_fields.append(field_name)
+                continue
+            normalized_context[field_name] = value
+
+        non_negative_fields = (
+            "account_balance",
+            "account_equity",
+            "used_margin",
+            "free_margin",
+            "market.spread_percent",
+            "market.atr",
+            "market.volume",
+            "market.volatility",
+        )
+        for field_name in non_negative_fields:
+            value = normalized_context.get(field_name)
+            if value is not None and value < 0:
+                invalid_context_fields.append(field_name)
+
+        for field_name in ("market.last_price", "market.bid", "market.ask"):
+            value = normalized_context.get(field_name)
+            if value is not None and value <= 0:
+                invalid_context_fields.append(field_name)
+
+        bid = normalized_context.get("market.bid")
+        ask = normalized_context.get("market.ask")
+        if bid is not None and ask is not None and bid > ask:
+            invalid_context_fields.extend(("market.bid", "market.ask"))
+
+        correlation = normalized_context.get("correlation_score")
+        if correlation is not None and not -1.0 <= correlation <= 1.0:
+            invalid_context_fields.append("correlation_score")
+
+        for field_name in ("open_positions", "scalp_open_positions", "swing_open_positions"):
+            raw_value = getattr(account, field_name, None)
+            try:
+                count = float(raw_value)
+            except (TypeError, ValueError, OverflowError):
+                invalid_context_fields.append(field_name)
+                continue
+            if (
+                isinstance(raw_value, bool)
+                or raw_value != count
+                or not math.isfinite(count)
+                or count < 0
+            ):
+                invalid_context_fields.append(field_name)
+
+        if symbol_exposure is not None:
+            for field_name in ("exposure_percent", "total_quantity", "total_value"):
+                raw_value = getattr(symbol_exposure, field_name, None)
+                try:
+                    value = float(raw_value)
+                except (TypeError, ValueError, OverflowError):
+                    invalid_context_fields.append(f"symbol_exposure.{field_name}")
+                    continue
+                if (
+                    isinstance(raw_value, bool)
+                    or raw_value != value
+                    or not math.isfinite(value)
+                    or value < 0
+                ):
+                    invalid_context_fields.append(f"symbol_exposure.{field_name}")
+            raw_count = getattr(symbol_exposure, "open_positions", None)
+            try:
+                count = float(raw_count)
+            except (TypeError, ValueError, OverflowError):
+                invalid_context_fields.append("symbol_exposure.open_positions")
+            else:
+                if (
+                    isinstance(raw_count, bool)
+                    or raw_count != count
+                    or not math.isfinite(count)
+                    or count < 0
+                ):
+                    invalid_context_fields.append("symbol_exposure.open_positions")
+
+        if invalid_context_fields:
+            return RiskEvaluation(
+                RiskDecision.REJECTED,
+                RiskRejectReason.INVALID_RISK_DATA,
+                metadata={
+                    "reason": "INVALID_ACCOUNT_OR_MARKET_CONTEXT",
+                    "invalid_fields": sorted(set(invalid_context_fields)),
+                },
+            )
+
+        config_values = {
+            "risk_per_trade_percent": c.position_sizing.risk_per_trade_percent,
+            "max_daily_loss_percent": limits.max_daily_loss_percent,
+            "max_weekly_loss_percent": limits.max_weekly_loss_percent,
+            "max_monthly_loss_percent": limits.max_monthly_loss_percent,
+            "max_symbol_exposure_percent": c.exposure.max_symbol_exposure_percent,
+            "max_portfolio_exposure_percent": c.exposure.max_portfolio_exposure_percent,
+            "maximum_correlation": c.correlation.maximum_correlation,
+            "maximum_spread_percent": c.market.maximum_spread_percent,
+            "maximum_slippage_percent": c.market.maximum_slippage_percent,
+            "minimum_volume_usdt": c.market.minimum_volume_usdt,
+        }
+        invalid_config_fields: list[str] = []
+        for field_name, raw_value in config_values.items():
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError):
+                invalid_config_fields.append(field_name)
+                continue
+            if isinstance(raw_value, bool) or raw_value != value or not math.isfinite(value):
+                invalid_config_fields.append(field_name)
+                continue
+            if field_name == "risk_per_trade_percent" and not 0.0 < value <= 100.0:
+                invalid_config_fields.append(field_name)
+            elif field_name == "maximum_correlation" and not 0.0 <= value <= 1.0:
+                invalid_config_fields.append(field_name)
+            elif field_name != "risk_per_trade_percent" and value < 0:
+                invalid_config_fields.append(field_name)
+        if invalid_config_fields:
+            return RiskEvaluation(
+                RiskDecision.REJECTED,
+                RiskRejectReason.INVALID_RISK_DATA,
+                metadata={
+                    "reason": "INVALID_RISK_CONFIGURATION",
+                    "invalid_fields": sorted(set(invalid_config_fields)),
+                },
+            )
         invalid_loss_fields = []
         for field_name in ("daily_pnl", "weekly_pnl", "monthly_pnl"):
             try:
