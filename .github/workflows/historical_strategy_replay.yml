@@ -1,0 +1,100 @@
+name: Historical Strategy Replay
+
+on:
+  push:
+    branches:
+      - audit/fail-closed-market-and-execution-guards
+    paths:
+      - "scripts/historical_strategy_replay.py"
+      - "tests/test_historical_strategy_replay.py"
+      - ".github/workflows/historical_strategy_replay.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  historical-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout exact PR branch commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install minimal read-only replay dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pandas pytest
+
+      - name: Test historical replay utility
+        run: python -m pytest -q tests/test_historical_strategy_replay.py
+
+      - name: Fetch public candles and compare baseline with guarded strategy
+        id: replay
+        shell: bash
+        run: |
+          set +e
+          python scripts/historical_strategy_replay.py 2>&1 | tee replay-run.log
+          status=${PIPESTATUS[0]}
+          echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Add per-symbol findings to the workflow summary
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import gzip
+          import json
+          import os
+          from pathlib import Path
+
+          reports = sorted(Path("data/replay").glob("strategy-replay-*.json.gz"))
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          with summary.open("a", encoding="utf-8") as out:
+              out.write("## Historical strategy replay\n\n")
+              if not reports:
+                  out.write("No completed candle report was produced. See the replay step logs for the fetch/validation error.\n")
+              else:
+                  with gzip.open(reports[-1], "rt", encoding="utf-8") as stream:
+                      report = json.load(stream)
+                  meta = report["metadata"]
+                  totals = report["totals"]
+                  out.write(f"- Commit: `{os.environ['GITHUB_SHA']}`\n")
+                  out.write(f"- Symbols: {len(meta['symbols'])}\n")
+                  out.write(f"- Timeframes: {', '.join(meta['timeframes'])}\n")
+                  out.write(f"- Bars fetched per symbol/timeframe: {meta['limit_per_symbol_timeframe']}\n")
+                  out.write(f"- Requested 5m decision points per symbol: {meta['requested_5m_decision_points_per_symbol']}\n")
+                  out.write(f"- Evaluations: **{totals['evaluations']}**\n")
+                  out.write(f"- Exact matches: **{totals['matches']}**\n")
+                  out.write(f"- Mismatches: **{totals['mismatches']}**\n")
+                  out.write(f"- Changed BUY/HOLD signals: **{totals['signal_changes']}**\n")
+                  out.write(f"- Changed scores: **{totals['score_changes']}**\n\n")
+                  out.write("| Symbol | Evaluations | Match | Mismatch | Signal changes | Score changes |\n")
+                  out.write("|---|---:|---:|---:|---:|---:|\n")
+                  for row in report["symbols"]:
+                      out.write(
+                          f"| {row['symbol']} | {row['evaluations']} | {row['matches']} | "
+                          f"{row['mismatches']} | {row['signal_changes']} | {row['score_changes']} |\n"
+                      )
+                  out.write("\n> Score/decision parity only. No fills, positions, exits, fees or PnL were simulated.\n")
+          PY
+
+      - name: Upload compressed public-candle replay report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-strategy-replay-${{ github.sha }}
+          path: |
+            data/replay/*.json.gz
+            replay-run.log
+          if-no-files-found: warn
+          retention-days: 7
