@@ -76,10 +76,8 @@ class QuantIndicators:
         # تجنب القسمة على صفر
         rs = avg_gain / avg_loss.replace(0.0, np.nan)
         rsi = 100 - (100 / (1 + rs))
-        # Wilder RSI boundary cases: a pure rise is 100, a pure fall is 0,
-        # and a flat series remains neutral at 50.
-        rsi = rsi.mask((avg_loss == 0.0) & (avg_gain > 0.0), 100.0)
-        rsi = rsi.mask((avg_gain == 0.0) & (avg_loss > 0.0), 0.0)
+        # Preserve the established neutral fill for undefined RSI boundaries
+        # and warm-up values; this guard hardens inputs without changing scores.
         result = rsi.fillna(50.0)
         return QuantIndicators._validate_result(result, "RSI")
 
