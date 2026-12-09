@@ -76,8 +76,13 @@ baseline = _load_baseline()
 
 
 def parse_symbols(value: str | None = None) -> list[str]:
-    raw = TRADING_SYMBOLS if value is None else value.split(",")
-    symbols = [str(item).strip().upper() for item in raw if str(item).strip()]
+    if value is None:
+        raw = TRADING_SYMBOLS
+    else:
+        raw = value.split(",")
+        if any(not str(item).strip() for item in raw):
+            raise ValueError("empty symbol in --symbols list")
+    symbols = [str(item).strip().upper() for item in raw]
     if not symbols:
         raise ValueError("at least one symbol is required")
     if any(not re.fullmatch(r"[A-Z0-9]{3,20}", item) for item in symbols):
