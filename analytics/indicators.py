@@ -113,7 +113,7 @@ class QuantIndicators:
         minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
         
         # تنعيم القيم باستخدام طريقة وايلدر
-        tr_smoothed = pd.Series(tr).ewm(alpha=1/period, adjust=False).mean()
+        tr_smoothed = pd.Series(tr, index=df.index).ewm(alpha=1/period, adjust=False).mean()
         plus_di = 100 * (pd.Series(plus_dm, index=df.index).ewm(alpha=1/period, adjust=False).mean() / tr_smoothed.replace(0, np.nan))
         minus_di = 100 * (pd.Series(minus_dm, index=df.index).ewm(alpha=1/period, adjust=False).mean() / tr_smoothed.replace(0, np.nan))
         
