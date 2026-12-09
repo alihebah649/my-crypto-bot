@@ -187,8 +187,7 @@ def test_unconfirmed_historical_candle_is_removed_before_scoring():
     )
 
     assert len(candidate._closed_candles(candles_5m)) == len(candles_5m) - 1
-    assert after["rsi5m"] == pytest.approx(cleaned["rsi5m"])
-    assert after["volume_ratio_5m"] == pytest.approx(cleaned["volume_ratio_5m"])
+    _assert_same_decision(cleaned, after, case="unconfirmed-bar-removed")
     assert before["rsi5m"] != pytest.approx(after["rsi5m"])
     assert before["volume_ratio_5m"] != pytest.approx(after["volume_ratio_5m"])
     # The old version treated this unconfirmed row as valid history, so its
