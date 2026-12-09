@@ -27,7 +27,7 @@ def test_normalize_klines_keeps_only_closed_valid_rows():
         [
             _raw_kline(100, 109),
             _raw_kline(110, 119, opening=11.0, close=12.0),
-            _raw_kline(120, 129, opening=12.0, close=13.0),
+            _raw_kline(120, 129, opening=12.0, high=14.0, close=13.0),
         ],
         received_at_ms=125,
     )
