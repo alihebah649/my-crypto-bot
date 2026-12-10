@@ -320,6 +320,27 @@ def test_render_refuses_silent_empty_neon_bootstrap_without_local_state_files(
 
 
 
+def test_render_empty_account_bootstrap_requires_exact_service_state_key(
+    tmp_path: Path,
+    monkeypatch,
+):
+    service_id = "srv-main-bootstrap-test"
+    monkeypatch.setenv("RENDER_SERVICE_ID", service_id)
+    monkeypatch.setenv("PAPER_RUNTIME_STATE_ALLOW_EMPTY_BOOTSTRAP", "1")
+    monkeypatch.setenv("PAPER_RUNTIME_STATE_ALLOW_EMPTY_BOOTSTRAP_KEY", "srv-other-service")
+    store = _MemoryPaperStateStore()
+    store.state_key = service_id
+
+    runtime = build_runtime(tmp_path / "fresh-render-instance", paper_state_store=store)
+
+    assert runtime._paper_state_store_required is True
+    assert runtime._paper_state_persistence_ready is False
+    assert "LOCAL_PAPER_FILES_ABSENT" in (
+        runtime._paper_state_persistence_error or ""
+    )
+    assert store.payload is None
+
+
 def test_neon_runtime_restores_full_position_history_on_new_instance(tmp_path: Path):
     store = _MemoryPaperStateStore()
     runtime1 = build_runtime(tmp_path / "first-instance", paper_state_store=store)
