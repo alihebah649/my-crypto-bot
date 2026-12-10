@@ -39,6 +39,8 @@ class BinanceMarketStream:
         reconnect_min_seconds: float = 2.0,
         reconnect_max_seconds: float = 60.0,
         stale_after_seconds: float = 30.0,
+        primary_probe_interval_seconds: float = 600.0,
+        primary_probe_timeout_seconds: float = 30.0,
     ) -> None:
         self.symbols = tuple(dict.fromkeys(str(s).upper() for s in symbols if str(s).strip()))
         self.intervals = tuple(dict.fromkeys(str(i) for i in intervals))
@@ -80,6 +82,11 @@ class BinanceMarketStream:
         self.reconnect_min_seconds = max(0.5, float(reconnect_min_seconds))
         self.reconnect_max_seconds = max(self.reconnect_min_seconds, float(reconnect_max_seconds))
         self.stale_after_seconds = max(1.0, float(stale_after_seconds))
+        # While serving the fallback relay, periodically verify that primary
+        # can deliver a live market event before switching back. Keep the
+        # fallback socket open throughout the probe to avoid a data gap.
+        self.primary_probe_interval_seconds = max(1.0, float(primary_probe_interval_seconds))
+        self.primary_probe_timeout_seconds = max(1.0, float(primary_probe_timeout_seconds))
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -162,6 +169,52 @@ class BinanceMarketStream:
             self._active_relay_endpoint = None
             return self._relay_endpoints[self._relay_endpoint_index]["name"]
 
+    async def _probe_primary_relay(self, endpoint: Mapping[str, str], connector) -> bool:
+        """Return True only after primary delivers a live ticker/kline event.
+
+        Bootstrap snapshots deliberately do not qualify as recovery. This probe
+        uses a short-lived second downstream connection while the fallback
+        connection remains open and continues serving the bot.
+        """
+        connect_kwargs = {
+            "ping_interval": 20,
+            "ping_timeout": 20,
+            "close_timeout": 5,
+            "max_size": 4 * 1024 * 1024,
+        }
+        parameters = inspect.signature(connector).parameters
+        header_option = "additional_headers" if "additional_headers" in parameters else "extra_headers"
+        connect_kwargs[header_option] = {"Authorization": f"Bearer {endpoint['token']}"}
+        deadline = time.monotonic() + self.primary_probe_timeout_seconds
+        try:
+            async with connector(endpoint["url"], **connect_kwargs) as websocket:
+                while not self._stop.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    try:
+                        message = await asyncio.wait_for(websocket.recv(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        return False
+                    if message is None:
+                        return False
+                    try:
+                        raw = json.loads(message)
+                        if isinstance(raw, Mapping) and raw.get("type") == "snapshot":
+                            continue
+                        payload = raw.get("data", raw) if isinstance(raw, Mapping) else raw
+                        if not isinstance(payload, Mapping):
+                            continue
+                        event_type = str(payload.get("e") or "")
+                        symbol = str(payload.get("s") or "").upper()
+                        if event_type in {"24hrTicker", "kline"} and symbol in self.symbols:
+                            return True
+                    except (TypeError, ValueError):
+                        continue
+        except Exception:
+            return False
+        return False
+
     async def _run_loop(self) -> None:
         backoff = self.reconnect_min_seconds
         first_connect = True
@@ -171,6 +224,7 @@ class BinanceMarketStream:
         relay_endpoints = tuple(dict(endpoint) for endpoint in self._relay_endpoints)
         relay_mode = bool(relay_endpoints)
         endpoint_index = 0
+        next_primary_probe_at = time.monotonic() + self.primary_probe_interval_seconds
         connector = self._websocket_connect or websockets.connect
 
         while not self._stop.is_set():
@@ -217,6 +271,20 @@ class BinanceMarketStream:
                             if message is None:
                                 raise ConnectionError("Binance WebSocket closed")
                         self._consume_message(message)
+                        if relay_mode and endpoint["name"] == "fallback" and time.monotonic() >= next_primary_probe_at:
+                            primary = relay_endpoints[0]
+                            recovered = await self._probe_primary_relay(primary, connector)
+                            next_primary_probe_at = time.monotonic() + self.primary_probe_interval_seconds
+                            if recovered:
+                                with self._lock:
+                                    self._relay_endpoint_index = 0
+                                    self._relay_endpoint_switches += 1
+                                    self._active_relay_endpoint = None
+                                    self._last_error = None
+                                # Leave the healthy fallback only after primary
+                                # has produced live market data; outer loop then
+                                # establishes the normal primary connection.
+                                break
             except Exception as exc:
                 with self._lock:
                     self._connected = False
