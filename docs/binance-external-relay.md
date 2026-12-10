@@ -8,6 +8,15 @@ Paper Trading services. GitHub remains the code repository and CI runner; it is
 not in the live market-data path. The relay never submits orders.
 
 The service supports the existing 22-symbol universe and 5m/15m/1h/4h candles.
+The relay is demand-driven: process startup loads its persisted snapshot but does
+not open a Binance WebSocket or run REST refreshes. The first authenticated
+`/stream` consumer activates upstream streaming and snapshot repair. After the
+last consumer disconnects, the relay waits 90 seconds (configurable with
+`RELAY_IDLE_SHUTDOWN_SECONDS`, minimum 15 seconds), then stops its Binance
+WebSocket and REST refresh tasks and persists the latest snapshot. A returning
+consumer cancels the idle shutdown. This lets a standby Railway relay remain
+idle without polling Binance until MAIN fails over to it. `/healthz` remains a
+passive health read and does not activate upstream traffic.
 REST is used to seed or repair historical continuity; normal live data comes
 from WebSocket. Downstream fan-out coalesces repeated ticker updates to at most
 one every 5 seconds, open 5m/15m kline updates to every 5 seconds, and open
