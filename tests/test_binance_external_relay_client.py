@@ -344,6 +344,7 @@ def test_relay_failover_periodically_returns_to_primary_only_after_live_probe():
                 # mistake that snapshot for proof that primary is live.
                 if self.recv_count == 1:
                     return json.dumps({"type": "snapshot", "snapshot": _relay_snapshot()})
+                await asyncio.sleep(0.05)
                 return ticker_event()
             return None
 
@@ -353,3 +354,5 @@ def test_relay_failover_periodically_returns_to_primary_only_after_live_probe():
     assert attempted == {"primary": 3, "fallback": 1}
     assert feed.snapshot()["active_relay_endpoint"] == "primary"
     assert feed.snapshot()["relay_endpoint_switches"] == 2
+    # The fallback keeps delivering events while the primary probe is waiting.
+    assert feed.snapshot()["events_total"] >= 2
