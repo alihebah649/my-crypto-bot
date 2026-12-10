@@ -177,8 +177,7 @@ class BinanceMarketStream:
         connection remains open and continues serving the bot.
         """
         connect_kwargs = {
-            "ping_interval": 20,
-            "ping_timeout": 20,
+            "ping_interval": 20,            "ping_timeout": 20,
             "close_timeout": 5,
             "max_size": 4 * 1024 * 1024,
         }
@@ -303,6 +302,7 @@ class BinanceMarketStream:
                                         pass
                             next_primary_probe_at = time.monotonic() + self.primary_probe_interval_seconds
                             if recovered:
+                                endpoint_index = 0
                                 with self._lock:
                                     self._relay_endpoint_index = 0
                                     self._relay_endpoint_switches += 1
@@ -357,8 +357,7 @@ class BinanceMarketStream:
         try:
             raw = json.loads(message)
             if isinstance(raw, Mapping) and raw.get("type") == "snapshot":
-                snapshot = raw.get("snapshot")
-                if not isinstance(snapshot, Mapping):
+                snapshot = raw.get("snapshot")                if not isinstance(snapshot, Mapping):
                     raise ValueError("external relay bootstrap snapshot is invalid")
                 self._consume_relay_snapshot(snapshot)
                 return
@@ -536,7 +535,6 @@ class BinanceMarketStream:
             candles,
             required_limit=_RUNTIME_KLINE_HISTORY_LIMITS.get(str(interval), 60),
         )
-
 
     def get_latest_ticker(self, symbol: str) -> dict[str, Any] | None:
         with self._lock:
@@ -717,8 +715,7 @@ class BinanceMarketStream:
             cache.flush()
             with self._lock:
                 self._runtime_kline_manager_cache_last_flush_at = now
-                self._runtime_kline_manager_cache_flushes += 1
-                self._runtime_kline_manager_cache_dirty = False
+                self._runtime_kline_manager_cache_flushes += 1                self._runtime_kline_manager_cache_dirty = False
             return True
         except Exception:
             return False
@@ -898,7 +895,6 @@ class BinanceMarketStream:
         if isinstance(strategy_globals, dict):
             strategy_globals["fetch_24h_tickers"] = fetch_tickers
             strategy_globals["fetch_klines"] = fetch_klines
-
         legacy._binance_ws_market_data_integration_installed = True
         legacy.binance_market_stream = self
         self._runtime_integration_installed = True
