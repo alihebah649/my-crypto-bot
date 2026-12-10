@@ -357,7 +357,8 @@ class BinanceMarketStream:
         try:
             raw = json.loads(message)
             if isinstance(raw, Mapping) and raw.get("type") == "snapshot":
-                snapshot = raw.get("snapshot")                if not isinstance(snapshot, Mapping):
+                snapshot = raw.get("snapshot")
+                if not isinstance(snapshot, Mapping):
                     raise ValueError("external relay bootstrap snapshot is invalid")
                 self._consume_relay_snapshot(snapshot)
                 return
