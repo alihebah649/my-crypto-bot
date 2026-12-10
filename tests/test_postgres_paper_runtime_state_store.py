@@ -68,7 +68,10 @@ class _Connection:
             }
             return _Result()
         if normalized.startswith("INSERT INTO PAPER_POSITION_HISTORY_META"):
-            state_key, count = params
+            if len(params) == 1:
+                state_key, count = params[0], 0
+            else:
+                state_key, count = params
             if self.database.history_manifest is None:
                 self.database.history_manifest = {}
             value = {
