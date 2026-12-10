@@ -57,6 +57,7 @@ def test_empty_local_position_history_cannot_certify_incomplete_durable_archive(
 
         def load_position_history_state(self):
             return {
+                "manifest_exists": True,
                 "complete": False,
                 "expected_record_count": 1,
                 "actual_record_count": 1,
@@ -80,6 +81,122 @@ def test_empty_local_position_history_cannot_certify_incomplete_durable_archive(
 
     assert store.seed_called is False
     assert repo.get_all_records() == []
+
+def test_explicit_empty_bootstrap_initializes_only_a_missing_archive(tmp_path):
+    class EmptyStore:
+        last_error = None
+
+        def __init__(self):
+            self.state = {
+                "manifest_exists": False,
+                "complete": False,
+                "expected_record_count": 0,
+                "actual_record_count": 0,
+                "records": [],
+            }
+            self.initializer_calls = 0
+            self.seed_calls = 0
+
+        def load_position_history_state(self):
+            return dict(self.state)
+
+        def initialize_empty_position_history_archive(self):
+            self.initializer_calls += 1
+            self.state.update({
+                "manifest_exists": True,
+                "complete": True,
+                "expected_record_count": 0,
+                "actual_record_count": 0,
+            })
+            return True
+
+        def seed_position_history_archive(self, records):
+            self.seed_calls += 1
+            return True
+
+        def save_position_history_record(self, record):
+            return True
+
+    store = EmptyStore()
+    repository = PositionHistoryRepository(str(tmp_path / "absent-history.json"))
+
+    repository.attach_durable_store(store, allow_empty_bootstrap=True)
+
+    assert store.initializer_calls == 1
+    assert store.seed_calls == 0
+    assert repository.get_all_records() == []
+
+
+def test_explicit_empty_bootstrap_refuses_existing_incomplete_manifest(tmp_path):
+    class ExistingIncompleteStore:
+        last_error = None
+
+        def __init__(self):
+            self.initializer_calls = 0
+
+        def load_position_history_state(self):
+            return {
+                "manifest_exists": True,
+                "complete": False,
+                "expected_record_count": 0,
+                "actual_record_count": 0,
+                "records": [],
+            }
+
+        def initialize_empty_position_history_archive(self):
+            self.initializer_calls += 1
+            return True
+
+        def seed_position_history_archive(self, records):
+            raise AssertionError("must not replace an existing archive")
+
+        def save_position_history_record(self, record):
+            return True
+
+    store = ExistingIncompleteStore()
+    repository = PositionHistoryRepository(str(tmp_path / "absent-history.json"))
+
+    with pytest.raises(
+        RuntimeError,
+        match="DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE_OR_ABSENT",
+    ):
+        repository.attach_durable_store(store, allow_empty_bootstrap=True)
+
+    assert store.initializer_calls == 0
+
+
+def test_explicit_empty_bootstrap_refuses_an_existing_empty_local_file(tmp_path):
+    class EmptyStore:
+        last_error = None
+
+        def load_position_history_state(self):
+            return {
+                "manifest_exists": False,
+                "complete": False,
+                "expected_record_count": 0,
+                "actual_record_count": 0,
+                "records": [],
+            }
+
+        def initialize_empty_position_history_archive(self):
+            raise AssertionError("ambiguous local file must block bootstrap")
+
+        def seed_position_history_archive(self, records):
+            raise AssertionError("must not replace an archive")
+
+        def save_position_history_record(self, record):
+            return True
+
+    path = tmp_path / "existing-empty-history.json"
+    path.write_text("[]", encoding="utf-8")
+    repository = PositionHistoryRepository(str(path))
+
+    with pytest.raises(
+        RuntimeError,
+        match="DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE_OR_ABSENT",
+    ):
+        repository.attach_durable_store(EmptyStore(), allow_empty_bootstrap=True)
+
 
 @pytest.mark.parametrize(
     "field_path,bad_value",
