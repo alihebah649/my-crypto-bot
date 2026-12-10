@@ -54,6 +54,7 @@ class PositionHistoryRepository:
             loader = getattr(store, "load_position_history_state", None)
             seeder = getattr(store, "seed_position_history_archive", None)
             saver = getattr(store, "save_position_history_record", None)
+            empty_initializer = getattr(store, "initialize_empty_position_history_archive", None)
             if not callable(loader) or not callable(seeder) or not callable(saver):
                 raise RuntimeError("DURABLE_POSITION_HISTORY_STORE_UNSUPPORTED")
 
@@ -91,7 +92,18 @@ class PositionHistoryRepository:
             # a non-empty parsed local archive can repair an absent/incomplete
             # durable manifest unless an explicit empty bootstrap is approved.
             has_trusted_local_archive = self._local_file_present and bool(local_records)
-            if not archive_complete and not has_trusted_local_archive and not allow_empty_bootstrap:
+            empty_bootstrap_eligible = (
+                allow_empty_bootstrap
+                and state.get("manifest_exists") is False
+                and not durable_records
+                and not local_records
+                and not self._local_file_present
+            )
+            if (
+                not archive_complete
+                and not has_trusted_local_archive
+                and not empty_bootstrap_eligible
+            ):
                 raise RuntimeError("DURABLE_POSITION_HISTORY_ARCHIVE_INCOMPLETE_OR_ABSENT")
 
             merged_records = dict(durable_records)
@@ -105,22 +117,32 @@ class PositionHistoryRepository:
             # has additional identities, replace rows and completeness marker
             # in one DB transaction. A crash cannot leave a partial archive
             # advertised as complete.
-            needs_seed = (
-                not archive_complete
-                or len(merged_records) != len(durable_records)
-            )
-            if needs_seed:
-                serialized = [asdict(record) for record in merged_records.values()]
-                if not seeder(serialized):
+            if empty_bootstrap_eligible:
+                if not callable(empty_initializer):
+                    raise RuntimeError("DURABLE_POSITION_HISTORY_EMPTY_BOOTSTRAP_UNSUPPORTED")
+                if not empty_initializer():
                     raise RuntimeError(
-                        "DURABLE_POSITION_HISTORY_SEED_FAILED:"
+                        "DURABLE_POSITION_HISTORY_EMPTY_BOOTSTRAP_FAILED:"
                         + str(getattr(store, "last_error", None) or "unknown")
                     )
+            else:
+                needs_seed = (
+                    not archive_complete
+                    or len(merged_records) != len(durable_records)
+                )
+                if needs_seed:
+                    serialized = [asdict(record) for record in merged_records.values()]
+                    if not seeder(serialized):
+                        raise RuntimeError(
+                            "DURABLE_POSITION_HISTORY_SEED_FAILED:"
+                            + str(getattr(store, "last_error", None) or "unknown")
+                        )
 
             verified_state = loader()
             verified_records = verified_state.get("records") if isinstance(verified_state, dict) else None
             if (
                 not isinstance(verified_records, list)
+                or verified_state.get("manifest_exists") is not True
                 or not verified_state.get("complete")
                 or int(verified_state.get("expected_record_count", -1))
                 != int(verified_state.get("actual_record_count", -2))

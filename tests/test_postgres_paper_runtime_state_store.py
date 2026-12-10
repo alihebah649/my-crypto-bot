@@ -68,13 +68,20 @@ class _Connection:
             }
             return _Result()
         if normalized.startswith("INSERT INTO PAPER_POSITION_HISTORY_META"):
-            state_key, count = params
+            if len(params) == 1:
+                state_key, count = params[0], 0
+            else:
+                state_key, count = params
             if self.database.history_manifest is None:
                 self.database.history_manifest = {}
-            self.database.history_manifest[str(state_key)] = {
+            value = {
                 "complete": True,
                 "record_count": int(count),
             }
+            if "ON CONFLICT (STATE_KEY) DO NOTHING" in normalized:
+                self.database.history_manifest.setdefault(str(state_key), value)
+            else:
+                self.database.history_manifest[str(state_key)] = value
             return _Result()
         if normalized.startswith("INSERT INTO PAPER_POSITION_HISTORY"):
             state_key, position_id, raw_payload = params
@@ -259,6 +266,63 @@ def test_postgres_paper_runtime_state_store_upserts_history_rows_independently()
         "complete": True,
         "record_count": 2,
     }
+
+
+def test_empty_history_initializer_creates_manifest_without_replacing_rows():
+    database = _Database()
+    store = PostgresPaperRuntimeStateStore(
+        "postgres://secret@example.invalid/db",
+        state_key="main-paper-service",
+        connect_factory=lambda _url: _Connection(database),
+    )
+
+    initial = store.load_position_history_state()
+    assert initial["manifest_exists"] is False
+    assert initial["records"] == []
+    assert store.initialize_empty_position_history_archive() is True
+
+    state = store.load_position_history_state()
+    assert state["manifest_exists"] is True
+    assert state["complete"] is True
+    assert state["expected_record_count"] == 0
+    assert state["actual_record_count"] == 0
+    assert store.initialize_empty_position_history_archive() is True
+
+
+def test_empty_history_initializer_refuses_existing_partial_archive():
+    database = _Database()
+    database.history[("main-paper-service", "POS-1")] = {"position_id": "POS-1"}
+    store = PostgresPaperRuntimeStateStore(
+        "postgres://secret@example.invalid/db",
+        state_key="main-paper-service",
+        connect_factory=lambda _url: _Connection(database),
+    )
+
+    assert store.initialize_empty_position_history_archive() is False
+    assert database.history == {
+        ("main-paper-service", "POS-1"): {"position_id": "POS-1"}
+    }
+    assert database.history_manifest is None
+
+
+def test_empty_history_initializer_isolated_by_service_state_key():
+    database = _Database()
+    main = PostgresPaperRuntimeStateStore(
+        "postgres://secret@example.invalid/db",
+        state_key="main-paper-service",
+        connect_factory=lambda _url: _Connection(database),
+    )
+    okx = PostgresPaperRuntimeStateStore(
+        "postgres://secret@example.invalid/db",
+        state_key="okx-paper-service",
+        connect_factory=lambda _url: _Connection(database),
+    )
+
+    assert main.initialize_empty_position_history_archive() is True
+    assert database.history_manifest == {
+        "main-paper-service": {"complete": True, "record_count": 0}
+    }
+    assert okx.load_position_history_state()["manifest_exists"] is False
 
 
 def test_postgres_paper_runtime_state_store_does_not_accept_partial_history_archive():
