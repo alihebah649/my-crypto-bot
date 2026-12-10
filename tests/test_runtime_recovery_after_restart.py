@@ -19,7 +19,7 @@ class _MemoryPaperStateStore:
     def __init__(self):
         self.payload = None
         self.history = {}
-        self.history_manifest = {"complete": False, "record_count": 0}
+        self.history_manifest = None
         self.last_error = None
         self.fail_saves = False
         self.fail_history_saves = False
@@ -39,12 +39,27 @@ class _MemoryPaperStateStore:
 
     def load_position_history_state(self):
         records = [deepcopy(record) for _, record in sorted(self.history.items())]
+        manifest = self.history_manifest
         return {
-            "complete": bool(self.history_manifest["complete"]),
-            "expected_record_count": int(self.history_manifest["record_count"]),
+            "manifest_exists": manifest is not None,
+            "complete": bool(manifest and manifest["complete"]),
+            "expected_record_count": int(manifest["record_count"]) if manifest else 0,
             "actual_record_count": len(records),
             "records": records,
         }
+
+    def initialize_empty_position_history_archive(self):
+        if self.history_manifest is not None:
+            return (
+                bool(self.history_manifest["complete"])
+                and int(self.history_manifest["record_count"]) == 0
+                and not self.history
+            )
+        if self.history:
+            return False
+        self.history_manifest = {"complete": True, "record_count": 0}
+        self.last_error = None
+        return True
 
     def seed_position_history_archive(self, records):
         if self.fail_history_saves:
@@ -60,7 +75,7 @@ class _MemoryPaperStateStore:
         if self.fail_history_saves:
             self.last_error = "forced Neon position-history write failure"
             return False
-        if not self.history_manifest["complete"]:
+        if not self.history_manifest or not self.history_manifest["complete"]:
             self.last_error = "archive manifest missing"
             return False
         normalized = deepcopy(dict(record))
