@@ -256,7 +256,55 @@ class BinanceMarketStream:
                             self._reconnects += 1
                     first_connect = False
                     backoff = self.reconnect_min_seconds
+                    last_fallback_message_at = time.monotonic()
                     while not self._stop.is_set():
+                        if (
+                            relay_mode
+                            and endpoint["name"] == "fallback"
+                            and time.monotonic() >= next_primary_probe_at
+                        ):
+                            # Probe primary concurrently. Continue draining the
+                            # fallback socket during the probe so the active feed
+                            # is not paused while primary wakes or reconnects.
+                            probe_task = asyncio.create_task(
+                                self._probe_primary_relay(relay_endpoints[0], connector)
+                            )
+                            recovered = False
+                            try:
+                                while not probe_task.done() and not self._stop.is_set():
+                                    try:
+                                        message = await asyncio.wait_for(
+                                            websocket.recv(), timeout=min(0.5, self.stale_after_seconds)
+                                        )
+                                    except asyncio.TimeoutError:
+                                        if time.monotonic() - last_fallback_message_at >= self.stale_after_seconds:
+                                            raise TimeoutError("fallback relay stopped delivering live data during primary probe")
+                                        continue
+                                    if message is None:
+                                        raise ConnectionError("fallback relay WebSocket closed during primary probe")
+                                    self._consume_message(message)
+                                    last_fallback_message_at = time.monotonic()
+                                if probe_task.done():
+                                    recovered = await probe_task
+                            finally:
+                                if not probe_task.done():
+                                    probe_task.cancel()
+                                    try:
+                                        await probe_task
+                                    except asyncio.CancelledError:
+                                        pass
+                            next_primary_probe_at = time.monotonic() + self.primary_probe_interval_seconds
+                            if recovered:
+                                with self._lock:
+                                    self._relay_endpoint_index = 0
+                                    self._relay_endpoint_switches += 1
+                                    self._active_relay_endpoint = None
+                                    self._last_error = None
+                                # Leave fallback only after primary delivers a
+                                # live event; then reconnect normally to primary.
+                                break
+                            continue
+
                         if relay_mode:
                             # A live relay should continuously deliver ticker/kline
                             # events. A silent but technically open socket is stale.
@@ -271,20 +319,8 @@ class BinanceMarketStream:
                             if message is None:
                                 raise ConnectionError("Binance WebSocket closed")
                         self._consume_message(message)
-                        if relay_mode and endpoint["name"] == "fallback" and time.monotonic() >= next_primary_probe_at:
-                            primary = relay_endpoints[0]
-                            recovered = await self._probe_primary_relay(primary, connector)
-                            next_primary_probe_at = time.monotonic() + self.primary_probe_interval_seconds
-                            if recovered:
-                                with self._lock:
-                                    self._relay_endpoint_index = 0
-                                    self._relay_endpoint_switches += 1
-                                    self._active_relay_endpoint = None
-                                    self._last_error = None
-                                # Leave the healthy fallback only after primary
-                                # has produced live market data; outer loop then
-                                # establishes the normal primary connection.
-                                break
+                        if endpoint["name"] == "fallback":
+                            last_fallback_message_at = time.monotonic()
             except Exception as exc:
                 with self._lock:
                     self._connected = False
