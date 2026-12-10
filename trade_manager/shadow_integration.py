@@ -843,9 +843,19 @@ class ShadowTradeManagerRuntime:
                     raise RuntimeError("LOCAL_PAPER_STATE_MISMATCH_CANNOT_SEED_NEON")
 
                 render_service_id = str(os.getenv("RENDER_SERVICE_ID", "") or "").strip()
-                allow_empty_bootstrap = str(
+                allow_empty_bootstrap_requested = str(
                     os.getenv("PAPER_RUNTIME_STATE_ALLOW_EMPTY_BOOTSTRAP", "0")
                 ).strip().lower() in {"1", "true", "yes", "on"}
+                allow_empty_bootstrap_key = str(
+                    os.getenv("PAPER_RUNTIME_STATE_ALLOW_EMPTY_BOOTSTRAP_KEY", "") or ""
+                ).strip()
+                allow_empty_bootstrap = allow_empty_bootstrap_requested and (
+                    not render_service_id
+                    or (
+                        allow_empty_bootstrap_key == render_service_id
+                        and str(getattr(store, "state_key", "") or "").strip() == render_service_id
+                    )
+                )
                 repository_path = str(
                     getattr(self.repository, "persistence_path", "") or ""
                 ).strip()
@@ -895,13 +905,26 @@ class ShadowTradeManagerRuntime:
             self._paper_history_persistence_error = "DURABLE_POSITION_HISTORY_STORE_UNAVAILABLE"
         else:
             render_service_id = str(os.getenv("RENDER_SERVICE_ID", "") or "").strip()
+            bootstrap_requested = str(
+                os.getenv("PAPER_RUNTIME_STATE_ALLOW_EMPTY_BOOTSTRAP", "0")
+            ).strip().lower() in {"1", "true", "yes", "on"}
+            bootstrap_key = str(
+                os.getenv("PAPER_RUNTIME_STATE_ALLOW_EMPTY_BOOTSTRAP_KEY", "") or ""
+            ).strip()
+            store_state_key = str(
+                getattr(self.paper_state_store, "state_key", "") or ""
+            ).strip()
+            allow_empty_history_bootstrap = not bool(render_service_id) or (
+                bootstrap_requested
+                and bootstrap_key == render_service_id
+                and store_state_key == render_service_id
+            )
             try:
                 attach(
                     self.paper_state_store,
-                    # Empty archives may be initialized in local development.
-                    # On Render, an absent local archive + empty DB is ambiguous
-                    # and must block entries rather than erase all-time history.
-                    allow_empty_bootstrap=not bool(render_service_id),
+                    # Render bootstrap is temporary and must explicitly name
+                    # this exact service's durable state key.
+                    allow_empty_bootstrap=allow_empty_history_bootstrap,
                 )
                 self._paper_history_persistence_ready = True
                 self._paper_history_persistence_error = None
