@@ -207,8 +207,16 @@ class BinanceMarketStream:
                             continue
                         event_type = str(payload.get("e") or "")
                         symbol = str(payload.get("s") or "").upper()
-                        if event_type in {"24hrTicker", "kline"} and symbol in self.symbols:
-                            return True
+                        if event_type not in {"24hrTicker", "kline"} or symbol not in self.symbols:
+                            continue
+                        # Reuse the production parser/validators. A malformed
+                        # ticker or candle must not count as primary recovery.
+                        with self._lock:
+                            events_before = self._events_total
+                        self._consume_message(message)
+                        with self._lock:
+                            if self._events_total > events_before:
+                                return True
                     except (TypeError, ValueError):
                         continue
         except Exception:
