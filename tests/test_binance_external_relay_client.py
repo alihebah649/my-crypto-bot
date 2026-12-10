@@ -335,7 +335,7 @@ def test_relay_failover_periodically_returns_to_primary_only_after_live_probe():
             self.recv_count += 1
             if self.url.startswith("wss://backup."):
                 if self.recv_count == 1:
-                    await asyncio.sleep(1.05)
+                    await asyncio.sleep(0.05)
                     return ticker_event()
                 await asyncio.sleep(0.01)
                 return ticker_event()
@@ -344,7 +344,7 @@ def test_relay_failover_periodically_returns_to_primary_only_after_live_probe():
                 # mistake that snapshot for proof that primary is live.
                 if self.recv_count == 1:
                     return json.dumps({"type": "snapshot", "snapshot": _relay_snapshot()})
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.25)
                 return ticker_event()
             return None
 
