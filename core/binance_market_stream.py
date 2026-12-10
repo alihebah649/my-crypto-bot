@@ -716,7 +716,8 @@ class BinanceMarketStream:
             cache.flush()
             with self._lock:
                 self._runtime_kline_manager_cache_last_flush_at = now
-                self._runtime_kline_manager_cache_flushes += 1                self._runtime_kline_manager_cache_dirty = False
+                self._runtime_kline_manager_cache_flushes += 1
+                self._runtime_kline_manager_cache_dirty = False
             return True
         except Exception:
             return False
