@@ -52,6 +52,8 @@ PERSIST_INTERVAL_SECONDS = _env_seconds("RELAY_PERSIST_INTERVAL_SECONDS", 3.0, 1
 # Preserve the full 24-hour structural-stop horizon plus a 1-hour restart buffer.
 CLIENT_HISTORY_LIMITS = {"5m": 300, "15m": 150, "1h": 60, "4h": 60}
 BOOTSTRAP_MAX_AGE_SECONDS = 10 * 365 * 24 * 60 * 60
+# Keep the relay's Binance upstream idle when no authenticated consumer needs it.
+IDLE_SHUTDOWN_GRACE_SECONDS = _env_seconds("RELAY_IDLE_SHUTDOWN_SECONDS", 90.0, 15.0)
 
 # Downstream cadence is intentionally slower than Binance's raw event rate.
 # Closed candles always bypass these limits so no completed bar is delayed.
@@ -314,6 +316,11 @@ class RelayState:
         self._upstream_task: asyncio.Task | None = None
         self._refresh_task: asyncio.Task | None = None
         self._persist_task: asyncio.Task | None = None
+        self._idle_task: asyncio.Task | None = None
+        self._active_lock = asyncio.Lock()
+        self._active = False
+        self._snapshot_ready = asyncio.Event()
+        self._idle_shutdowns = 0
         self._rest_retry_after = 0.0
         self._rest_backoff = 30.0
         self._message_count = 0
@@ -355,6 +362,7 @@ class RelayState:
             LOG.warning("persisted snapshot rejected; a fresh REST bootstrap is required")
             return False
         self.snapshot = payload
+        self._snapshot_ready.set()
         meta = payload.get("_relay_meta", {})
         meta_refresh_ms = _int(meta.get("last_rest_refresh_at_ms")) if isinstance(meta, Mapping) else 0
         # Older snapshots did not store a separate REST-refresh timestamp. Use
@@ -369,14 +377,87 @@ class RelayState:
         return True
 
     async def start(self) -> None:
+        # Loading a persisted snapshot is local I/O only. Do not consume Binance
+        # resources until an authenticated downstream stream actually connects.
         self.load_persisted_snapshot()
-        self._upstream_task = asyncio.create_task(self.run_upstream(), name="binance-upstream-ws")
-        self._refresh_task = asyncio.create_task(self.refresh_loop(), name="binance-snapshot-refresh")
-        self._persist_task = asyncio.create_task(self.persist_loop(), name="binance-snapshot-persist")
+
+    async def activate(self) -> None:
+        """Start upstream Binance work only while a consumer needs live data."""
+        async with self._active_lock:
+            self.cancel_idle_shutdown()
+            if self._stop.is_set() or self._active:
+                return
+            self._active = True
+            # An idle interval can contain closed candles that the local snapshot
+            # missed. Repair history after the live socket reconnects.
+            if self.snapshot is not None:
+                self._pending_resync = True
+            self._upstream_task = asyncio.create_task(self.run_upstream(), name="binance-upstream-ws")
+            self._refresh_task = asyncio.create_task(self.refresh_loop(), name="binance-snapshot-refresh")
+            self._persist_task = asyncio.create_task(self.persist_loop(), name="binance-snapshot-persist")
+            LOG.info("relay activated for downstream demand")
+
+    async def wait_for_snapshot(self, timeout: float = 45.0) -> bool:
+        if self.snapshot is not None:
+            return True
+        try:
+            await asyncio.wait_for(self._snapshot_ready.wait(), timeout=max(0.1, float(timeout)))
+        except asyncio.TimeoutError:
+            return False
+        return self.snapshot is not None
+
+    def cancel_idle_shutdown(self) -> None:
+        task = self._idle_task
+        self._idle_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def schedule_idle_shutdown(self) -> None:
+        if self._stop.is_set() or self.subscribers or not self._active:
+            return
+        if self._idle_task is not None and not self._idle_task.done():
+            return
+        self._idle_task = asyncio.create_task(
+            self._shutdown_when_idle(), name="binance-relay-idle-shutdown"
+        )
+
+    async def _shutdown_when_idle(self) -> None:
+        try:
+            await asyncio.sleep(IDLE_SHUTDOWN_GRACE_SECONDS)
+            async with self._active_lock:
+                if self._stop.is_set() or self.subscribers or not self._active:
+                    return
+                self._active = False
+                tasks = [
+                    task for task in (self._upstream_task, self._refresh_task, self._persist_task)
+                    if task is not None
+                ]
+                self._upstream_task = None
+                self._refresh_task = None
+                self._persist_task = None
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                self.upstream_connected = False
+                self._pending_resync = self.snapshot is not None
+                await self.persist_snapshot()
+                self._idle_shutdowns += 1
+                LOG.info("relay upstream paused after idle grace; no downstream subscribers")
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._idle_task is asyncio.current_task():
+                self._idle_task = None
 
     async def stop(self) -> None:
         self._stop.set()
+        self.cancel_idle_shutdown()
         tasks = [task for task in (self._upstream_task, self._refresh_task, self._persist_task) if task]
+        self._upstream_task = None
+        self._refresh_task = None
+        self._persist_task = None
+        self._active = False
         for task in tasks:
             task.cancel()
         if tasks:
@@ -561,6 +642,7 @@ class RelayState:
         fresh["_relay_meta"] = {"last_rest_refresh_at_ms": now_ms}
         self.last_rest_refresh_at = now_ms / 1000.0
         self.snapshot = fresh
+        self._snapshot_ready.set()
         self._apply_early_messages()
         self._snapshot_dirty = True
 
@@ -781,6 +863,10 @@ class RelayState:
             "service": "binance-market-data-relay",
             "snapshot_ready": self.snapshot is not None,
             "upstream_connected": self.upstream_connected,
+            "upstream_active": self._active,
+            "upstream_paused_no_subscribers": not self._active and not self.subscribers,
+            "idle_shutdowns_total": self._idle_shutdowns,
+            "idle_shutdown_grace_seconds": IDLE_SHUTDOWN_GRACE_SECONDS,
             "upstream_healthy": bool(
                 self.upstream_connected and last_event_age is not None and last_event_age <= EVENT_STALE_AFTER_SECONDS
             ),
@@ -854,11 +940,14 @@ async def stream_handler(request: web.Request) -> web.StreamResponse:
     state: RelayState = request.app["relay_state"]
     if not authorized(request.headers.get("Authorization"), state.token):
         return web.json_response({"error": "unauthorized"}, status=401)
-    if state.snapshot is None:
+    await state.activate()
+    if not await state.wait_for_snapshot():
+        state.schedule_idle_shutdown()
         return web.json_response({"error": "snapshot_not_ready"}, status=503)
     websocket = web.WebSocketResponse(heartbeat=20.0, max_msg_size=4 * 1024 * 1024)
     await websocket.prepare(request)
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=512)
+    state.cancel_idle_shutdown()
     state.subscribers[websocket] = queue
     sender: asyncio.Task | None = None
     try:
@@ -883,6 +972,7 @@ async def stream_handler(request: web.Request) -> web.StreamResponse:
             await asyncio.gather(sender, return_exceptions=True)
         if not websocket.closed:
             await websocket.close()
+        state.schedule_idle_shutdown()
     return websocket
 
 

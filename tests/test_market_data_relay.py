@@ -597,3 +597,92 @@ def test_relay_timer_environment_preserves_existing_minimum_clamp(monkeypatch):
     assert _env_seconds("RELAY_TEST_INTERVAL", 30.0, 1.0) == 1.0
     monkeypatch.setenv("RELAY_TEST_INTERVAL", "15.5")
     assert _env_seconds("RELAY_TEST_INTERVAL", 30.0, 1.0) == 15.5
+
+
+
+def test_start_loads_snapshot_without_opening_upstream_or_rest_tasks(tmp_path, monkeypatch):
+    async def scenario():
+        state = RelayState(token="z" * 64, snapshot_path=tmp_path / "missing.json")
+
+        async def unexpected(*args, **kwargs):
+            raise AssertionError("standby startup must not start network tasks")
+
+        monkeypatch.setattr(state, "run_upstream", unexpected)
+        monkeypatch.setattr(state, "refresh_loop", unexpected)
+        monkeypatch.setattr(state, "persist_loop", unexpected)
+        await state.start()
+        assert state._active is False
+        assert state.upstream_connected is False
+        assert state._upstream_task is None
+        assert state._refresh_task is None
+        assert state._persist_task is None
+
+    asyncio.run(scenario())
+
+
+def test_activate_starts_upstream_refresh_and_persistence_on_demand():
+    async def scenario():
+        state = RelayState(token="y" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+        waiting = asyncio.Event()
+
+        async def wait_forever():
+            await waiting.wait()
+
+        state.run_upstream = wait_forever
+        state.refresh_loop = wait_forever
+        state.persist_loop = wait_forever
+        await state.activate()
+        assert state._active is True
+        assert state._upstream_task is not None
+        assert state._refresh_task is not None
+        assert state._persist_task is not None
+        await state.stop()
+
+    asyncio.run(scenario())
+
+
+def test_idle_shutdown_cancels_all_binance_work_when_last_subscriber_leaves(monkeypatch):
+    import market_data_relay.app as relay_app
+
+    async def scenario():
+        state = RelayState(token="x" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+        state._active = True
+        waiting = asyncio.Event()
+
+        async def wait_forever():
+            await waiting.wait()
+
+        async def no_persist():
+            return None
+
+        state._upstream_task = asyncio.create_task(wait_forever())
+        state._refresh_task = asyncio.create_task(wait_forever())
+        state._persist_task = asyncio.create_task(wait_forever())
+        state.persist_snapshot = no_persist
+        state.schedule_idle_shutdown()
+        await asyncio.sleep(0.05)
+        assert state._active is False
+        assert state._upstream_task is None
+        assert state._refresh_task is None
+        assert state._persist_task is None
+        assert state._idle_shutdowns == 1
+
+    monkeypatch.setattr(relay_app, "IDLE_SHUTDOWN_GRACE_SECONDS", 0.01)
+    asyncio.run(scenario())
+
+
+def test_new_consumer_cancels_pending_idle_shutdown(monkeypatch):
+    import market_data_relay.app as relay_app
+
+    async def scenario():
+        state = RelayState(token="w" * 64, snapshot_path="/tmp/nonexistent-relay-cache.json")
+        state._active = True
+        state.schedule_idle_shutdown()
+        await asyncio.sleep(0.01)
+        state.cancel_idle_shutdown()
+        await asyncio.sleep(0.07)
+        assert state._active is True
+        assert state._idle_shutdowns == 0
+
+    monkeypatch.setattr(relay_app, "IDLE_SHUTDOWN_GRACE_SECONDS", 0.05)
+    asyncio.run(scenario())

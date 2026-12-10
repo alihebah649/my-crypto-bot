@@ -279,3 +279,80 @@ def test_relay_failover_uses_backup_after_primary_connection_failure(monkeypatch
     assert health["relay_endpoint_switches"] == 1
     assert health["connected"] is False
     assert health["last_error"] is None
+
+
+def test_relay_failover_periodically_returns_to_primary_only_after_live_probe():
+    import asyncio
+
+    feed = BinanceMarketStream(
+        ["BTCUSDT"],
+        relay_url="wss://primary.example.test/stream",
+        relay_token="p" * 64,
+        relay_fallback_url="wss://backup.example.test/stream",
+        relay_fallback_token="b" * 64,
+        primary_probe_interval_seconds=1,
+        primary_probe_timeout_seconds=2,
+    )
+    attempted = {"primary": 0, "fallback": 0}
+
+    def ticker_event():
+        return json.dumps({
+            "stream": "btcusdt@ticker",
+            "data": {
+                "e": "24hrTicker",
+                "s": "BTCUSDT",
+                "c": "100.5",
+                "b": "100.4",
+                "a": "100.6",
+                "q": "1000000",
+                "P": "1.0",
+                "E": int(time.time() * 1000),
+            },
+        })
+
+    class FakeConnection:
+        def __init__(self, url):
+            self.url = url
+            self.recv_count = 0
+
+        async def __aenter__(self):
+            if self.url.startswith("wss://primary."):
+                attempted["primary"] += 1
+                if attempted["primary"] == 1:
+                    raise OSError("primary unavailable")
+                if attempted["primary"] == 3:
+                    # This is the normal primary connection after a successful
+                    # probe; stop immediately so the test remains bounded.
+                    feed._stop.set()
+            else:
+                attempted["fallback"] += 1
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def recv(self):
+            self.recv_count += 1
+            if self.url.startswith("wss://backup."):
+                if self.recv_count == 1:
+                    await asyncio.sleep(0.05)
+                    return ticker_event()
+                await asyncio.sleep(0.01)
+                return ticker_event()
+            if attempted["primary"] == 2:
+                # The probe first receives a bootstrap snapshot. It must not
+                # mistake that snapshot for proof that primary is live.
+                if self.recv_count == 1:
+                    return json.dumps({"type": "snapshot", "snapshot": _relay_snapshot()})
+                await asyncio.sleep(0.25)
+                return ticker_event()
+            return None
+
+    feed._websocket_connect = lambda url, **kwargs: FakeConnection(url)
+    asyncio.run(feed._run_loop())
+
+    assert attempted == {"primary": 3, "fallback": 1}
+    assert feed.snapshot()["active_relay_endpoint"] == "primary"
+    assert feed.snapshot()["relay_endpoint_switches"] == 2
+    # The fallback keeps delivering events while the primary probe is waiting.
+    assert feed.snapshot()["events_total"] >= 2
