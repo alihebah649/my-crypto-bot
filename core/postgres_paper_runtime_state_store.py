@@ -296,6 +296,7 @@ class PostgresPaperRuntimeStateStore:
                     expected_count = int(manifest[1]) if manifest else 0
                     actual_count = len(records)
                     state = {
+                        "manifest_exists": manifest is not None,
                         "complete": complete,
                         "expected_record_count": expected_count,
                         "actual_record_count": actual_count,
@@ -323,6 +324,102 @@ class PostgresPaperRuntimeStateStore:
                             f"Unable to load durable Paper position history: {self.last_error}"
                         ) from exc
             raise RuntimeError("Unable to load durable Paper position history")
+
+    def initialize_empty_position_history_archive(self) -> bool:
+        """Create a complete zero-record manifest only when no archive exists."""
+        with self._lock:
+            try:
+                self._ensure_schema()
+                manifest = self._execute(
+                    "lock_empty_position_history_manifest",
+                    """
+                    SELECT complete, record_count
+                    FROM paper_position_history_meta
+                    WHERE state_key = %s
+                    FOR UPDATE
+                    """,
+                    (self.state_key,),
+                ).fetchone()
+                count_row = self._execute(
+                    "count_empty_position_history_records",
+                    """
+                    SELECT COUNT(*)
+                    FROM paper_position_history
+                    WHERE state_key = %s
+                    """,
+                    (self.state_key,),
+                ).fetchone()
+                actual_count = int(count_row[0]) if count_row else 0
+
+                if manifest is not None:
+                    if bool(manifest[0]) and int(manifest[1]) == 0 and actual_count == 0:
+                        self._connect().commit()
+                        self.last_error = None
+                        return True
+                    raise RuntimeError(
+                        "DURABLE_POSITION_HISTORY_EMPTY_BOOTSTRAP_REFUSED_EXISTING_MANIFEST"
+                    )
+                if actual_count != 0:
+                    raise RuntimeError(
+                        "DURABLE_POSITION_HISTORY_EMPTY_BOOTSTRAP_REFUSED_EXISTING_RECORDS"
+                    )
+
+                # The unique state_key plus DO NOTHING makes concurrent first
+                # initializers safe without replacing a manifest another writer created.
+                self._execute(
+                    "initialize_empty_position_history_archive",
+                    """
+                    INSERT INTO paper_position_history_meta
+                        (state_key, complete, record_count, updated_at)
+                    VALUES (%s, TRUE, 0, NOW())
+                    ON CONFLICT (state_key) DO NOTHING
+                    """,
+                    (self.state_key,),
+                )
+                verified_manifest = self._execute(
+                    "verify_empty_position_history_manifest",
+                    """
+                    SELECT complete, record_count
+                    FROM paper_position_history_meta
+                    WHERE state_key = %s
+                    FOR SHARE
+                    """,
+                    (self.state_key,),
+                ).fetchone()
+                verified_count_row = self._execute(
+                    "verify_empty_position_history_records",
+                    """
+                    SELECT COUNT(*)
+                    FROM paper_position_history
+                    WHERE state_key = %s
+                    """,
+                    (self.state_key,),
+                ).fetchone()
+                verified_count = int(verified_count_row[0]) if verified_count_row else 0
+                if (
+                    not verified_manifest
+                    or not bool(verified_manifest[0])
+                    or int(verified_manifest[1]) != 0
+                    or verified_count != 0
+                ):
+                    raise RuntimeError(
+                        "DURABLE_POSITION_HISTORY_EMPTY_BOOTSTRAP_VERIFICATION_FAILED"
+                    )
+
+                self._connect().commit()
+                record_postgres_write(self.EVIDENCE_TYPE, 0)
+                self.last_error = None
+                return True
+            except Exception as exc:
+                self.last_error = safe_database_error(exc)
+                try:
+                    if self._conn is not None:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                self._reset_connection()
+                self._initialized = False
+                return False
 
     def load_position_history(self) -> list[dict[str, Any]]:
         """Compatibility helper that refuses to return a partial or unverified archive."""
