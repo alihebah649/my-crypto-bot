@@ -384,9 +384,9 @@ class RelayState:
     async def activate(self) -> None:
         """Start upstream Binance work only while a consumer needs live data."""
         async with self._active_lock:
+            self.cancel_idle_shutdown()
             if self._stop.is_set() or self._active:
                 return
-            self.cancel_idle_shutdown()
             self._active = True
             # An idle interval can contain closed candles that the local snapshot
             # missed. Repair history after the live socket reconnects.
