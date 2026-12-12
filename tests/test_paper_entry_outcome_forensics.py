@@ -1042,3 +1042,235 @@ def test_shadow_main_forensics_emits_matched_window_trade_rows(monkeypatch):
     assert len(matched_logs) == 2
     assert any('"cohort":"pre_deployment_trades"' in line and "POS-MAIN-PRE" in line for line in matched_logs)
     assert any('"cohort":"post_deployment_trades"' in line and "POS-MAIN-POST" in line for line in matched_logs)
+
+
+def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode():
+    captures = [
+        {
+            "capture_id": "CAP-SCALP-REVERSAL",
+            "symbol": "BTCUSDT",
+            "legacy_result": {
+                "trade_mode": "SCALP",
+                "score": 65,
+                "pattern": "BULLISH_ENGULFING",
+                "pattern_confirmed": True,
+                "mtf_timeframe_bias": {
+                    "5m": "BULLISH",
+                    "15m": "BEARISH",
+                    "1h": "BEARISH",
+                    "4h": "BEARISH",
+                },
+                "mtf_patterns": {
+                    "5m": ["FOUR_BULLISH_SEQUENCE", "7C_HIGHER_LOW_STRUCTURE"],
+                    "15m": ["5C_BEARISH_MOMENTUM"],
+                    "1h": ["8C_SELL_OFF_TO_RECOVERY"],
+                    "4h": ["8C_RALLY_TO_PULLBACK"],
+                },
+            },
+            "entry_scenario": {"trade_mode": "SCALP", "setup_type": "REVERSAL"},
+        },
+        {
+            "capture_id": "CAP-SCALP-CONTINUATION",
+            "symbol": "ETHUSDT",
+            "legacy_result": {
+                "trade_mode": "SCALP",
+                "score": 65,
+                "pattern": "BULLISH_BREAKOUT",
+                "pattern_confirmed": False,
+                "mtf_timeframe_bias": {
+                    "5m": "BULLISH",
+                    "15m": "BEARISH",
+                    "1h": "BEARISH",
+                    "4h": "BEARISH",
+                },
+                "mtf_patterns": {
+                    "5m": ["THREE_BULLISH_ADVANCE"],
+                    "15m": ["5C_BEARISH_MOMENTUM"],
+                    "1h": ["8C_SELL_OFF_TO_RECOVERY"],
+                    "4h": ["8C_RALLY_TO_PULLBACK"],
+                },
+            },
+            "entry_scenario": {"trade_mode": "SCALP", "setup_type": "CONTINUATION"},
+        },
+        {
+            "capture_id": "CAP-SWING-REVERSAL",
+            "symbol": "SOLUSDT",
+            "legacy_result": {
+                "trade_mode": "SWING",
+                "score": 81,
+                "pattern": "HAMMER",
+                "pattern_confirmed": True,
+                "mtf_timeframe_bias": {
+                    "15m": "BULLISH",
+                    "1h": "BULLISH",
+                    "4h": "BULLISH",
+                },
+                "mtf_patterns": {
+                    "15m": ["7C_HIGHER_LOW_STRUCTURE"],
+                    "1h": ["8C_SELL_OFF_TO_RECOVERY"],
+                    "4h": ["THREE_BULLISH_ADVANCE"],
+                },
+            },
+            "entry_scenario": {"trade_mode": "SWING", "setup_type": "REVERSAL"},
+        },
+        {
+            "capture_id": "CAP-SWING-NO-TAGS",
+            "symbol": "ADAUSDT",
+            "legacy_result": {
+                "trade_mode": "SWING",
+                "pattern": "NEUTRAL",
+                "pattern_confirmed": False,
+                "mtf_timeframe_bias": {"5m": "NEUTRAL"},
+                "mtf_patterns": {"5m": []},
+            },
+            "entry_scenario": {"trade_mode": "SWING", "setup_type": "CONTINUATION"},
+        },
+    ]
+    outcomes = [
+        {
+            "position_id": "POS-SCALP-REVERSAL",
+            "symbol": "BTCUSDT",
+            "trade_mode": "SCALP",
+            "status": "CLOSED",
+            "entry_v2": {"capture_id": "CAP-SCALP-REVERSAL"},
+            "gross_pnl": 0.6,
+            "realized_pnl": 0.5,
+            "fees": 0.1,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-SCALP-CONTINUATION",
+            "symbol": "ETHUSDT",
+            "trade_mode": "SCALP",
+            "status": "CLOSED",
+            "entry_v2": {"capture_id": "CAP-SCALP-CONTINUATION"},
+            "gross_pnl": -0.6,
+            "realized_pnl": -0.7,
+            "fees": 0.1,
+            "close_reason": "STOP_LOSS",
+        },
+        {
+            "position_id": "POS-SWING-REVERSAL",
+            "symbol": "SOLUSDT",
+            "trade_mode": "SWING",
+            "status": "CLOSED",
+            "entry_v2": {"capture_id": "CAP-SWING-REVERSAL"},
+            "gross_pnl": 0.3,
+            "realized_pnl": 0.2,
+            "fees": 0.1,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-SWING-NO-TAGS",
+            "symbol": "ADAUSDT",
+            "trade_mode": "SWING",
+            "status": "CLOSED",
+            "entry_v2": {"capture_id": "CAP-SWING-NO-TAGS"},
+            "gross_pnl": 0.2,
+            "realized_pnl": 0.1,
+            "fees": 0.1,
+            "close_reason": "TRAILING_STOP",
+        },
+    ]
+
+    report = build_linked_entry_outcome_analysis("MAIN", outcomes, captures)
+
+    assert report["by_trade_mode_and_setup_type"]["SCALP"]["REVERSAL"]["closed_trades"] == 1
+    assert report["by_trade_mode_and_setup_type"]["SCALP"]["CONTINUATION"]["net_pnl_after_fees"] == -0.7
+    assert report["by_trade_mode_and_setup_type"]["SWING"]["REVERSAL"]["closed_trades"] == 1
+
+    assert report["by_trade_mode_and_entry_pattern"]["SCALP"]["BULLISH_ENGULFING_CONFIRMED"]["wins"] == 1
+    assert report["by_trade_mode_and_entry_pattern"]["SCALP"]["BULLISH_BREAKOUT_UNCONFIRMED"]["losses"] == 1
+    assert (
+        report["by_trade_mode_and_setup_type_and_entry_pattern"]["SCALP"]
+        ["CONTINUATION"]["BULLISH_BREAKOUT_UNCONFIRMED"]["closed_trades"]
+        == 1
+    )
+
+    assert report["by_trade_mode_and_mtf_frame_bias"]["SCALP"]["15m"]["BEARISH"]["closed_trades"] == 2
+    assert report["by_trade_mode_and_mtf_frame_bias"]["SWING"]["1h"]["BULLISH"]["closed_trades"] == 1
+    assert report["by_trade_mode_and_mtf_frame_bias"]["SWING"]["5m"]["UNKNOWN"]["closed_trades"] == 1
+
+    assert (
+        report["by_trade_mode_and_mtf_frame_pattern"]["SCALP"]["5m"]
+        ["FOUR_BULLISH_SEQUENCE"]["closed_trades"]
+        == 1
+    )
+    assert (
+        report["by_trade_mode_and_mtf_frame_pattern"]["SCALP"]["15m"]
+        ["5C_BEARISH_MOMENTUM"]["closed_trades"]
+        == 2
+    )
+    assert (
+        report["by_trade_mode_and_mtf_frame_pattern"]["SWING"]["5m"]
+        ["UNKNOWN"]["closed_trades"]
+        == 1
+    )
+    assert (
+        report["by_trade_mode_and_mtf_frame_pattern"]["SWING"]["5m"]
+        ["NO_PATTERN_TAGS"]["closed_trades"]
+        == 1
+    )
+
+    coverage = report["entry_structure_coverage"]["by_trade_mode"]
+    assert coverage["SCALP"]["closed_trades"] == 2
+    assert coverage["SCALP"]["entry_pattern"]["observed"] == 2
+    assert coverage["SCALP"]["mtf_timeframe_bias"]["15m"]["observed"] == 2
+    assert coverage["SWING"]["mtf_timeframe_bias"]["5m"]["missing"] == 1
+    assert coverage["SWING"]["mtf_frame_patterns"]["5m"]["observed"] == 1
+    assert coverage["SWING"]["mtf_frame_patterns"]["5m"]["missing"] == 1
+
+    best = report["best_trades"][0]
+    assert best["entry_pattern"] == "BULLISH_ENGULFING"
+    assert best["entry_pattern_group"] == "BULLISH_ENGULFING_CONFIRMED"
+    assert best["setup_type"] == "REVERSAL"
+    assert best["mtf_patterns"]["5m"] == [
+        "7C_HIGHER_LOW_STRUCTURE",
+        "FOUR_BULLISH_SEQUENCE",
+    ]
+    assert best["mtf_pattern_tags_available"]["5m"] is True
+
+
+def test_forensics_logger_emits_entry_structure_cross_tabs(monkeypatch):
+    import shadow_main
+
+    emitted = []
+
+    def capture_log(message, *args):
+        emitted.append(message % args if args else message)
+
+    monkeypatch.setattr(shadow_main._legacy.logger, "warning", capture_log)
+    monkeypatch.setattr(shadow_main._legacy.logger, "info", capture_log)
+
+    payload = {
+        "available": True,
+        "mode": "PAPER_ONLY",
+        "window_days": 90,
+        "venues": {
+            "MAIN": {
+                "coverage": {"analyzed_closed_trades": 1},
+                "overall": {"closed_trades": 1},
+                "entry_structure_coverage": {
+                    "closed_trades": 1,
+                    "by_trade_mode": {"SCALP": {"closed_trades": 1}},
+                },
+                "by_trade_mode_and_setup_type": {
+                    "SCALP": {"REVERSAL": {"closed_trades": 1}},
+                },
+                "by_trade_mode_and_entry_pattern": {},
+                "by_trade_mode_and_setup_type_and_entry_pattern": {},
+                "by_trade_mode_and_mtf_frame_bias": {},
+                "by_trade_mode_and_mtf_frame_pattern": {},
+            },
+        },
+    }
+
+    shadow_main._emit_linked_entry_outcome_forensics_logs(payload)
+
+    records = [
+        line for line in emitted
+        if "[PAPER-FORENSICS-ENTRY-STRUCTURE]" in line
+    ]
+    assert len(records) == 1
+    assert '"REVERSAL"' in records[0]
+    assert '"closed_trades":1' in records[0]

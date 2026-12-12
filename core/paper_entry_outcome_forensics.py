@@ -28,6 +28,7 @@ _KNOWN_MTF_BIASES = frozenset({
     "BULL", "BULLISH", "BEAR", "BEARISH", "NEUTRAL",
     "UPTREND", "DOWNTREND", "SIDEWAYS", "TRANSITION",
 })
+_ENTRY_TIMEFRAMES = ("5m", "15m", "1h", "4h")
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -693,6 +694,93 @@ def _joined_row(
         strategy.get("volume_ratio_5m"),
         outcome_forensics.get("volume_ratio_5m"),
     )
+
+    # Preserve the exact entry-time 5m candle label and per-frame context.
+    # Missing frame data stays UNKNOWN; it is never inferred from aggregate MTF.
+    entry_pattern_sources = (legacy, strategy, candidate, outcome_forensics)
+    entry_pattern = next(
+        (
+            str(source.get("pattern")).strip().upper()
+            for source in entry_pattern_sources
+            if isinstance(source.get("pattern"), str) and source.get("pattern").strip()
+        ),
+        "UNKNOWN",
+    )
+    entry_pattern_confirmed = next(
+        (
+            source.get("pattern_confirmed")
+            for source in entry_pattern_sources
+            if isinstance(source.get("pattern_confirmed"), bool)
+        ),
+        None,
+    )
+    confirmation_label = (
+        "CONFIRMED"
+        if entry_pattern_confirmed is True
+        else "UNCONFIRMED"
+        if entry_pattern_confirmed is False
+        else "CONFIRMATION_UNKNOWN"
+    )
+    entry_pattern_group = (
+        f"{entry_pattern}_{confirmation_label}"
+        if entry_pattern != "UNKNOWN"
+        else "UNKNOWN"
+    )
+
+    mtf_bias_sources = tuple(
+        _mapping(source.get("mtf_timeframe_bias"))
+        for source in (legacy, strategy, candidate, outcome_forensics)
+        if isinstance(source.get("mtf_timeframe_bias"), Mapping)
+    )
+    mtf_pattern_sources = tuple(
+        _mapping(source.get("mtf_patterns"))
+        for source in (legacy, strategy, candidate, outcome_forensics)
+        if isinstance(source.get("mtf_patterns"), Mapping)
+    )
+    mtf_timeframe_bias: dict[str, str] = {}
+    mtf_patterns: dict[str, list[str]] = {}
+    mtf_pattern_tags_available: dict[str, bool] = {}
+    for timeframe in _ENTRY_TIMEFRAMES:
+        raw_bias = next(
+            (
+                source.get(timeframe)
+                for source in mtf_bias_sources
+                if source.get(timeframe) not in (None, "")
+            ),
+            None,
+        )
+        normalized_bias = str(raw_bias or "").strip().upper()
+        mtf_timeframe_bias[timeframe] = (
+            normalized_bias if normalized_bias in _KNOWN_MTF_BIASES else "UNKNOWN"
+        )
+
+        pattern_source_found = any(
+            isinstance(source.get(timeframe), (list, tuple))
+            for source in mtf_pattern_sources
+        )
+        raw_patterns = next(
+            (
+                source.get(timeframe)
+                for source in mtf_pattern_sources
+                if isinstance(source.get(timeframe), (list, tuple))
+            ),
+            (),
+        )
+        mtf_pattern_tags_available[timeframe] = pattern_source_found
+        mtf_patterns[timeframe] = sorted({
+            str(pattern).strip().upper()
+            for pattern in (raw_patterns or ())
+            if isinstance(pattern, str) and pattern.strip()
+        })
+
+    setup_type = str(
+        capture_v2.get("setup_type")
+        or scenario.get("setup_type")
+        or outcome_v2.get("setup_type")
+        or chain_v2.get("setup_type")
+        or "UNKNOWN"
+    ).upper()
+
     mtf_net_band = (
         "UNKNOWN" if mtf_net is None else
         "BELOW_-20" if mtf_net <= -20 else
@@ -852,11 +940,13 @@ def _joined_row(
             or chain_v2.get("failed_gate")
             or "NONE"
         ).upper(),
-        "setup_type": str(
-            capture_v2.get("setup_type")
-            or scenario.get("setup_type")
-            or "UNKNOWN"
-        ).upper(),
+        "setup_type": setup_type,
+        "entry_pattern": entry_pattern,
+        "entry_pattern_confirmed": entry_pattern_confirmed,
+        "entry_pattern_group": entry_pattern_group,
+        "mtf_timeframe_bias": mtf_timeframe_bias,
+        "mtf_patterns": mtf_patterns,
+        "mtf_pattern_tags_available": mtf_pattern_tags_available,
         "market_regime": market_regime,
         "symbol_regime": symbol_regime,
         "mtf_bias": mtf_bias,
@@ -1151,6 +1241,169 @@ def _group_by_two_keys(
     }
 
 
+
+def _group_by_three_keys(
+    rows: list[Mapping[str, Any]],
+    first_key: str,
+    second_key: str,
+    third_key: str,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    buckets: dict[str, dict[str, dict[str, list[Mapping[str, Any]]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list))
+    )
+    for row in rows:
+        first = str(row.get(first_key) or "UNKNOWN").upper()
+        second = str(row.get(second_key) or "UNKNOWN").upper()
+        third = str(row.get(third_key) or "UNKNOWN").upper()
+        buckets[first][second][third].append(row)
+    return {
+        first: {
+            second: {
+                third: _aggregate(buckets[first][second][third])
+                for third in sorted(buckets[first][second])
+            }
+            for second in sorted(buckets[first])
+        }
+        for first in sorted(buckets)
+    }
+
+
+def _group_by_mtf_frame_bias(
+    rows: list[Mapping[str, Any]],
+) -> dict[str, dict[str, dict[str, dict[str, Any]]]]:
+    modes = sorted({
+        str(row.get("trade_mode") or "UNKNOWN").upper()
+        for row in rows
+    })
+    result: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    for mode in modes:
+        mode_rows = [
+            row for row in rows
+            if str(row.get("trade_mode") or "UNKNOWN").upper() == mode
+        ]
+        result[mode] = {}
+        for timeframe in _ENTRY_TIMEFRAMES:
+            buckets: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+            for row in mode_rows:
+                frame_bias = _mapping(row.get("mtf_timeframe_bias"))
+                label = str(frame_bias.get(timeframe) or "UNKNOWN").upper()
+                buckets[label].append(row)
+            result[mode][timeframe] = {
+                label: _aggregate(buckets[label])
+                for label in sorted(buckets)
+            }
+    return result
+
+
+def _group_by_mtf_frame_pattern(
+    rows: list[Mapping[str, Any]],
+) -> dict[str, dict[str, dict[str, dict[str, Any]]]]:
+    """Group multi-candle tags per frame; a trade may count under several tags."""
+    modes = sorted({
+        str(row.get("trade_mode") or "UNKNOWN").upper()
+        for row in rows
+    })
+    result: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    for mode in modes:
+        mode_rows = [
+            row for row in rows
+            if str(row.get("trade_mode") or "UNKNOWN").upper() == mode
+        ]
+        result[mode] = {}
+        for timeframe in _ENTRY_TIMEFRAMES:
+            buckets: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+            for row in mode_rows:
+                pattern_map = _mapping(row.get("mtf_patterns"))
+                patterns = pattern_map.get(timeframe)
+                labels = {
+                    str(pattern).strip().upper()
+                    for pattern in (patterns or ())
+                    if isinstance(pattern, str) and pattern.strip()
+                } if isinstance(patterns, (list, tuple)) else set()
+                if labels:
+                    for label in labels:
+                        buckets[label].append(row)
+                    continue
+
+                available_map = _mapping(row.get("mtf_pattern_tags_available"))
+                missing_label = (
+                    "NO_PATTERN_TAGS"
+                    if available_map.get(timeframe) is True
+                    else "UNKNOWN"
+                )
+                buckets[missing_label].append(row)
+
+            result[mode][timeframe] = {
+                label: _aggregate(buckets[label])
+                for label in sorted(buckets)
+            }
+    return result
+
+
+def _entry_structure_coverage(
+    rows: list[Mapping[str, Any]],
+) -> dict[str, Any]:
+    def dimension(observed: int, total: int) -> dict[str, Any]:
+        return {
+            "observed": observed,
+            "missing": total - observed,
+            "observed_percent": round(observed / total * 100.0, 2) if total else None,
+        }
+
+    modes = sorted({
+        str(row.get("trade_mode") or "UNKNOWN").upper()
+        for row in rows
+    })
+    by_mode: dict[str, Any] = {}
+    for mode in modes:
+        mode_rows = [
+            row for row in rows
+            if str(row.get("trade_mode") or "UNKNOWN").upper() == mode
+        ]
+        total = len(mode_rows)
+        by_mode[mode] = {
+            "closed_trades": total,
+            "setup_type": dimension(
+                sum(str(row.get("setup_type") or "UNKNOWN").upper() != "UNKNOWN" for row in mode_rows),
+                total,
+            ),
+            "entry_pattern": dimension(
+                sum(str(row.get("entry_pattern") or "UNKNOWN").upper() != "UNKNOWN" for row in mode_rows),
+                total,
+            ),
+            "entry_pattern_confirmation": dimension(
+                sum(isinstance(row.get("entry_pattern_confirmed"), bool) for row in mode_rows),
+                total,
+            ),
+            "mtf_timeframe_bias": {
+                timeframe: dimension(
+                    sum(
+                        str(_mapping(row.get("mtf_timeframe_bias")).get(timeframe) or "UNKNOWN").upper()
+                        in _KNOWN_MTF_BIASES
+                        for row in mode_rows
+                    ),
+                    total,
+                )
+                for timeframe in _ENTRY_TIMEFRAMES
+            },
+            "mtf_frame_patterns": {
+                timeframe: dimension(
+                    sum(
+                        _mapping(row.get("mtf_pattern_tags_available")).get(timeframe) is True
+                        for row in mode_rows
+                    ),
+                    total,
+                )
+                for timeframe in _ENTRY_TIMEFRAMES
+            },
+        }
+
+    return {
+        "closed_trades": len(rows),
+        "by_trade_mode": by_mode,
+    }
+
+
 def build_net_floor_sample_progress(
     venue: str,
     rows: Iterable[Mapping[str, Any]],
@@ -1340,6 +1593,9 @@ def build_linked_entry_outcome_analysis(
             "position_id", "capture_id", "opened_at_utc", "closed_at_utc", "capture_matched",
             "decision_evidence_source", "entry_context_available",
             "symbol", "trade_mode", "score", "net_pnl", "fees",
+            "setup_type", "entry_pattern", "entry_pattern_confirmed",
+            "entry_pattern_group", "mtf_timeframe_bias", "mtf_patterns",
+            "mtf_pattern_tags_available",
             "expected_rr", "expected_net_rr_after_fees",
             "realized_r_multiple_net", "stop_atr_multiple",
             "net_mfe", "peak_gain_percent", "peak_gain_band",
@@ -1425,6 +1681,18 @@ def build_linked_entry_outcome_analysis(
         "classification_shadow": build_classification_shadow_report(venue_name, joined),
         "net_floor_sample_progress": build_net_floor_sample_progress(venue_name, joined),
         "by_trade_mode": _group(joined, "trade_mode"),
+        "entry_structure_coverage": _entry_structure_coverage(joined),
+        "by_trade_mode_and_setup_type": _group_by_two_keys(
+            joined, "trade_mode", "setup_type"
+        ),
+        "by_trade_mode_and_entry_pattern": _group_by_two_keys(
+            joined, "trade_mode", "entry_pattern_group"
+        ),
+        "by_trade_mode_and_setup_type_and_entry_pattern": _group_by_three_keys(
+            joined, "trade_mode", "setup_type", "entry_pattern_group"
+        ),
+        "by_trade_mode_and_mtf_frame_bias": _group_by_mtf_frame_bias(joined),
+        "by_trade_mode_and_mtf_frame_pattern": _group_by_mtf_frame_pattern(joined),
         "by_trade_mode_and_failed_gate": _group_by_two_keys(
             joined, "trade_mode", "entry_v2_failed_gate_shadow"
         ),
@@ -1484,6 +1752,10 @@ def build_linked_entry_outcome_analysis(
             "Shadow-versus-actual PnL deltas are only computed for completed trades where the shadow trigger was persisted; partial-exit trades are excluded.",
             "A missing capture remains unmatched for capture-linkage coverage; aggregate analysis may use entry-time fields already embedded in that same closed outcome, with explicit OUTCOME_EMBEDDED_ENTRY_CONTEXT provenance.",
             "Market-regime, symbol-regime, MTF bias/net, RSI and volume are reported as separate dimensions; MTF fields are not inferred into an overall market-regime label.",
+            "Entry candle pattern and confirmation are read from the frozen strategy snapshot; missing values remain UNKNOWN.",
+            "Per-timeframe MTF bias and multi-candle tags are read from the frozen entry snapshot, never inferred from aggregate MTF bias.",
+            "An empty persisted pattern list is reported as NO_PATTERN_TAGS; an absent timeframe pattern field is reported as UNKNOWN.",
+            "Multi-candle pattern groups are multi-label: a single position can appear under several pattern tags within one timeframe.",
         ],
     }
 
