@@ -813,3 +813,103 @@ def test_shadow_main_forensics_emits_pr283_entry_cohort_for_each_venue(monkeypat
     assert any('"venue": "MAIN"' in line or '"venue":"MAIN"' in line for line in cohort_logs)
     assert all('"post_deployment"' in line for line in cohort_logs)
     assert all('"opened_at_utc"' in line for line in cohort_logs)
+
+
+
+def test_deployment_entry_cohort_includes_equal_elapsed_window_and_mode_breakdown():
+    cutoff = "2026-12-09T13:38:14Z"
+    end = "2026-12-09T16:38:14Z"
+    outcomes = [
+        {
+            "position_id": "POS-PRE-SCALP",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-09T10:40:00+00:00",
+            "closed_at_utc": "2026-12-09T15:00:00+00:00",
+            "realized_pnl": -1.0,
+            "gross_pnl": -0.8,
+            "fees": 0.2,
+            "close_reason": "STOP_LOSS",
+        },
+        {
+            "position_id": "POS-PRE-SWING",
+            "trade_mode": "SWING",
+            "opened_at_utc": "2026-12-09T13:00:00Z",
+            "closed_at_utc": "2026-12-09T15:30:00Z",
+            "realized_pnl": 0.5,
+            "gross_pnl": 0.7,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-TOO-OLD",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-09T10:38:13Z",
+            "closed_at_utc": "2026-12-09T15:00:00Z",
+            "realized_pnl": 0.4,
+            "gross_pnl": 0.6,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-POST-SCALP",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-09T13:38:15Z",
+            "closed_at_utc": "2026-12-09T14:00:00Z",
+            "realized_pnl": 0.2,
+            "gross_pnl": 0.4,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-POST-SWING",
+            "trade_mode": "SWING",
+            "opened_at_utc": "2026-12-09T15:00:00Z",
+            "closed_at_utc": "2026-12-09T15:30:00Z",
+            "realized_pnl": -0.4,
+            "gross_pnl": -0.2,
+            "fees": 0.2,
+            "close_reason": "STOP_LOSS",
+        },
+        {
+            "position_id": "POS-POST-END-BOUNDARY",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-09T16:38:14Z",
+            "closed_at_utc": "2026-12-09T16:50:00Z",
+            "realized_pnl": 0.3,
+            "gross_pnl": 0.5,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-AFTER-END",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-09T16:38:15Z",
+            "closed_at_utc": "2026-12-09T16:55:00Z",
+            "realized_pnl": 0.8,
+            "gross_pnl": 1.0,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+    ]
+
+    report = build_linked_entry_outcome_analysis(
+        "MAIN",
+        outcomes,
+        [],
+        deployment_cutoff_utc=cutoff,
+        comparison_window_end_utc=end,
+    )
+    matched = report["deployment_entry_cohort"]["matched_elapsed_window"]
+
+    assert matched["available"] is True
+    assert matched["duration_hours"] == 3.0
+    assert matched["pre_deployment_start_utc"] == "2026-12-09T10:38:14+00:00"
+    assert matched["pre_deployment"]["closed_trades"] == 2
+    assert matched["pre_deployment"]["net_pnl_after_fees"] == -0.5
+    assert matched["post_deployment"]["closed_trades"] == 3
+    assert matched["post_deployment"]["net_pnl_after_fees"] == 0.1
+    assert matched["by_trade_mode"]["SCALP"]["pre_deployment"]["closed_trades"] == 1
+    assert matched["by_trade_mode"]["SCALP"]["post_deployment"]["closed_trades"] == 2
+    assert matched["by_trade_mode"]["SWING"]["pre_deployment"]["closed_trades"] == 1
+    assert matched["by_trade_mode"]["SWING"]["post_deployment"]["closed_trades"] == 1
+    assert matched["valid_timestamp_outcomes_outside_matched_window"] == 2
