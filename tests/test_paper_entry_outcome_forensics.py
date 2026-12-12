@@ -913,6 +913,17 @@ def test_deployment_entry_cohort_includes_equal_elapsed_window_and_mode_breakdow
     assert matched["by_trade_mode"]["SWING"]["pre_deployment"]["closed_trades"] == 1
     assert matched["by_trade_mode"]["SWING"]["post_deployment"]["closed_trades"] == 1
     assert matched["valid_timestamp_outcomes_outside_matched_window"] == 2
+    assert [row["position_id"] for row in matched["pre_deployment_trades"]] == [
+        "POS-PRE-SCALP",
+        "POS-PRE-SWING",
+    ]
+    assert [row["position_id"] for row in matched["post_deployment_trades"]] == [
+        "POS-POST-SCALP",
+        "POS-POST-SWING",
+        "POS-POST-END-BOUNDARY",
+    ]
+    assert matched["post_deployment_trades"][0]["close_reason"] == "TRAILING_STOP"
+    assert matched["post_deployment_trades"][1]["trade_mode"] == "SWING"
 
 
 
@@ -977,3 +988,57 @@ def test_deployment_entry_cohort_caps_matched_comparison_at_48_hours():
     assert matched["post_deployment"]["closed_trades"] == 1
     assert matched["post_deployment"]["net_pnl_after_fees"] == 0.4
     assert matched["valid_timestamp_outcomes_outside_matched_window"] == 2
+
+
+
+def test_shadow_main_forensics_emits_matched_window_trade_rows(monkeypatch):
+    import shadow_main
+
+    emitted = []
+
+    def capture_log(message, *args):
+        emitted.append(message % args if args else message)
+
+    monkeypatch.setattr(shadow_main._legacy.logger, "warning", capture_log)
+    monkeypatch.setattr(shadow_main._legacy.logger, "info", capture_log)
+
+    trade_pre = {
+        "position_id": "POS-MAIN-PRE",
+        "opened_at_utc": "2026-12-07T15:00:00+00:00",
+        "trade_mode": "SCALP",
+        "net_pnl": -0.4,
+    }
+    trade_post = {
+        "position_id": "POS-MAIN-POST",
+        "opened_at_utc": "2026-12-10T15:00:00+00:00",
+        "trade_mode": "SWING",
+        "net_pnl": 0.2,
+    }
+    payload = {
+        "available": True,
+        "mode": "PAPER_ONLY",
+        "window_days": 90,
+        "venues": {
+            "MAIN": {
+                "coverage": {},
+                "overall": {},
+                "deployment_entry_cohort": {
+                    "matched_elapsed_window": {
+                        "available": True,
+                        "pre_deployment_trades": [trade_pre],
+                        "post_deployment_trades": [trade_post],
+                    }
+                },
+            }
+        },
+    }
+
+    shadow_main._emit_linked_entry_outcome_forensics_logs(payload)
+
+    matched_logs = [
+        line for line in emitted
+        if "[PAPER-FORENSICS-MATCHED-TRADE]" in line
+    ]
+    assert len(matched_logs) == 2
+    assert any('"cohort": "pre_deployment_trades"' in line and "POS-MAIN-PRE" in line for line in matched_logs)
+    assert any('"cohort": "post_deployment_trades"' in line and "POS-MAIN-POST" in line for line in matched_logs)
