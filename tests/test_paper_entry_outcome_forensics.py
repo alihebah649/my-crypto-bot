@@ -1231,7 +1231,8 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
     assert best["mtf_pattern_tags_available"]["5m"] is True
 
 
-def test_forensics_logger_emits_entry_structure_cross_tabs(monkeypatch):
+def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
+    import json
     import shadow_main
 
     emitted = []
@@ -1242,6 +1243,19 @@ def test_forensics_logger_emits_entry_structure_cross_tabs(monkeypatch):
     monkeypatch.setattr(shadow_main._legacy.logger, "warning", capture_log)
     monkeypatch.setattr(shadow_main._legacy.logger, "info", capture_log)
 
+    stats = {
+        "closed_trades": 1,
+        "wins": 1,
+        "losses": 0,
+        "flat": 0,
+        "win_rate_percent": 100.0,
+        "net_pnl_after_fees": 0.2,
+        "profit_factor_net": "INF",
+        "average_win_net": 0.2,
+        "average_loss_net": None,
+        "average_net_favorable_excursion_usd": 0.3,
+        "target_reached_percent_of_observed": 100.0,
+    }
     payload = {
         "available": True,
         "mode": "PAPER_ONLY",
@@ -1252,25 +1266,57 @@ def test_forensics_logger_emits_entry_structure_cross_tabs(monkeypatch):
                 "overall": {"closed_trades": 1},
                 "entry_structure_coverage": {
                     "closed_trades": 1,
-                    "by_trade_mode": {"SCALP": {"closed_trades": 1}},
+                    "by_trade_mode": {
+                        "SCALP": {
+                            "closed_trades": 1,
+                            "setup_type": {"observed": 1, "missing": 0},
+                        },
+                    },
                 },
                 "by_trade_mode_and_setup_type": {
-                    "SCALP": {"REVERSAL": {"closed_trades": 1}},
+                    "SCALP": {"REVERSAL": stats},
                 },
-                "by_trade_mode_and_entry_pattern": {},
-                "by_trade_mode_and_setup_type_and_entry_pattern": {},
-                "by_trade_mode_and_mtf_frame_bias": {},
-                "by_trade_mode_and_mtf_frame_pattern": {},
+                "by_trade_mode_and_entry_pattern": {
+                    "SCALP": {"BULLISH_ENGULFING_CONFIRMED": stats},
+                },
+                "by_trade_mode_and_setup_type_and_entry_pattern": {
+                    "SCALP": {
+                        "REVERSAL": {"BULLISH_ENGULFING_CONFIRMED": stats},
+                    },
+                },
+                "by_trade_mode_and_mtf_frame_bias": {
+                    "SCALP": {"15m": {"BEARISH": stats}},
+                },
+                "by_trade_mode_and_mtf_frame_pattern": {
+                    "SCALP": {"15m": {"5C_BEARISH_MOMENTUM": stats}},
+                },
             },
         },
     }
 
     shadow_main._emit_linked_entry_outcome_forensics_logs(payload)
 
-    records = [
-        line for line in emitted
-        if "[PAPER-FORENSICS-ENTRY-STRUCTURE]" in line
-    ]
-    assert len(records) == 1
-    assert '"REVERSAL"' in records[0]
-    assert '"closed_trades":1' in records[0]
+    markers = (
+        "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]",
+        "[PAPER-FORENSICS-ENTRY-SETUP]",
+        "[PAPER-FORENSICS-ENTRY-PATTERN]",
+        "[PAPER-FORENSICS-ENTRY-SETUP-PATTERN]",
+        "[PAPER-FORENSICS-MTF-BIAS]",
+        "[PAPER-FORENSICS-MTF-PATTERN]",
+    )
+    for marker in markers:
+        records = [line for line in emitted if marker in line]
+        assert len(records) == 1, marker
+        assert len(records[0]) < 4_000, marker
+        payload_text = records[0].split(" MAIN ", 1)[1]
+        record = json.loads(payload_text)
+        assert record["venue"] == "MAIN"
+        assert record["trade_mode"] == "SCALP"
+        assert record["segments"]
+
+    mtf_pattern_record = next(
+        line for line in emitted if "[PAPER-FORENSICS-MTF-PATTERN]" in line
+    )
+    mtf_pattern_payload = json.loads(mtf_pattern_record.split(" MAIN ", 1)[1])
+    assert mtf_pattern_payload["counting"] == "MULTI_LABEL_POSITION_COUNTS"
+    assert "5C_BEARISH_MOMENTUM" in mtf_pattern_payload["segments"]
