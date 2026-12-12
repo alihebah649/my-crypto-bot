@@ -706,3 +706,57 @@ def test_outcome_without_embedded_entry_context_still_counts_in_actual_results()
     assert report["overall"]["net_pnl_after_fees"] == 0.0
     assert report["by_trade_mode"]["SWING"]["closed_trades"] == 1
     assert report["worst_trades"][0]["decision_evidence_source"] == "OUTCOME_ONLY"
+
+
+
+def test_deployment_entry_cohort_uses_open_time_not_close_time():
+    outcomes = [
+        {
+            "position_id": "POS-PRE-DEPLOY",
+            "symbol": "BTCUSDT",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-09T13:37:30+00:00",
+            "closed_at_utc": "2026-12-09T13:39:30+00:00",
+            "realized_pnl": -1.0,
+            "gross_pnl": -0.8,
+            "fees": 0.2,
+            "close_reason": "STOP_LOSS",
+        },
+        {
+            "position_id": "POS-POST-DEPLOY",
+            "symbol": "ETHUSDT",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-09T13:38:30Z",
+            "closed_at_utc": "2026-12-09T13:41:30Z",
+            "realized_pnl": 0.5,
+            "gross_pnl": 0.7,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-MISSING-OPEN-TIME",
+            "symbol": "SOLUSDT",
+            "trade_mode": "SCALP",
+            "closed_at_utc": "2026-12-09T13:42:30+00:00",
+            "realized_pnl": -0.2,
+            "gross_pnl": 0.0,
+            "fees": 0.2,
+            "close_reason": "STOP_LOSS",
+        },
+    ]
+
+    result = build_linked_entry_outcome_analysis(
+        "MAIN",
+        outcomes,
+        [],
+        deployment_cutoff_utc="2026-12-09T13:38:14.131813Z",
+    )
+    cohort = result["deployment_entry_cohort"]
+
+    assert cohort["available"] is True
+    assert cohort["pre_deployment"]["closed_trades"] == 1
+    assert cohort["pre_deployment"]["net_pnl_after_fees"] == -1.0
+    assert cohort["post_deployment"]["closed_trades"] == 1
+    assert cohort["post_deployment"]["net_pnl_after_fees"] == 0.5
+    assert cohort["timestamp_coverage"]["outcomes_missing_entry_timestamp"] == 1
+    assert cohort["timestamp_coverage"]["outcomes_with_valid_entry_timestamp"] == 2
