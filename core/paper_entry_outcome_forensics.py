@@ -739,6 +739,7 @@ def _joined_row(
     )
     mtf_timeframe_bias: dict[str, str] = {}
     mtf_patterns: dict[str, list[str]] = {}
+    mtf_pattern_tags_available: dict[str, bool] = {}
     for timeframe in _ENTRY_TIMEFRAMES:
         raw_bias = next(
             (
@@ -753,14 +754,19 @@ def _joined_row(
             normalized_bias if normalized_bias in _KNOWN_MTF_BIASES else "UNKNOWN"
         )
 
+        pattern_source_found = any(
+            isinstance(source.get(timeframe), (list, tuple))
+            for source in mtf_pattern_sources
+        )
         raw_patterns = next(
             (
                 source.get(timeframe)
                 for source in mtf_pattern_sources
                 if isinstance(source.get(timeframe), (list, tuple))
             ),
-            None,
+            (),
         )
+        mtf_pattern_tags_available[timeframe] = pattern_source_found
         mtf_patterns[timeframe] = sorted({
             str(pattern).strip().upper()
             for pattern in (raw_patterns or ())
@@ -940,6 +946,7 @@ def _joined_row(
         "entry_pattern_group": entry_pattern_group,
         "mtf_timeframe_bias": mtf_timeframe_bias,
         "mtf_patterns": mtf_patterns,
+        "mtf_pattern_tags_available": mtf_pattern_tags_available,
         "market_regime": market_regime,
         "symbol_regime": symbol_regime,
         "mtf_bias": mtf_bias,
@@ -1308,19 +1315,25 @@ def _group_by_mtf_frame_pattern(
             for row in mode_rows:
                 pattern_map = _mapping(row.get("mtf_patterns"))
                 patterns = pattern_map.get(timeframe)
-                if isinstance(patterns, (list, tuple)) and patterns:
+                if isinstance(patterns, (list, tuple)):
                     labels = {
                         str(pattern).strip().upper()
                         for pattern in patterns
                         if isinstance(pattern, str) and pattern.strip()
                     }
-                    for label in labels:
-                        buckets[label].append(row)
+                    if labels:
+                        for label in labels:
+                            buckets[label].append(row)
+                    else:
+                        buckets["NO_PATTERN_TAGS"].append(row)
                     continue
 
-                frame_bias = _mapping(row.get("mtf_timeframe_bias"))
-                bias = str(frame_bias.get(timeframe) or "").upper()
-                missing_label = "NO_PATTERN_TAGS" if bias in _KNOWN_MTF_BIASES else "UNKNOWN"
+                available_map = _mapping(row.get("mtf_pattern_tags_available"))
+                missing_label = (
+                    "NO_PATTERN_TAGS"
+                    if available_map.get(timeframe) is True
+                    else "UNKNOWN"
+                )
                 buckets[missing_label].append(row)
 
             result[mode][timeframe] = {
@@ -1379,9 +1392,7 @@ def _entry_structure_coverage(
             "mtf_frame_patterns": {
                 timeframe: dimension(
                     sum(
-                        bool(_mapping(row.get("mtf_patterns")).get(timeframe))
-                        or str(_mapping(row.get("mtf_timeframe_bias")).get(timeframe) or "UNKNOWN").upper()
-                        in _KNOWN_MTF_BIASES
+                        _mapping(row.get("mtf_pattern_tags_available")).get(timeframe) is True
                         for row in mode_rows
                     ),
                     total,
@@ -1587,6 +1598,7 @@ def build_linked_entry_outcome_analysis(
             "symbol", "trade_mode", "score", "net_pnl", "fees",
             "setup_type", "entry_pattern", "entry_pattern_confirmed",
             "entry_pattern_group", "mtf_timeframe_bias", "mtf_patterns",
+            "mtf_pattern_tags_available",
             "expected_rr", "expected_net_rr_after_fees",
             "realized_r_multiple_net", "stop_atr_multiple",
             "net_mfe", "peak_gain_percent", "peak_gain_band",
@@ -1745,6 +1757,7 @@ def build_linked_entry_outcome_analysis(
             "Market-regime, symbol-regime, MTF bias/net, RSI and volume are reported as separate dimensions; MTF fields are not inferred into an overall market-regime label.",
             "Entry candle pattern and confirmation are read from the frozen strategy snapshot; missing values remain UNKNOWN.",
             "Per-timeframe MTF bias and multi-candle tags are read from the frozen entry snapshot, never inferred from aggregate MTF bias.",
+            "An empty persisted pattern list is reported as NO_PATTERN_TAGS; an absent timeframe pattern field is reported as UNKNOWN.",
             "Multi-candle pattern groups are multi-label: a single position can appear under several pattern tags within one timeframe.",
         ],
     }
