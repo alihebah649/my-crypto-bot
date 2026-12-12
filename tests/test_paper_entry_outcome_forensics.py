@@ -913,3 +913,67 @@ def test_deployment_entry_cohort_includes_equal_elapsed_window_and_mode_breakdow
     assert matched["by_trade_mode"]["SWING"]["pre_deployment"]["closed_trades"] == 1
     assert matched["by_trade_mode"]["SWING"]["post_deployment"]["closed_trades"] == 1
     assert matched["valid_timestamp_outcomes_outside_matched_window"] == 2
+
+
+
+def test_deployment_entry_cohort_caps_matched_comparison_at_48_hours():
+    cutoff = "2026-12-09T13:38:14Z"
+    report_end = "2026-12-12T11:38:14Z"  # 70 hours after deployment
+    outcomes = [
+        {
+            "position_id": "POS-PRE-INSIDE-48H",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-08T13:38:14Z",
+            "realized_pnl": -0.5,
+            "gross_pnl": -0.3,
+            "fees": 0.2,
+            "close_reason": "STOP_LOSS",
+        },
+        {
+            "position_id": "POS-PRE-OUTSIDE-48H",
+            "trade_mode": "SCALP",
+            "opened_at_utc": "2026-12-07T13:38:13Z",
+            "realized_pnl": 0.7,
+            "gross_pnl": 0.9,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-POST-INSIDE-48H",
+            "trade_mode": "SWING",
+            "opened_at_utc": "2026-12-11T13:38:14Z",
+            "realized_pnl": 0.4,
+            "gross_pnl": 0.6,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-POST-OUTSIDE-48H",
+            "trade_mode": "SWING",
+            "opened_at_utc": "2026-12-11T13:38:15Z",
+            "realized_pnl": 0.8,
+            "gross_pnl": 1.0,
+            "fees": 0.2,
+            "close_reason": "TRAILING_STOP",
+        },
+    ]
+
+    report = build_linked_entry_outcome_analysis(
+        "MAIN",
+        outcomes,
+        [],
+        deployment_cutoff_utc=cutoff,
+        comparison_window_end_utc=report_end,
+    )
+    matched = report["deployment_entry_cohort"]["matched_elapsed_window"]
+
+    assert matched["available"] is True
+    assert matched["window_cap_hours"] == 48.0
+    assert matched["duration_hours"] == 48.0
+    assert matched["pre_deployment_start_utc"] == "2026-12-07T13:38:14+00:00"
+    assert matched["post_deployment_end_utc"] == "2026-12-11T13:38:14+00:00"
+    assert matched["pre_deployment"]["closed_trades"] == 1
+    assert matched["pre_deployment"]["net_pnl_after_fees"] == -0.5
+    assert matched["post_deployment"]["closed_trades"] == 1
+    assert matched["post_deployment"]["net_pnl_after_fees"] == 0.4
+    assert matched["valid_timestamp_outcomes_outside_matched_window"] == 2
