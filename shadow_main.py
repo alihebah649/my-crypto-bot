@@ -3743,6 +3743,21 @@ def _emit_linked_entry_outcome_forensics_logs(payload: Mapping[str, Any]) -> Non
             ),
         )
 
+        deployment_cohort = report.get("deployment_entry_cohort")
+        if isinstance(deployment_cohort, dict):
+            _legacy.logger.warning(
+                "[PAPER-FORENSICS-DEPLOYMENT-COHORT] %s %s",
+                venue,
+                json.dumps(
+                    {
+                        "venue": venue,
+                        "deployment_entry_cohort": deployment_cohort,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
+
         for mode, stats in sorted((report.get("by_trade_mode") or {}).items()):
             _legacy.logger.warning(
                 "[PAPER-FORENSICS-MODE] %s %s",
