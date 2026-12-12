@@ -1113,6 +1113,18 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
             },
             "entry_scenario": {"trade_mode": "SWING", "setup_type": "REVERSAL"},
         },
+        {
+            "capture_id": "CAP-SWING-NO-TAGS",
+            "symbol": "ADAUSDT",
+            "legacy_result": {
+                "trade_mode": "SWING",
+                "pattern": "NEUTRAL",
+                "pattern_confirmed": False,
+                "mtf_timeframe_bias": {"5m": "NEUTRAL"},
+                "mtf_patterns": {"5m": []},
+            },
+            "entry_scenario": {"trade_mode": "SWING", "setup_type": "CONTINUATION"},
+        },
     ]
     outcomes = [
         {
@@ -1145,6 +1157,17 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
             "entry_v2": {"capture_id": "CAP-SWING-REVERSAL"},
             "gross_pnl": 0.3,
             "realized_pnl": 0.2,
+            "fees": 0.1,
+            "close_reason": "TRAILING_STOP",
+        },
+        {
+            "position_id": "POS-SWING-NO-TAGS",
+            "symbol": "ADAUSDT",
+            "trade_mode": "SWING",
+            "status": "CLOSED",
+            "entry_v2": {"capture_id": "CAP-SWING-NO-TAGS"},
+            "gross_pnl": 0.2,
+            "realized_pnl": 0.1,
             "fees": 0.1,
             "close_reason": "TRAILING_STOP",
         },
@@ -1183,12 +1206,19 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
         ["UNKNOWN"]["closed_trades"]
         == 1
     )
+    assert (
+        report["by_trade_mode_and_mtf_frame_pattern"]["SWING"]["5m"]
+        ["NO_PATTERN_TAGS"]["closed_trades"]
+        == 1
+    )
 
     coverage = report["entry_structure_coverage"]["by_trade_mode"]
     assert coverage["SCALP"]["closed_trades"] == 2
     assert coverage["SCALP"]["entry_pattern"]["observed"] == 2
     assert coverage["SCALP"]["mtf_timeframe_bias"]["15m"]["observed"] == 2
     assert coverage["SWING"]["mtf_timeframe_bias"]["5m"]["missing"] == 1
+    assert coverage["SWING"]["mtf_frame_patterns"]["5m"]["observed"] == 1
+    assert coverage["SWING"]["mtf_frame_patterns"]["5m"]["missing"] == 1
 
     best = report["best_trades"][0]
     assert best["entry_pattern"] == "BULLISH_ENGULFING"
@@ -1198,6 +1228,7 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
         "7C_HIGHER_LOW_STRUCTURE",
         "FOUR_BULLISH_SEQUENCE",
     ]
+    assert best["mtf_pattern_tags_available"]["5m"] is True
 
 
 def test_forensics_logger_emits_entry_structure_cross_tabs(monkeypatch):
