@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any
 
@@ -1058,14 +1058,16 @@ def _deployment_entry_cohort(
             "reason": "COMPARISON_WINDOW_END_MUST_FOLLOW_DEPLOYMENT",
         }
     else:
-        elapsed = comparison_end - cutoff
-        matched_start = cutoff - elapsed
+        elapsed_to_report_end = comparison_end - cutoff
+        window_duration = min(elapsed_to_report_end, timedelta(hours=48))
+        matched_start = cutoff - window_duration
+        matched_end = cutoff + window_duration
         matched_before: list[Mapping[str, Any]] = []
         matched_after: list[Mapping[str, Any]] = []
         for row, opened_at in parsed_by_row:
             if matched_start <= opened_at < cutoff:
                 matched_before.append(row)
-            elif cutoff <= opened_at <= comparison_end:
+            elif cutoff <= opened_at <= matched_end:
                 matched_after.append(row)
 
         pre_by_mode = _group(matched_before, "trade_mode")
@@ -1073,11 +1075,12 @@ def _deployment_entry_cohort(
         modes = sorted(set(pre_by_mode) | set(post_by_mode))
         matched_window = {
             "available": True,
-            "comparison_method": "EQUAL_ELAPSED_ENTRY_TIME_WINDOWS",
-            "duration_hours": round(elapsed.total_seconds() / 3600.0, 4),
+            "comparison_method": "EQUAL_ELAPSED_ENTRY_TIME_WINDOWS_CAPPED_AT_48_HOURS",
+            "window_cap_hours": 48.0,
+            "duration_hours": round(window_duration.total_seconds() / 3600.0, 4),
             "pre_deployment_start_utc": matched_start.isoformat(),
             "deployment_cutoff_utc": cutoff.isoformat(),
-            "post_deployment_end_utc": comparison_end.isoformat(),
+            "post_deployment_end_utc": matched_end.isoformat(),
             "pre_deployment": _aggregate(matched_before),
             "post_deployment": _aggregate(matched_after),
             "by_trade_mode": {
@@ -1089,6 +1092,9 @@ def _deployment_entry_cohort(
             },
             "valid_timestamp_outcomes_outside_matched_window": (
                 timed_count - len(matched_before) - len(matched_after)
+            ),
+            "post_deployment_elapsed_hours_available": round(
+                elapsed_to_report_end.total_seconds() / 3600.0, 4
             ),
         }
 
