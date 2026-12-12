@@ -760,3 +760,56 @@ def test_deployment_entry_cohort_uses_open_time_not_close_time():
     assert cohort["post_deployment"]["net_pnl_after_fees"] == 0.5
     assert cohort["timestamp_coverage"]["outcomes_missing_entry_timestamp"] == 1
     assert cohort["timestamp_coverage"]["outcomes_with_valid_entry_timestamp"] == 2
+
+
+def test_shadow_main_forensics_emits_pr283_entry_cohort_for_each_venue(monkeypatch):
+    import shadow_main
+
+    emitted = []
+
+    def capture_log(message, *args):
+        emitted.append(message % args if args else message)
+
+    monkeypatch.setattr(shadow_main._legacy.logger, "warning", capture_log)
+    monkeypatch.setattr(shadow_main._legacy.logger, "info", capture_log)
+
+    def venue_report(cutoff):
+        return {
+            "coverage": {"outcome_records_read": 2},
+            "overall": {"closed_trades": 2, "wins": 1, "losses": 1},
+            "deployment_entry_cohort": {
+                "available": True,
+                "deployment_cutoff_utc": cutoff,
+                "entry_timestamp_field": "opened_at_utc",
+                "timestamp_coverage": {
+                    "outcomes_with_valid_entry_timestamp": 2,
+                    "outcomes_missing_entry_timestamp": 0,
+                    "outcomes_with_invalid_or_ambiguous_entry_timestamp": 0,
+                    "timestamp_coverage_percent": 100.0,
+                },
+                "pre_deployment": {"closed_trades": 1, "net_pnl_after_fees": -0.5},
+                "post_deployment": {"closed_trades": 1, "net_pnl_after_fees": 0.2},
+            },
+        }
+
+    payload = {
+        "available": True,
+        "mode": "PAPER_ONLY",
+        "window_days": 90,
+        "venues": {
+            "MAIN": venue_report("2026-12-09T13:38:14+00:00"),
+            "BYBIT": venue_report("2026-12-09T13:42:00+00:00"),
+            "OKX": venue_report("2026-12-09T13:41:58+00:00"),
+        },
+    }
+
+    shadow_main._emit_linked_entry_outcome_forensics_logs(payload)
+
+    cohort_logs = [
+        line for line in emitted
+        if "[PAPER-FORENSICS-DEPLOYMENT-COHORT]" in line
+    ]
+    assert len(cohort_logs) == 3
+    assert any('"venue": "MAIN"' in line or '"venue":"MAIN"' in line for line in cohort_logs)
+    assert all('"post_deployment"' in line for line in cohort_logs)
+    assert all('"opened_at_utc"' in line for line in cohort_logs)
