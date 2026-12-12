@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
+from datetime import datetime, timezone
 from math import isfinite
 from typing import Any
 
@@ -53,6 +54,22 @@ def _first_number(*values: Any) -> float | None:
 
 def _percent(value: float | None) -> float | None:
     return round(value, 4) if value is not None and isfinite(value) else None
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    """Parse an offset-aware ISO timestamp as UTC; reject ambiguous naive values."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def _price(value: Any) -> float | None:
@@ -759,6 +776,7 @@ def _joined_row(
     return {
         "venue": str(venue).upper(),
         "position_id": str(outcome.get("position_id") or "").strip(),
+        "opened_at_utc": outcome.get("opened_at_utc"),
         "capture_id": str(capture.get("capture_id") or _capture_id_from_outcome(outcome) or "").strip() or None,
         "status": str(outcome.get("status") or "CLOSED").upper(),
         "closed_at_utc": outcome.get("closed_at_utc"),
@@ -992,6 +1010,56 @@ def _aggregate(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _deployment_entry_cohort(
+    rows: list[Mapping[str, Any]],
+    deployment_cutoff_utc: str | None,
+) -> dict[str, Any]:
+    """Compare actual closed Paper outcomes by their persisted position-open time."""
+    cutoff = _parse_utc_timestamp(deployment_cutoff_utc)
+    if cutoff is None:
+        return {
+            "available": False,
+            "reason": "VALID_DEPLOYMENT_CUTOFF_UTC_REQUIRED",
+            "entry_timestamp_field": "opened_at_utc",
+        }
+
+    before: list[Mapping[str, Any]] = []
+    after: list[Mapping[str, Any]] = []
+    missing_timestamps = 0
+    invalid_timestamps = 0
+    for row in rows:
+        raw_timestamp = row.get("opened_at_utc")
+        opened_at = _parse_utc_timestamp(raw_timestamp)
+        if opened_at is None:
+            if raw_timestamp in (None, ""):
+                missing_timestamps += 1
+            else:
+                invalid_timestamps += 1
+            continue
+        if opened_at >= cutoff:
+            after.append(row)
+        else:
+            before.append(row)
+
+    timed_count = len(before) + len(after)
+    return {
+        "available": True,
+        "deployment_cutoff_utc": cutoff.isoformat(),
+        "entry_timestamp_field": "opened_at_utc",
+        "cohort_boundary": "opened_at_utc >= deployment_cutoff_utc is POST_DEPLOYMENT",
+        "timestamp_coverage": {
+            "outcomes_with_valid_entry_timestamp": timed_count,
+            "outcomes_missing_entry_timestamp": missing_timestamps,
+            "outcomes_with_invalid_or_ambiguous_entry_timestamp": invalid_timestamps,
+            "timestamp_coverage_percent": (
+                round(timed_count / len(rows) * 100.0, 2) if rows else None
+            ),
+        },
+        "pre_deployment": _aggregate(before),
+        "post_deployment": _aggregate(after),
+    }
+
+
 def _group(rows: list[Mapping[str, Any]], key: str) -> dict[str, Any]:
     buckets: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in rows:
@@ -1135,6 +1203,8 @@ def build_linked_entry_outcome_analysis(
     venue: str,
     outcomes: Iterable[Mapping[str, Any]],
     captures: Iterable[Mapping[str, Any]],
+    *,
+    deployment_cutoff_utc: str | None = None,
 ) -> dict[str, Any]:
     """Join executed closed trades to their original entry captures, then aggregate."""
     venue_name = str(venue or "").strip().upper()
@@ -1209,7 +1279,7 @@ def build_linked_entry_outcome_analysis(
 
     def public_sample(row: Mapping[str, Any]) -> dict[str, Any]:
         fields = (
-            "position_id", "capture_id", "capture_matched",
+            "position_id", "capture_id", "opened_at_utc", "closed_at_utc", "capture_matched",
             "decision_evidence_source", "entry_context_available",
             "symbol", "trade_mode", "score", "net_pnl", "fees",
             "expected_rr", "expected_net_rr_after_fees",
@@ -1260,6 +1330,7 @@ def build_linked_entry_outcome_analysis(
             ),
         },
         "overall": _aggregate(joined),
+        "deployment_entry_cohort": _deployment_entry_cohort(joined, deployment_cutoff_utc),
         "classification_shadow": build_classification_shadow_report(venue_name, joined),
         "net_floor_sample_progress": build_net_floor_sample_progress(venue_name, joined),
         "by_trade_mode": _group(joined, "trade_mode"),
