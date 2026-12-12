@@ -3788,28 +3788,136 @@ def _emit_linked_entry_outcome_forensics_logs(payload: Mapping[str, Any]) -> Non
                 ),
             )
 
-        entry_structure_fields = (
-            "entry_structure_coverage",
-            "by_trade_mode_and_setup_type",
-            "by_trade_mode_and_entry_pattern",
-            "by_trade_mode_and_setup_type_and_entry_pattern",
-            "by_trade_mode_and_mtf_frame_bias",
-            "by_trade_mode_and_mtf_frame_pattern",
-        )
-        entry_structure_summary = {
-            key: report.get(key)
-            for key in entry_structure_fields
-        }
-        if any(value is not None for value in entry_structure_summary.values()):
+        entry_structure_coverage = report.get("entry_structure_coverage") or {}
+        coverage_by_mode = entry_structure_coverage.get("by_trade_mode") or {}
+
+        def _compact_entry_structure_stats(stats: Any) -> dict[str, Any]:
+            if not isinstance(stats, dict):
+                return {}
+            fields = (
+                "closed_trades",
+                "wins",
+                "losses",
+                "flat",
+                "win_rate_percent",
+                "net_pnl_after_fees",
+                "profit_factor_net",
+                "average_win_net",
+                "average_loss_net",
+                "average_net_favorable_excursion_usd",
+                "target_reached_percent_of_observed",
+                "average_expected_rr",
+                "average_expected_net_rr_after_fees",
+            )
+            return {field: stats.get(field) for field in fields if field in stats}
+
+        def _emit_entry_structure_record(tag: str, details: Mapping[str, Any]) -> None:
             _legacy.logger.warning(
-                "[PAPER-FORENSICS-ENTRY-STRUCTURE] %s %s",
+                "[%s] %s %s",
+                tag,
                 venue,
                 json.dumps(
-                    {"venue": venue, **entry_structure_summary},
+                    {"venue": venue, **dict(details)},
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ),
             )
+
+        for mode, coverage in sorted(coverage_by_mode.items()):
+            _emit_entry_structure_record(
+                "PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE",
+                {"trade_mode": mode, "coverage": coverage},
+            )
+
+        setup_by_mode = report.get("by_trade_mode_and_setup_type") or {}
+        pattern_by_mode = report.get("by_trade_mode_and_entry_pattern") or {}
+        setup_pattern_by_mode = (
+            report.get("by_trade_mode_and_setup_type_and_entry_pattern") or {}
+        )
+        mtf_bias_by_mode = report.get("by_trade_mode_and_mtf_frame_bias") or {}
+        mtf_pattern_by_mode = report.get("by_trade_mode_and_mtf_frame_pattern") or {}
+
+        all_modes = sorted(
+            set(coverage_by_mode)
+            | set(setup_by_mode)
+            | set(pattern_by_mode)
+            | set(setup_pattern_by_mode)
+            | set(mtf_bias_by_mode)
+            | set(mtf_pattern_by_mode)
+        )
+        for mode in all_modes:
+            setup_segments = setup_by_mode.get(mode) or {}
+            if setup_segments:
+                _emit_entry_structure_record(
+                    "PAPER-FORENSICS-ENTRY-SETUP",
+                    {
+                        "trade_mode": mode,
+                        "segments": {
+                            label: _compact_entry_structure_stats(stats)
+                            for label, stats in sorted(setup_segments.items())
+                        },
+                    },
+                )
+
+            pattern_segments = pattern_by_mode.get(mode) or {}
+            if pattern_segments:
+                _emit_entry_structure_record(
+                    "PAPER-FORENSICS-ENTRY-PATTERN",
+                    {
+                        "trade_mode": mode,
+                        "segments": {
+                            label: _compact_entry_structure_stats(stats)
+                            for label, stats in sorted(pattern_segments.items())
+                        },
+                    },
+                )
+
+            setup_pattern_segments = setup_pattern_by_mode.get(mode) or {}
+            if setup_pattern_segments:
+                _emit_entry_structure_record(
+                    "PAPER-FORENSICS-ENTRY-SETUP-PATTERN",
+                    {
+                        "trade_mode": mode,
+                        "segments": {
+                            setup: {
+                                pattern: _compact_entry_structure_stats(stats)
+                                for pattern, stats in sorted(patterns.items())
+                            }
+                            for setup, patterns in sorted(setup_pattern_segments.items())
+                        },
+                    },
+                )
+
+            bias_frames = mtf_bias_by_mode.get(mode) or {}
+            for timeframe, segments in sorted(bias_frames.items()):
+                if segments:
+                    _emit_entry_structure_record(
+                        "PAPER-FORENSICS-MTF-BIAS",
+                        {
+                            "trade_mode": mode,
+                            "timeframe": timeframe,
+                            "segments": {
+                                label: _compact_entry_structure_stats(stats)
+                                for label, stats in sorted(segments.items())
+                            },
+                        },
+                    )
+
+            pattern_frames = mtf_pattern_by_mode.get(mode) or {}
+            for timeframe, segments in sorted(pattern_frames.items()):
+                if segments:
+                    _emit_entry_structure_record(
+                        "PAPER-FORENSICS-MTF-PATTERN",
+                        {
+                            "trade_mode": mode,
+                            "timeframe": timeframe,
+                            "counting": "MULTI_LABEL_POSITION_COUNTS",
+                            "segments": {
+                                label: _compact_entry_structure_stats(stats)
+                                for label, stats in sorted(segments.items())
+                            },
+                        },
+                    )
 
         net_floor_progress = report.get("net_floor_sample_progress") or {}
         for mode, cohort in sorted((net_floor_progress.get("cohorts") or {}).items()):
