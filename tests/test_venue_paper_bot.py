@@ -201,3 +201,100 @@ def test_standalone_paper_loop_interval_preserves_existing_minimum(monkeypatch):
     assert venue_paper_bot._paper_loop_interval_seconds() == 5.0
     monkeypatch.setenv("PAPER_LOOP_SECONDS", "42.5")
     assert venue_paper_bot._paper_loop_interval_seconds() == 42.5
+
+
+def test_standalone_daily_report_reads_only_venue_store_using_aden_local_day(monkeypatch):
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    class FakeStore:
+        last_error = None
+
+        def __init__(self, records):
+            self.records = records
+            self.query = None
+
+        def read_time_range(self, field, start, end):
+            self.query = (field, start, end)
+            return self.records
+
+    def outcome(symbol, venue):
+        return {
+            "symbol": symbol,
+            "trade_mode": "SWING",
+            "realized_pnl": 0.25,
+            "gross_pnl": 0.35,
+            "fees": 0.10,
+            "close_reason": "TRAILING_STOP",
+            "market_data_source": venue,
+            "closed_at_utc": "2026-11-05T09:00:00+00:00",
+        }
+
+    store = FakeStore([outcome("ETHUSDT", "BYBIT")])
+    lab = SimpleNamespace(
+        outcomes=store,
+        adapter=SimpleNamespace(balance=SimpleNamespace(cash=987.65)),
+        repository=SimpleNamespace(get_open_positions=lambda: []),
+    )
+    runtime = SimpleNamespace(
+        venue="BYBIT",
+        runner=SimpleNamespace(monitor_only=False),
+        lab=lab,
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+    monkeypatch.setattr(venue_paper_bot, "_venue", "BYBIT")
+    monkeypatch.setattr(
+        venue_paper_bot,
+        "REPORT_TIMEZONE",
+        ZoneInfo("Asia/Aden"),
+    )
+
+    report = venue_paper_bot._venue_daily_report_for_date("2026-11-05")
+
+    assert store.query == (
+        "closed_at_utc",
+        "2026-11-04T21:00:00+00:00",
+        "2026-11-05T21:00:00+00:00",
+    )
+    assert "BOT: BYBIT PAPER LAB" in report
+    assert "ETH" in report
+    assert "صافي بعد الرسوم: +0.25$" in report
+    assert "Paper الحالي: $987.65" in report
+
+
+def test_standalone_daily_report_fails_closed_when_outcome_read_fails(monkeypatch):
+    class FailedStore:
+        last_error = "database unavailable"
+
+        def read_time_range(self, *_args):
+            return []
+
+    lab = SimpleNamespace(
+        outcomes=FailedStore(),
+        adapter=SimpleNamespace(balance=SimpleNamespace(cash=1000.0)),
+        repository=SimpleNamespace(get_open_positions=lambda: []),
+    )
+    runtime = SimpleNamespace(
+        venue="OKX",
+        runner=SimpleNamespace(monitor_only=False),
+        lab=lab,
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+    monkeypatch.setattr(venue_paper_bot, "_venue", "OKX")
+
+    try:
+        venue_paper_bot._venue_daily_report_for_date("2026-11-05")
+    except RuntimeError as exc:
+        assert str(exc) == "PAPER_OUTCOME_READ_FAILED"
+    else:
+        raise AssertionError("failed evidence reads must not create an empty report")
+
+
+def test_standalone_daily_report_endpoint_rejects_invalid_date(monkeypatch):
+    response = venue_paper_bot.app.test_client().get("/paper/daily-report/not-a-date")
+
+    assert response.status_code == 400
+    assert response.get_json() == {
+        "available": False,
+        "reason": "INVALID_DATE",
+    }
