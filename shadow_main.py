@@ -3467,6 +3467,13 @@ def _paper_outcome_analysis():
 
 
 _PAPER_FORENSICS_WINDOW_DAYS = 90
+# Exact Render deploy completion times for PR #283 (commit 1c43df6).
+# Cohort membership is based on the actual position opened_at_utc, not close date.
+_PAPER_PR283_DEPLOYMENT_CUTOFFS_UTC = {
+    "MAIN": "2026-12-09T13:38:14.131813+00:00",
+    "OKX": "2026-12-09T13:41:58.989146+00:00",
+    "BYBIT": "2026-12-09T13:42:00.799232+00:00",
+}
 _PAPER_FORENSICS_START_LOCK = threading.Lock()
 _PAPER_FORENSICS_STARTED = False
 
@@ -3550,6 +3557,7 @@ def _build_linked_entry_outcome_forensics() -> dict[str, Any]:
             "MAIN",
             main_outcomes,
             main_captures,
+            deployment_cutoff_utc=_PAPER_PR283_DEPLOYMENT_CUTOFFS_UTC["MAIN"],
         )
         del main_outcomes
         del main_captures
@@ -3602,6 +3610,7 @@ def _build_linked_entry_outcome_forensics() -> dict[str, Any]:
                 capture_store,
                 start_utc=start,
                 end_utc=end,
+                deployment_cutoff_utc=_PAPER_PR283_DEPLOYMENT_CUTOFFS_UTC[venue],
             )
             coverage = venues[venue].get("coverage", {})
             _legacy.logger.info(
