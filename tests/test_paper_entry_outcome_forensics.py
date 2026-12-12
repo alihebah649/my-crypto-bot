@@ -1312,7 +1312,10 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
         record = json.loads(payload_text)
         assert record["venue"] == "MAIN"
         assert record["trade_mode"] == "SCALP"
-        assert record["segments"]
+        if marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]":
+            assert record["coverage"]["closed_trades"] == 1
+        else:
+            assert record["segments"]
 
     mtf_pattern_record = next(
         line for line in emitted if "[PAPER-FORENSICS-MTF-PATTERN]" in line
