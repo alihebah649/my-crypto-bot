@@ -1356,6 +1356,39 @@ def build_linked_entry_outcome_analysis(
         )
         return {key: row.get(key) for key in fields}
 
+    deployment_entry_cohort = _deployment_entry_cohort(
+        joined,
+        deployment_cutoff_utc,
+        comparison_window_end_utc,
+    )
+    matched_window = deployment_entry_cohort.get("matched_elapsed_window")
+    if isinstance(matched_window, dict) and matched_window.get("available") is True:
+        pre_start = _parse_utc_timestamp(matched_window.get("pre_deployment_start_utc"))
+        cutoff = _parse_utc_timestamp(matched_window.get("deployment_cutoff_utc"))
+        post_end = _parse_utc_timestamp(matched_window.get("post_deployment_end_utc"))
+        if pre_start is not None and cutoff is not None and post_end is not None:
+            matched_pre_rows: list[Mapping[str, Any]] = []
+            matched_post_rows: list[Mapping[str, Any]] = []
+            for row in joined:
+                opened_at = _parse_utc_timestamp(row.get("opened_at_utc"))
+                if opened_at is None:
+                    continue
+                if pre_start <= opened_at < cutoff:
+                    matched_pre_rows.append(row)
+                elif cutoff <= opened_at <= post_end:
+                    matched_post_rows.append(row)
+
+            sort_key = lambda row: (
+                str(row.get("opened_at_utc") or ""),
+                str(row.get("position_id") or ""),
+            )
+            matched_window["pre_deployment_trades"] = [
+                public_sample(row) for row in sorted(matched_pre_rows, key=sort_key)
+            ]
+            matched_window["post_deployment_trades"] = [
+                public_sample(row) for row in sorted(matched_post_rows, key=sort_key)
+            ]
+
     return {
         "schema_version": 2,
         "venue": venue_name,
@@ -1388,11 +1421,7 @@ def build_linked_entry_outcome_analysis(
             ),
         },
         "overall": _aggregate(joined),
-        "deployment_entry_cohort": _deployment_entry_cohort(
-            joined,
-            deployment_cutoff_utc,
-            comparison_window_end_utc,
-        ),
+        "deployment_entry_cohort": deployment_entry_cohort,
         "classification_shadow": build_classification_shadow_report(venue_name, joined),
         "net_floor_sample_progress": build_net_floor_sample_progress(venue_name, joined),
         "by_trade_mode": _group(joined, "trade_mode"),

@@ -3759,6 +3759,23 @@ def _emit_linked_entry_outcome_forensics_logs(payload: Mapping[str, Any]) -> Non
                     separators=(",", ":"),
                 ),
             )
+            matched_window = deployment_cohort.get("matched_elapsed_window") or {}
+            for cohort_name in ("pre_deployment_trades", "post_deployment_trades"):
+                for index, trade in enumerate(matched_window.get(cohort_name) or [], start=1):
+                    _legacy.logger.info(
+                        "[PAPER-FORENSICS-MATCHED-TRADE] %s %s",
+                        venue,
+                        json.dumps(
+                            {
+                                "venue": venue,
+                                "cohort": cohort_name,
+                                "rank": index,
+                                "trade": trade,
+                            },
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                    )
 
         for mode, stats in sorted((report.get("by_trade_mode") or {}).items()):
             _legacy.logger.warning(
