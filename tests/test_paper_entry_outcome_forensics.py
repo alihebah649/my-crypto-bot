@@ -1040,5 +1040,5 @@ def test_shadow_main_forensics_emits_matched_window_trade_rows(monkeypatch):
         if "[PAPER-FORENSICS-MATCHED-TRADE]" in line
     ]
     assert len(matched_logs) == 2
-    assert any('"cohort": "pre_deployment_trades"' in line and "POS-MAIN-PRE" in line for line in matched_logs)
-    assert any('"cohort": "post_deployment_trades"' in line and "POS-MAIN-POST" in line for line in matched_logs)
+    assert any('"cohort":"pre_deployment_trades"' in line and "POS-MAIN-PRE" in line for line in matched_logs)
+    assert any('"cohort":"post_deployment_trades"' in line and "POS-MAIN-POST" in line for line in matched_logs)
