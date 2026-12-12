@@ -16,6 +16,7 @@ def build_linked_venue_paper_report(
     start_utc: str,
     end_utc: str,
     deployment_cutoff_utc: str | None = None,
+    comparison_window_end_utc: str | None = None,
 ) -> dict[str, Any]:
     """Read windowed outcomes first, then only captures referenced by those outcomes."""
     venue_name = str(venue or "").strip().upper()
@@ -44,6 +45,7 @@ def build_linked_venue_paper_report(
         outcomes,
         captures,
         deployment_cutoff_utc=deployment_cutoff_utc,
+        comparison_window_end_utc=comparison_window_end_utc,
     )
     report["report_source"] = "VENUE_SCOPED_SHARED_NEON_EVIDENCE"
     report["capture_read_policy"] = "ONLY_ENTRY_CAPTURES_REFERENCED_BY_WINDOWED_CLOSED_OUTCOMES"

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any
 
@@ -1013,8 +1013,9 @@ def _aggregate(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
 def _deployment_entry_cohort(
     rows: list[Mapping[str, Any]],
     deployment_cutoff_utc: str | None,
+    comparison_window_end_utc: str | None,
 ) -> dict[str, Any]:
-    """Compare actual closed Paper outcomes by their persisted position-open time."""
+    """Compare closed Paper outcomes by actual position-open time."""
     cutoff = _parse_utc_timestamp(deployment_cutoff_utc)
     if cutoff is None:
         return {
@@ -1027,6 +1028,7 @@ def _deployment_entry_cohort(
     after: list[Mapping[str, Any]] = []
     missing_timestamps = 0
     invalid_timestamps = 0
+    parsed_by_row: list[tuple[Mapping[str, Any], datetime]] = []
     for row in rows:
         raw_timestamp = row.get("opened_at_utc")
         opened_at = _parse_utc_timestamp(raw_timestamp)
@@ -1036,12 +1038,66 @@ def _deployment_entry_cohort(
             else:
                 invalid_timestamps += 1
             continue
+        parsed_by_row.append((row, opened_at))
         if opened_at >= cutoff:
             after.append(row)
         else:
             before.append(row)
 
-    timed_count = len(before) + len(after)
+    timed_count = len(parsed_by_row)
+    comparison_end = _parse_utc_timestamp(comparison_window_end_utc)
+    matched_window: dict[str, Any]
+    if comparison_end is None:
+        matched_window = {
+            "available": False,
+            "reason": "VALID_COMPARISON_WINDOW_END_UTC_REQUIRED",
+        }
+    elif comparison_end <= cutoff:
+        matched_window = {
+            "available": False,
+            "reason": "COMPARISON_WINDOW_END_MUST_FOLLOW_DEPLOYMENT",
+        }
+    else:
+        elapsed_to_report_end = comparison_end - cutoff
+        window_duration = min(elapsed_to_report_end, timedelta(hours=48))
+        matched_start = cutoff - window_duration
+        matched_end = cutoff + window_duration
+        matched_before: list[Mapping[str, Any]] = []
+        matched_after: list[Mapping[str, Any]] = []
+        for row, opened_at in parsed_by_row:
+            if matched_start <= opened_at < cutoff:
+                matched_before.append(row)
+            elif cutoff <= opened_at <= matched_end:
+                matched_after.append(row)
+
+        pre_by_mode = _group(matched_before, "trade_mode")
+        post_by_mode = _group(matched_after, "trade_mode")
+        modes = sorted(set(pre_by_mode) | set(post_by_mode))
+        matched_window = {
+            "available": True,
+            "comparison_method": "EQUAL_ELAPSED_ENTRY_TIME_WINDOWS_CAPPED_AT_48_HOURS",
+            "window_cap_hours": 48.0,
+            "duration_hours": round(window_duration.total_seconds() / 3600.0, 4),
+            "pre_deployment_start_utc": matched_start.isoformat(),
+            "deployment_cutoff_utc": cutoff.isoformat(),
+            "post_deployment_end_utc": matched_end.isoformat(),
+            "pre_deployment": _aggregate(matched_before),
+            "post_deployment": _aggregate(matched_after),
+            "by_trade_mode": {
+                mode: {
+                    "pre_deployment": pre_by_mode.get(mode, _aggregate([])),
+                    "post_deployment": post_by_mode.get(mode, _aggregate([])),
+                }
+                for mode in modes
+            },
+            "valid_timestamp_outcomes_outside_matched_window": (
+                timed_count - len(matched_before) - len(matched_after)
+            ),
+            "post_deployment_elapsed_hours_available": round(
+                elapsed_to_report_end.total_seconds() / 3600.0, 4
+            ),
+        }
+
     return {
         "available": True,
         "deployment_cutoff_utc": cutoff.isoformat(),
@@ -1057,6 +1113,7 @@ def _deployment_entry_cohort(
         },
         "pre_deployment": _aggregate(before),
         "post_deployment": _aggregate(after),
+        "matched_elapsed_window": matched_window,
     }
 
 
@@ -1205,6 +1262,7 @@ def build_linked_entry_outcome_analysis(
     captures: Iterable[Mapping[str, Any]],
     *,
     deployment_cutoff_utc: str | None = None,
+    comparison_window_end_utc: str | None = None,
 ) -> dict[str, Any]:
     """Join executed closed trades to their original entry captures, then aggregate."""
     venue_name = str(venue or "").strip().upper()
@@ -1330,7 +1388,11 @@ def build_linked_entry_outcome_analysis(
             ),
         },
         "overall": _aggregate(joined),
-        "deployment_entry_cohort": _deployment_entry_cohort(joined, deployment_cutoff_utc),
+        "deployment_entry_cohort": _deployment_entry_cohort(
+            joined,
+            deployment_cutoff_utc,
+            comparison_window_end_utc,
+        ),
         "classification_shadow": build_classification_shadow_report(venue_name, joined),
         "net_floor_sample_progress": build_net_floor_sample_progress(venue_name, joined),
         "by_trade_mode": _group(joined, "trade_mode"),
