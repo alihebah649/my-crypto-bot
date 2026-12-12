@@ -3558,6 +3558,7 @@ def _build_linked_entry_outcome_forensics() -> dict[str, Any]:
             main_outcomes,
             main_captures,
             deployment_cutoff_utc=_PAPER_PR283_DEPLOYMENT_CUTOFFS_UTC["MAIN"],
+            comparison_window_end_utc=end,
         )
         del main_outcomes
         del main_captures
@@ -3611,6 +3612,7 @@ def _build_linked_entry_outcome_forensics() -> dict[str, Any]:
                 start_utc=start,
                 end_utc=end,
                 deployment_cutoff_utc=_PAPER_PR283_DEPLOYMENT_CUTOFFS_UTC[venue],
+                comparison_window_end_utc=end,
             )
             coverage = venues[venue].get("coverage", {})
             _legacy.logger.info(
