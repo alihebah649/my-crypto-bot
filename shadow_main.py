@@ -3788,6 +3788,29 @@ def _emit_linked_entry_outcome_forensics_logs(payload: Mapping[str, Any]) -> Non
                 ),
             )
 
+        entry_structure_fields = (
+            "entry_structure_coverage",
+            "by_trade_mode_and_setup_type",
+            "by_trade_mode_and_entry_pattern",
+            "by_trade_mode_and_setup_type_and_entry_pattern",
+            "by_trade_mode_and_mtf_frame_bias",
+            "by_trade_mode_and_mtf_frame_pattern",
+        )
+        entry_structure_summary = {
+            key: report.get(key)
+            for key in entry_structure_fields
+        }
+        if any(value is not None for value in entry_structure_summary.values()):
+            _legacy.logger.warning(
+                "[PAPER-FORENSICS-ENTRY-STRUCTURE] %s %s",
+                venue,
+                json.dumps(
+                    {"venue": venue, **entry_structure_summary},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
+
         net_floor_progress = report.get("net_floor_sample_progress") or {}
         for mode, cohort in sorted((net_floor_progress.get("cohorts") or {}).items()):
             _legacy.logger.warning(
