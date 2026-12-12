@@ -1315,17 +1315,14 @@ def _group_by_mtf_frame_pattern(
             for row in mode_rows:
                 pattern_map = _mapping(row.get("mtf_patterns"))
                 patterns = pattern_map.get(timeframe)
-                if isinstance(patterns, (list, tuple)):
-                    labels = {
-                        str(pattern).strip().upper()
-                        for pattern in patterns
-                        if isinstance(pattern, str) and pattern.strip()
-                    }
-                    if labels:
-                        for label in labels:
-                            buckets[label].append(row)
-                    else:
-                        buckets["NO_PATTERN_TAGS"].append(row)
+                labels = {
+                    str(pattern).strip().upper()
+                    for pattern in (patterns or ())
+                    if isinstance(pattern, str) and pattern.strip()
+                } if isinstance(patterns, (list, tuple)) else set()
+                if labels:
+                    for label in labels:
+                        buckets[label].append(row)
                     continue
 
                 available_map = _mapping(row.get("mtf_pattern_tags_available"))
