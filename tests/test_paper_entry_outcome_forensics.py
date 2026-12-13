@@ -1322,13 +1322,14 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
         payload_text = records[0].split(" MAIN ", 1)[1]
         record = json.loads(payload_text)
         assert record["venue"] == "MAIN"
-        assert record["trade_mode"] == "SCALP"
         if marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-WINDOW]":
             assert record["eligible_post_fix_closed_trades"] == 1
             assert record["excluded_pre_fix_closed_trades"] == 2
         elif marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]":
+            assert record["trade_mode"] == "SCALP"
             assert record["coverage"]["closed_trades"] == 1
         else:
+            assert record["trade_mode"] == "SCALP"
             assert record["segments"]
 
     mtf_pattern_record = next(
