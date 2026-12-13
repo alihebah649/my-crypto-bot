@@ -1720,7 +1720,22 @@ def build_linked_entry_outcome_analysis(
         },
         "overall": _aggregate(joined),
         "deployment_entry_cohort": deployment_entry_cohort,
-        "classification_shadow": build_classification_shadow_report(venue_name, joined),
+        "directional_entry_analysis_window": {
+            **entry_structure_window,
+            "applies_to": [
+                "classification_shadow",
+                "entry_v2_shadow_approval_and_failed_gate",
+                "score_band",
+                "failed_gate",
+                "market_and_symbol_regime",
+                "mtf_bias_and_mtf_net_band",
+                "setup_and_entry_pattern_cross_tabs",
+                "per_timeframe_mtf_bias_and_multi_candle_patterns",
+            ],
+        },
+        "classification_shadow": build_classification_shadow_report(
+            venue_name, clean_entry_structure_rows
+        ),
         "net_floor_sample_progress": build_net_floor_sample_progress(venue_name, joined),
         "by_trade_mode": _group(joined, "trade_mode"),
         "entry_structure_window": entry_structure_window,
@@ -1741,22 +1756,22 @@ def build_linked_entry_outcome_analysis(
             clean_entry_structure_rows
         ),
         "by_trade_mode_and_failed_gate": _group_by_two_keys(
-            joined, "trade_mode", "entry_v2_failed_gate_shadow"
+            clean_entry_structure_rows, "trade_mode", "entry_v2_failed_gate_shadow"
         ),
         "by_trade_mode_and_score_band": _group_by_two_keys(
-            joined, "trade_mode", "score_band"
+            clean_entry_structure_rows, "trade_mode", "score_band"
         ),
         "by_trade_mode_and_market_regime": _group_by_two_keys(
-            joined, "trade_mode", "market_regime"
+            clean_entry_structure_rows, "trade_mode", "market_regime"
         ),
         "by_trade_mode_and_symbol_regime": _group_by_two_keys(
-            joined, "trade_mode", "symbol_regime"
+            clean_entry_structure_rows, "trade_mode", "symbol_regime"
         ),
         "by_trade_mode_and_mtf_bias": _group_by_two_keys(
-            joined, "trade_mode", "mtf_bias"
+            clean_entry_structure_rows, "trade_mode", "mtf_bias"
         ),
         "by_trade_mode_and_mtf_net_band": _group_by_two_keys(
-            joined, "trade_mode", "mtf_net_band"
+            clean_entry_structure_rows, "trade_mode", "mtf_net_band"
         ),
         "by_trade_mode_and_volume_band": _group_by_two_keys(
             joined, "trade_mode", "volume_band"
@@ -1780,10 +1795,10 @@ def build_linked_entry_outcome_analysis(
         "by_paper_profit_protection_triggered": _group(
             joined, "paper_profit_protection_triggered"
         ),
-        "by_entry_v2_shadow_approval": _group(joined, "entry_v2_approved_shadow"),
-        "by_entry_v2_shadow_failed_gate": _group(joined, "entry_v2_failed_gate_shadow"),
-        "by_market_regime": _group(joined, "market_regime"),
-        "by_market_regime_source": _group(joined, "market_regime_source"),
+        "by_entry_v2_shadow_approval": _group(clean_entry_structure_rows, "entry_v2_approved_shadow"),
+        "by_entry_v2_shadow_failed_gate": _group(clean_entry_structure_rows, "entry_v2_failed_gate_shadow"),
+        "by_market_regime": _group(clean_entry_structure_rows, "market_regime"),
+        "by_market_regime_source": _group(clean_entry_structure_rows, "market_regime_source"),
         "losers_with_positive_net_favorable_excursion": [
             public_sample(row) for row in losing_positive_mfe[:10]
         ],
@@ -1803,7 +1818,7 @@ def build_linked_entry_outcome_analysis(
             "Per-timeframe MTF bias and multi-candle tags are read from the frozen entry snapshot, never inferred from aggregate MTF bias.",
             "An empty persisted pattern list is reported as NO_PATTERN_TAGS; an absent timeframe pattern field is reported as UNKNOWN.",
             "Multi-candle pattern groups are multi-label: a single position can appear under several pattern tags within one timeframe.",
-            "Entry-structure, setup, entry-pattern and per-timeframe MTF cross-tabs are restricted to positions opened after the verified PR #279 corrected-code deployment cutoff for each venue; earlier rows and rows without valid opened_at_utc are excluded from these cross-tabs only.",
+            "Entry-structure cross-tabs, classification-shadow samples, Entry v2 approval/failed-gate cohorts, score-band, market/symbol-regime and MTF-bias/net groupings are restricted to positions opened after the verified PR #279 corrected-code deployment cutoff for each venue; earlier rows and rows without valid opened_at_utc are excluded from these directional entry analyses only.",
         ],
     }
 

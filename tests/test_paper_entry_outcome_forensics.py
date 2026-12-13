@@ -31,6 +31,7 @@ def test_main_outcome_joins_to_entry_capture_by_capture_id_and_calculates_mfe():
     }
     outcome = {
         "position_id": "POS-MAIN-1",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "BTCUSDT",
         "trade_mode": "SCALP",
         "entry_price": 100.0,
@@ -91,6 +92,7 @@ def test_hosted_lab_outcome_joins_to_capture_by_position_id():
     }
     outcome = {
         "position_id": "POS-BYBIT-1",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "ETHUSDT",
         "trade_mode": "SWING",
         "entry_price": 50.0,
@@ -201,6 +203,7 @@ def test_classification_shadow_links_all_four_rules_to_unique_closed_paper_outco
     }
     outcome = {
         "position_id": "POS-CLASS-1",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "BTCUSDT",
         "status": "CLOSED",
         "closed_at_utc": "2026-11-11T08:20:00+00:00",
@@ -251,6 +254,7 @@ def test_classification_shadow_links_all_four_rules_to_unique_closed_paper_outco
 def test_classification_shadow_excludes_unavailable_recovery_observations():
     outcome = {
         "position_id": "POS-RECOVERY-NA",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "ADAUSDT",
         "status": "CLOSED",
         "trade_mode": "SCALP",
@@ -603,6 +607,7 @@ def test_forensics_reports_peak_gain_bands_and_profit_protection_state():
 def test_missing_capture_uses_embedded_outcome_entry_context_without_claiming_capture_match():
     outcome = {
         "position_id": "POS-OUTCOME-FALLBACK",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "BTCUSDT",
         "trade_mode": "SCALP",
         "entry_price": 100.0,
@@ -1376,6 +1381,7 @@ def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pn
             "legacy_result": {
                 "trade_mode": "SCALP",
                 "score": 65,
+                "mtf_bias": "BULLISH",
                 "pattern": "BULLISH_BREAKOUT",
                 "pattern_confirmed": True,
                 "mtf_timeframe_bias": {
@@ -1388,7 +1394,29 @@ def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pn
                     "1h": [], "4h": [],
                 },
             },
-            "entry_scenario": {"trade_mode": "SCALP", "setup_type": "REVERSAL"},
+            "adaptive_scalp_shadow": {
+                "classification": "NORMAL_SCALP",
+                "recovery_trigger_count": 1,
+                "neutral_low_score_experiment": {
+                    "would_be_action": "WOULD_ALLOW",
+                    "shadow_only": True,
+                },
+                "maturity_experiment": {
+                    "would_be_action": "WOULD_ALLOW",
+                    "shadow_only": True,
+                },
+            },
+            "entry_scenario": {
+                "trade_mode": "SCALP",
+                "setup_type": "REVERSAL",
+                "trigger": {
+                    "recovery_follow_through_shadow": {
+                        "applicable": True,
+                        "available": True,
+                        "would_be_action": "WOULD_ALLOW",
+                    }
+                },
+            },
         }
         for capture_id, symbol in (
             ("CAP-PRE-FIX", "BTCUSDT"),
@@ -1400,6 +1428,9 @@ def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pn
     report = build_linked_entry_outcome_analysis("MAIN", outcomes, captures)
 
     window = report["entry_structure_window"]
+    directional_window = report["directional_entry_analysis_window"]
+    assert directional_window["eligible_post_fix_closed_trades"] == 1
+    assert "classification_shadow" in directional_window["applies_to"]
     assert window["deployment_cutoff_utc"] == cutoff
     assert window["eligible_post_fix_closed_trades"] == 1
     assert window["excluded_pre_fix_closed_trades"] == 1
@@ -1413,4 +1444,7 @@ def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pn
     assert report["entry_structure_coverage"]["closed_trades"] == 1
     assert report["by_trade_mode_and_setup_type"]["SCALP"]["REVERSAL"]["closed_trades"] == 1
     assert report["by_trade_mode_and_mtf_frame_pattern"]["SCALP"]["5m"]["THREE_BULLISH_ADVANCE"]["closed_trades"] == 1
+    adaptive = report["classification_shadow"]["rules"]["adaptive_scalp"]["by_trade_mode"]["SCALP"]
+    assert adaptive["completed"] == 1
+    assert adaptive["samples"][0]["position_id"] == "POS-POST-FIX"
 
