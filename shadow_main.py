@@ -3788,6 +3788,18 @@ def _emit_linked_entry_outcome_forensics_logs(payload: Mapping[str, Any]) -> Non
                 ),
             )
 
+        entry_structure_window = report.get("entry_structure_window") or {}
+        if entry_structure_window:
+            _legacy.logger.warning(
+                "[PAPER-FORENSICS-ENTRY-STRUCTURE-WINDOW] %s %s",
+                venue,
+                json.dumps(
+                    {"venue": venue, **entry_structure_window},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
+
         entry_structure_coverage = report.get("entry_structure_coverage") or {}
         coverage_by_mode = entry_structure_coverage.get("by_trade_mode") or {}
 
