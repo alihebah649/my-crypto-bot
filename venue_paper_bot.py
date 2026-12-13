@@ -273,6 +273,11 @@ def paper_daily_close_report(date_key: str):
 
 def _venue_daily_close_report_loop() -> None:
     """Send one daily close report from this independent venue service."""
+    logger.info(
+        "[PAPER-VENUE-DAILY-REPORT] scheduler started venue=%s timezone=%s",
+        _venue,
+        _REPORT_TIMEZONE,
+    )
     report_date = datetime.now(_REPORT_TIMEZONE).date()
     last_attempt_at = 0.0
     while not _stop_event.is_set():
