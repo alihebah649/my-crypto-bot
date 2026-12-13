@@ -1428,6 +1428,9 @@ def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pn
     report = build_linked_entry_outcome_analysis("MAIN", outcomes, captures)
 
     window = report["entry_structure_window"]
+    directional_window = report["directional_entry_analysis_window"]
+    assert directional_window["eligible_post_fix_closed_trades"] == 1
+    assert "classification_shadow" in directional_window["applies_to"]
     assert window["deployment_cutoff_utc"] == cutoff
     assert window["eligible_post_fix_closed_trades"] == 1
     assert window["excluded_pre_fix_closed_trades"] == 1
