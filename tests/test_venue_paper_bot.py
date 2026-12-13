@@ -201,3 +201,123 @@ def test_standalone_paper_loop_interval_preserves_existing_minimum(monkeypatch):
     assert venue_paper_bot._paper_loop_interval_seconds() == 5.0
     monkeypatch.setenv("PAPER_LOOP_SECONDS", "42.5")
     assert venue_paper_bot._paper_loop_interval_seconds() == 42.5
+
+
+
+def test_venue_daily_report_reads_only_selected_service_store_for_aden_day(monkeypatch):
+    from types import SimpleNamespace
+
+    class _OutcomeStore:
+        last_error = None
+
+        def __init__(self):
+            self.query = None
+
+        def read_time_range(self, field, start, end):
+            self.query = (field, start, end)
+            return [{
+                "symbol": "HBARUSDT",
+                "trade_mode": "SWING",
+                "realized_pnl": -0.3752,
+                "gross_pnl": -0.2755,
+                "fees": 0.0997,
+                "close_reason": "STOP_LOSS",
+            }]
+
+    store = _OutcomeStore()
+    lab = SimpleNamespace(
+        outcomes=store,
+        adapter=SimpleNamespace(balance=SimpleNamespace(cash=991.93)),
+        repository=SimpleNamespace(get_open_positions=lambda: []),
+    )
+    runtime = SimpleNamespace(
+        venue="BYBIT",
+        runner=SimpleNamespace(monitor_only=False),
+        lab=lab,
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+    monkeypatch.setattr(venue_paper_bot, "_venue", "BYBIT")
+
+    report = venue_paper_bot._venue_daily_report_for_date("2026-12-12")
+
+    assert store.query == (
+        "closed_at_utc",
+        "2026-12-11T21:00:00+00:00",
+        "2026-12-12T21:00:00+00:00",
+    )
+    assert "BOT: BYBIT PAPER LAB" in report
+    assert "HBAR" in report
+    assert "صافي بعد الرسوم: -0.38$" in report
+    assert "رصيد Paper الحالي: $991.93" in report
+
+
+def test_venue_daily_report_build_rejects_unready_or_monitor_only_runtime(monkeypatch):
+    monkeypatch.setattr(venue_paper_bot, "_runtime", None)
+    try:
+        venue_paper_bot._venue_daily_report_for_date("2026-12-12")
+    except RuntimeError as exc:
+        assert "PAPER_BOT_NOT_READY" in str(exc)
+    else:
+        raise AssertionError("unready venue runtime must fail closed")
+
+    runtime = SimpleNamespace(runner=SimpleNamespace(monitor_only=True))
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+    try:
+        venue_paper_bot._venue_daily_report_for_date("2026-12-12")
+    except RuntimeError as exc:
+        assert "PAPER_VENUE_EVIDENCE_UNAVAILABLE" in str(exc)
+    else:
+        raise AssertionError("monitor-only venue runtime must not build durable report")
+
+
+def test_venue_daily_report_endpoint_is_read_only_and_date_validated(monkeypatch):
+    monkeypatch.setattr(venue_paper_bot, "_venue", "OKX")
+    monkeypatch.setattr(
+        venue_paper_bot,
+        "_venue_daily_report_for_date",
+        lambda date_key: f"OKX report {date_key}",
+    )
+
+    client = venue_paper_bot.app.test_client()
+    response = client.get("/paper/daily-report/2026-12-12")
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "available": True,
+        "mode": "PAPER_ONLY",
+        "venue": "OKX",
+        "date": "2026-12-12",
+        "report": "OKX report 2026-12-12",
+    }
+
+    invalid = client.get("/paper/daily-report/not-a-date")
+    assert invalid.status_code == 400
+    assert invalid.get_json()["reason"] == "INVALID_DATE"
+
+
+def test_venue_daily_report_build_surfaces_outcome_store_errors(monkeypatch):
+    from types import SimpleNamespace
+
+    class _OutcomeStore:
+        last_error = "database unavailable"
+
+        def read_time_range(self, _field, _start, _end):
+            return []
+
+    runtime = SimpleNamespace(
+        venue="OKX",
+        runner=SimpleNamespace(monitor_only=False),
+        lab=SimpleNamespace(
+            outcomes=_OutcomeStore(),
+            adapter=SimpleNamespace(balance=SimpleNamespace(cash=1000.0)),
+            repository=SimpleNamespace(get_open_positions=lambda: []),
+        ),
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+    monkeypatch.setattr(venue_paper_bot, "_venue", "OKX")
+
+    try:
+        venue_paper_bot._venue_daily_report_for_date("2026-12-12")
+    except RuntimeError as exc:
+        assert "PAPER_VENUE_OUTCOME_READ_FAILED" in str(exc)
+    else:
+        raise AssertionError("store errors must not produce empty success reports")

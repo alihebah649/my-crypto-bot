@@ -4507,7 +4507,8 @@ def _paper_engine_thread_watchdog() -> None:
 if __name__ == "__main__":
     _start_linked_entry_outcome_forensics()
     threading.Thread(target=_legacy._daily_report_loop, daemon=True, name="paper-daily-report").start()
-    threading.Thread(target=_hosted_lab_daily_report_loop, daemon=True, name="hosted-lab-daily-reports").start()
+    # Each independent venue_paper_bot service sends its own daily close report.
+    # Do not duplicate venue reports from MAIN's optional hosted comparison runner.
     threading.Thread(target=_market_health_loop, daemon=True, name="paper-market-health").start()
     _dual_mode_engine_thread = threading.Thread(
         target=_run_dual_mode_engine_thread,
