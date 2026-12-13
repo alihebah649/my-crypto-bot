@@ -29,6 +29,13 @@ _KNOWN_MTF_BIASES = frozenset({
     "UPTREND", "DOWNTREND", "SIDEWAYS", "TRANSITION",
 })
 _ENTRY_TIMEFRAMES = ("5m", "15m", "1h", "4h")
+# Verified Render completion times for the PR #279 corrected candle-ordering code.
+# Entry-structure diagnostics must not mix records opened before these cutoffs.
+_MULTI_CANDLE_CORRECTED_DEPLOYMENT_CUTOFFS_UTC = {
+    "MAIN": "2026-12-07T11:22:37.604831+00:00",
+    "BYBIT": "2026-12-07T11:30:23.529258+00:00",
+    "OKX": "2026-12-07T11:30:30.253012+00:00",
+}
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -1617,6 +1624,41 @@ def build_linked_entry_outcome_analysis(
         deployment_cutoff_utc,
         comparison_window_end_utc,
     )
+
+    # Directional entry-structure cross-tabs use only positions opened after
+    # the corrected multi-candle implementation was live on this venue.
+    # Actual historical PnL and the other non-structure aggregates remain intact.
+    structure_cutoff_raw = _MULTI_CANDLE_CORRECTED_DEPLOYMENT_CUTOFFS_UTC[venue_name]
+    structure_cutoff = _parse_utc_timestamp(structure_cutoff_raw)
+    clean_entry_structure_rows: list[Mapping[str, Any]] = []
+    pre_fix_structure_excluded = 0
+    missing_structure_entry_time = 0
+    invalid_structure_entry_time = 0
+    for row in joined:
+        raw_opened_at = row.get("opened_at_utc")
+        opened_at = _parse_utc_timestamp(raw_opened_at)
+        if opened_at is None:
+            if raw_opened_at in (None, ""):
+                missing_structure_entry_time += 1
+            else:
+                invalid_structure_entry_time += 1
+            continue
+        if opened_at >= structure_cutoff:
+            clean_entry_structure_rows.append(row)
+        else:
+            pre_fix_structure_excluded += 1
+
+    entry_structure_window = {
+        "basis": "POSITION_OPEN_TIME_AFTER_PR279_CORRECTED_CODE_DEPLOYMENT",
+        "entry_timestamp_field": "opened_at_utc",
+        "deployment_cutoff_utc": structure_cutoff.isoformat(),
+        "cutoff_source": "VERIFIED_RENDER_DEPLOY_COMPLETION",
+        "eligible_post_fix_closed_trades": len(clean_entry_structure_rows),
+        "excluded_pre_fix_closed_trades": pre_fix_structure_excluded,
+        "excluded_missing_entry_timestamp": missing_structure_entry_time,
+        "excluded_invalid_or_ambiguous_entry_timestamp": invalid_structure_entry_time,
+        "historical_pnl_aggregates_preserved": True,
+    }
     matched_window = deployment_entry_cohort.get("matched_elapsed_window")
     if isinstance(matched_window, dict) and matched_window.get("available") is True:
         pre_start = _parse_utc_timestamp(matched_window.get("pre_deployment_start_utc"))
@@ -1681,18 +1723,23 @@ def build_linked_entry_outcome_analysis(
         "classification_shadow": build_classification_shadow_report(venue_name, joined),
         "net_floor_sample_progress": build_net_floor_sample_progress(venue_name, joined),
         "by_trade_mode": _group(joined, "trade_mode"),
-        "entry_structure_coverage": _entry_structure_coverage(joined),
+        "entry_structure_window": entry_structure_window,
+        "entry_structure_coverage": _entry_structure_coverage(clean_entry_structure_rows),
         "by_trade_mode_and_setup_type": _group_by_two_keys(
-            joined, "trade_mode", "setup_type"
+            clean_entry_structure_rows, "trade_mode", "setup_type"
         ),
         "by_trade_mode_and_entry_pattern": _group_by_two_keys(
-            joined, "trade_mode", "entry_pattern_group"
+            clean_entry_structure_rows, "trade_mode", "entry_pattern_group"
         ),
         "by_trade_mode_and_setup_type_and_entry_pattern": _group_by_three_keys(
-            joined, "trade_mode", "setup_type", "entry_pattern_group"
+            clean_entry_structure_rows, "trade_mode", "setup_type", "entry_pattern_group"
         ),
-        "by_trade_mode_and_mtf_frame_bias": _group_by_mtf_frame_bias(joined),
-        "by_trade_mode_and_mtf_frame_pattern": _group_by_mtf_frame_pattern(joined),
+        "by_trade_mode_and_mtf_frame_bias": _group_by_mtf_frame_bias(
+            clean_entry_structure_rows
+        ),
+        "by_trade_mode_and_mtf_frame_pattern": _group_by_mtf_frame_pattern(
+            clean_entry_structure_rows
+        ),
         "by_trade_mode_and_failed_gate": _group_by_two_keys(
             joined, "trade_mode", "entry_v2_failed_gate_shadow"
         ),
@@ -1756,6 +1803,7 @@ def build_linked_entry_outcome_analysis(
             "Per-timeframe MTF bias and multi-candle tags are read from the frozen entry snapshot, never inferred from aggregate MTF bias.",
             "An empty persisted pattern list is reported as NO_PATTERN_TAGS; an absent timeframe pattern field is reported as UNKNOWN.",
             "Multi-candle pattern groups are multi-label: a single position can appear under several pattern tags within one timeframe.",
+            "Entry-structure, setup, entry-pattern and per-timeframe MTF cross-tabs are restricted to positions opened after the verified PR #279 corrected-code deployment cutoff for each venue; earlier rows and rows without valid opened_at_utc are excluded from these cross-tabs only.",
         ],
     }
 

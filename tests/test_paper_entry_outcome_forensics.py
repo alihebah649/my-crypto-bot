@@ -1129,6 +1129,7 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
     outcomes = [
         {
             "position_id": "POS-SCALP-REVERSAL",
+            "opened_at_utc": "2026-12-08T00:00:00+00:00",
             "symbol": "BTCUSDT",
             "trade_mode": "SCALP",
             "status": "CLOSED",
@@ -1140,6 +1141,7 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
         },
         {
             "position_id": "POS-SCALP-CONTINUATION",
+            "opened_at_utc": "2026-12-08T00:01:00+00:00",
             "symbol": "ETHUSDT",
             "trade_mode": "SCALP",
             "status": "CLOSED",
@@ -1151,6 +1153,7 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
         },
         {
             "position_id": "POS-SWING-REVERSAL",
+            "opened_at_utc": "2026-12-08T00:02:00+00:00",
             "symbol": "SOLUSDT",
             "trade_mode": "SWING",
             "status": "CLOSED",
@@ -1162,6 +1165,7 @@ def test_entry_structure_cross_tabs_use_frozen_entry_snapshot_and_split_by_mode(
         },
         {
             "position_id": "POS-SWING-NO-TAGS",
+            "opened_at_utc": "2026-12-08T00:03:00+00:00",
             "symbol": "ADAUSDT",
             "trade_mode": "SWING",
             "status": "CLOSED",
@@ -1264,6 +1268,12 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
             "MAIN": {
                 "coverage": {"analyzed_closed_trades": 1},
                 "overall": {"closed_trades": 1},
+                "entry_structure_window": {
+                    "basis": "POSITION_OPEN_TIME_AFTER_PR279_CORRECTED_CODE_DEPLOYMENT",
+                    "deployment_cutoff_utc": "2026-12-07T11:22:37.604831+00:00",
+                    "eligible_post_fix_closed_trades": 1,
+                    "excluded_pre_fix_closed_trades": 2,
+                },
                 "entry_structure_coverage": {
                     "closed_trades": 1,
                     "by_trade_mode": {
@@ -1297,6 +1307,7 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
     shadow_main._emit_linked_entry_outcome_forensics_logs(payload)
 
     markers = (
+        "[PAPER-FORENSICS-ENTRY-STRUCTURE-WINDOW]",
         "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]",
         "[PAPER-FORENSICS-ENTRY-SETUP]",
         "[PAPER-FORENSICS-ENTRY-PATTERN]",
@@ -1311,10 +1322,14 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
         payload_text = records[0].split(" MAIN ", 1)[1]
         record = json.loads(payload_text)
         assert record["venue"] == "MAIN"
-        assert record["trade_mode"] == "SCALP"
-        if marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]":
+        if marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-WINDOW]":
+            assert record["eligible_post_fix_closed_trades"] == 1
+            assert record["excluded_pre_fix_closed_trades"] == 2
+        elif marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]":
+            assert record["trade_mode"] == "SCALP"
             assert record["coverage"]["closed_trades"] == 1
         else:
+            assert record["trade_mode"] == "SCALP"
             assert record["segments"]
 
     mtf_pattern_record = next(
@@ -1323,3 +1338,79 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
     mtf_pattern_payload = json.loads(mtf_pattern_record.split(" MAIN ", 1)[1])
     assert mtf_pattern_payload["counting"] == "MULTI_LABEL_POSITION_COUNTS"
     assert "5C_BEARISH_MOMENTUM" in mtf_pattern_payload["segments"]
+
+def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pnl():
+    cutoff = "2026-12-07T11:22:37.604831+00:00"
+    outcomes = [
+        {
+            "position_id": "POS-PRE-FIX",
+            "opened_at_utc": "2026-12-07T11:22:37.604830+00:00",
+            "symbol": "BTCUSDT",
+            "trade_mode": "SCALP",
+            "realized_pnl": -0.4,
+            "fees": 0.1,
+            "entry_v2": {"capture_id": "CAP-PRE-FIX"},
+        },
+        {
+            "position_id": "POS-POST-FIX",
+            "opened_at_utc": cutoff,
+            "symbol": "ETHUSDT",
+            "trade_mode": "SCALP",
+            "realized_pnl": 0.3,
+            "fees": 0.1,
+            "entry_v2": {"capture_id": "CAP-POST-FIX"},
+        },
+        {
+            "position_id": "POS-MISSING-TIME",
+            "symbol": "XRPUSDT",
+            "trade_mode": "SCALP",
+            "realized_pnl": -0.2,
+            "fees": 0.1,
+            "entry_v2": {"capture_id": "CAP-MISSING-TIME"},
+        },
+    ]
+    captures = [
+        {
+            "capture_id": capture_id,
+            "symbol": symbol,
+            "legacy_result": {
+                "trade_mode": "SCALP",
+                "score": 65,
+                "pattern": "BULLISH_BREAKOUT",
+                "pattern_confirmed": True,
+                "mtf_timeframe_bias": {
+                    "5m": "BULLISH", "15m": "BEARISH",
+                    "1h": "BEARISH", "4h": "BEARISH",
+                },
+                "mtf_patterns": {
+                    "5m": ["THREE_BULLISH_ADVANCE"],
+                    "15m": ["5C_BEARISH_MOMENTUM"],
+                    "1h": [], "4h": [],
+                },
+            },
+            "entry_scenario": {"trade_mode": "SCALP", "setup_type": "REVERSAL"},
+        }
+        for capture_id, symbol in (
+            ("CAP-PRE-FIX", "BTCUSDT"),
+            ("CAP-POST-FIX", "ETHUSDT"),
+            ("CAP-MISSING-TIME", "XRPUSDT"),
+        )
+    ]
+
+    report = build_linked_entry_outcome_analysis("MAIN", outcomes, captures)
+
+    window = report["entry_structure_window"]
+    assert window["deployment_cutoff_utc"] == cutoff
+    assert window["eligible_post_fix_closed_trades"] == 1
+    assert window["excluded_pre_fix_closed_trades"] == 1
+    assert window["excluded_missing_entry_timestamp"] == 1
+    assert window["excluded_invalid_or_ambiguous_entry_timestamp"] == 0
+
+    # Full historical PnL remains available; only directional entry-structure
+    # cross-tabs are restricted to the clean post-fix cohort.
+    assert report["overall"]["closed_trades"] == 3
+    assert report["overall"]["net_pnl_after_fees"] == -0.3
+    assert report["entry_structure_coverage"]["closed_trades"] == 1
+    assert report["by_trade_mode_and_setup_type"]["SCALP"]["REVERSAL"]["closed_trades"] == 1
+    assert report["by_trade_mode_and_mtf_frame_pattern"]["SCALP"]["5m"]["THREE_BULLISH_ADVANCE"]["closed_trades"] == 1
+
