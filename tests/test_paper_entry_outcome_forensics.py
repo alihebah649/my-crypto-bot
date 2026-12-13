@@ -1268,6 +1268,12 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
             "MAIN": {
                 "coverage": {"analyzed_closed_trades": 1},
                 "overall": {"closed_trades": 1},
+                "entry_structure_window": {
+                    "basis": "POSITION_OPEN_TIME_AFTER_PR279_CORRECTED_CODE_DEPLOYMENT",
+                    "deployment_cutoff_utc": "2026-12-07T11:22:37.604831+00:00",
+                    "eligible_post_fix_closed_trades": 1,
+                    "excluded_pre_fix_closed_trades": 2,
+                },
                 "entry_structure_coverage": {
                     "closed_trades": 1,
                     "by_trade_mode": {
@@ -1301,6 +1307,7 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
     shadow_main._emit_linked_entry_outcome_forensics_logs(payload)
 
     markers = (
+        "[PAPER-FORENSICS-ENTRY-STRUCTURE-WINDOW]",
         "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]",
         "[PAPER-FORENSICS-ENTRY-SETUP]",
         "[PAPER-FORENSICS-ENTRY-PATTERN]",
@@ -1316,7 +1323,10 @@ def test_forensics_logger_emits_bounded_entry_structure_records(monkeypatch):
         record = json.loads(payload_text)
         assert record["venue"] == "MAIN"
         assert record["trade_mode"] == "SCALP"
-        if marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]":
+        if marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-WINDOW]":
+            assert record["eligible_post_fix_closed_trades"] == 1
+            assert record["excluded_pre_fix_closed_trades"] == 2
+        elif marker == "[PAPER-FORENSICS-ENTRY-STRUCTURE-COVERAGE]":
             assert record["coverage"]["closed_trades"] == 1
         else:
             assert record["segments"]
