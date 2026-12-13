@@ -92,6 +92,7 @@ def test_hosted_lab_outcome_joins_to_capture_by_position_id():
     }
     outcome = {
         "position_id": "POS-BYBIT-1",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "ETHUSDT",
         "trade_mode": "SWING",
         "entry_price": 50.0,
@@ -606,6 +607,7 @@ def test_forensics_reports_peak_gain_bands_and_profit_protection_state():
 def test_missing_capture_uses_embedded_outcome_entry_context_without_claiming_capture_match():
     outcome = {
         "position_id": "POS-OUTCOME-FALLBACK",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "BTCUSDT",
         "trade_mode": "SCALP",
         "entry_price": 100.0,
