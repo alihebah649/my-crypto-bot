@@ -1379,6 +1379,7 @@ def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pn
             "legacy_result": {
                 "trade_mode": "SCALP",
                 "score": 65,
+                "mtf_bias": "BULLISH",
                 "pattern": "BULLISH_BREAKOUT",
                 "pattern_confirmed": True,
                 "mtf_timeframe_bias": {
@@ -1391,7 +1392,29 @@ def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pn
                     "1h": [], "4h": [],
                 },
             },
-            "entry_scenario": {"trade_mode": "SCALP", "setup_type": "REVERSAL"},
+            "adaptive_scalp_shadow": {
+                "classification": "NORMAL_SCALP",
+                "recovery_trigger_count": 1,
+                "neutral_low_score_experiment": {
+                    "would_be_action": "WOULD_ALLOW",
+                    "shadow_only": True,
+                },
+                "maturity_experiment": {
+                    "would_be_action": "WOULD_ALLOW",
+                    "shadow_only": True,
+                },
+            },
+            "entry_scenario": {
+                "trade_mode": "SCALP",
+                "setup_type": "REVERSAL",
+                "trigger": {
+                    "recovery_follow_through_shadow": {
+                        "applicable": True,
+                        "available": True,
+                        "would_be_action": "WOULD_ALLOW",
+                    }
+                },
+            },
         }
         for capture_id, symbol in (
             ("CAP-PRE-FIX", "BTCUSDT"),
@@ -1416,4 +1439,7 @@ def test_entry_structure_cross_tabs_exclude_pre_fix_and_untimed_rows_but_keep_pn
     assert report["entry_structure_coverage"]["closed_trades"] == 1
     assert report["by_trade_mode_and_setup_type"]["SCALP"]["REVERSAL"]["closed_trades"] == 1
     assert report["by_trade_mode_and_mtf_frame_pattern"]["SCALP"]["5m"]["THREE_BULLISH_ADVANCE"]["closed_trades"] == 1
+    adaptive = report["classification_shadow"]["rules"]["adaptive_scalp"]["by_trade_mode"]["SCALP"]
+    assert adaptive["completed"] == 1
+    assert adaptive["samples"][0]["position_id"] == "POS-POST-FIX"
 
