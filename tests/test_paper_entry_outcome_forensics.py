@@ -31,6 +31,7 @@ def test_main_outcome_joins_to_entry_capture_by_capture_id_and_calculates_mfe():
     }
     outcome = {
         "position_id": "POS-MAIN-1",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "BTCUSDT",
         "trade_mode": "SCALP",
         "entry_price": 100.0,
@@ -201,6 +202,7 @@ def test_classification_shadow_links_all_four_rules_to_unique_closed_paper_outco
     }
     outcome = {
         "position_id": "POS-CLASS-1",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "BTCUSDT",
         "status": "CLOSED",
         "closed_at_utc": "2026-11-11T08:20:00+00:00",
@@ -251,6 +253,7 @@ def test_classification_shadow_links_all_four_rules_to_unique_closed_paper_outco
 def test_classification_shadow_excludes_unavailable_recovery_observations():
     outcome = {
         "position_id": "POS-RECOVERY-NA",
+        "opened_at_utc": "2026-12-08T08:00:00+00:00",
         "symbol": "ADAUSDT",
         "status": "CLOSED",
         "trade_mode": "SCALP",
