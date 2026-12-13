@@ -8,7 +8,7 @@ import math
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -18,6 +18,7 @@ from core.postgres_evidence_store import database_url_from_env
 from core.paper_venue_forensic_report import build_venue_shadow_experiment_report
 from core.paper_structural_stop_comparison import build_structural_stop_comparison_report
 from core.paper_price_action_pattern_reporting import build_price_action_pattern_report
+from core.hosted_paper_lab_report import format_hosted_lab_daily_report
 from core.single_venue_bot import (
     SingleVenuePaperBotRuntime,
     apply_low_egress_defaults,
@@ -36,6 +37,7 @@ _start_error: str | None = None
 _stop_event = threading.Event()
 _last_cycle_at: float | None = None
 _venue: str | None = None
+_REPORT_TIMEZONE = ZoneInfo(os.getenv("PAPER_REPORT_TIMEZONE", "Asia/Aden"))
 
 _shadow_progress_last_date: str | None = None
 _shadow_progress_last_attempt_at = 0.0
@@ -190,6 +192,122 @@ def uptime():
 @app.get("/paper/hosted-labs")
 def hosted_labs():
     return jsonify(_health_payload()), 200 if _runtime is not None else 503
+
+
+
+
+
+def _venue_daily_report_for_date(date_key: str) -> str:
+    """Build a local-day financial report from this service's own venue store."""
+    runtime = _runtime
+    if runtime is None:
+        raise RuntimeError("PAPER_BOT_NOT_READY")
+    if runtime.runner.monitor_only:
+        raise RuntimeError("PAPER_VENUE_EVIDENCE_UNAVAILABLE")
+
+    try:
+        local_start = datetime.strptime(date_key, "%Y-%m-%d").replace(
+            tzinfo=_REPORT_TIMEZONE
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("INVALID_DATE") from exc
+    local_end = local_start + timedelta(days=1)
+    start_utc = local_start.astimezone(timezone.utc).isoformat()
+    end_utc = local_end.astimezone(timezone.utc).isoformat()
+
+    store = runtime.lab.outcomes
+    if not callable(getattr(store, "read_time_range", None)):
+        raise RuntimeError("PAPER_VENUE_OUTCOME_STORE_UNAVAILABLE")
+    outcomes = store.read_time_range("closed_at_utc", start_utc, end_utc)
+    if getattr(store, "last_error", None):
+        raise RuntimeError("PAPER_VENUE_OUTCOME_READ_FAILED")
+
+    return format_hosted_lab_daily_report(
+        _venue or runtime.venue,
+        date_key,
+        outcomes,
+        paper_cash=runtime.lab.adapter.balance.cash,
+        open_positions=len(runtime.lab.repository.get_open_positions()),
+    )
+
+
+@app.get("/paper/daily-report/<date_key>")
+def paper_daily_close_report(date_key: str):
+    """Read-only preview of this service's own Paper close report."""
+    try:
+        datetime.strptime(date_key, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "INVALID_DATE",
+        }), 400
+
+    try:
+        report = _venue_daily_report_for_date(date_key)
+    except Exception as exc:
+        logger.exception(
+            "[PAPER-VENUE-DAILY-REPORT] build failed venue=%s date=%s error=%s",
+            _venue,
+            date_key,
+            type(exc).__name__,
+        )
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "date": date_key,
+            "reason": str(exc).split(":", 1)[0],
+            "error": type(exc).__name__,
+        }), 503
+
+    return jsonify({
+        "available": True,
+        "mode": "PAPER_ONLY",
+        "venue": _venue,
+        "date": date_key,
+        "report": report,
+    }), 200
+
+
+def _venue_daily_close_report_loop() -> None:
+    """Send one daily close report from this independent venue service."""
+    report_date = datetime.now(_REPORT_TIMEZONE).date()
+    last_attempt_at = 0.0
+    while not _stop_event.is_set():
+        try:
+            today = datetime.now(_REPORT_TIMEZONE).date()
+            if today > report_date:
+                now = time.monotonic()
+                if now - last_attempt_at >= 300.0:
+                    date_key = report_date.isoformat()
+                    last_attempt_at = now
+                    try:
+                        report = _venue_daily_report_for_date(date_key)
+                        if _send_telegram_message(report):
+                            logger.info(
+                                "[PAPER-VENUE-DAILY-REPORT] sent venue=%s date=%s",
+                                _venue,
+                                date_key,
+                            )
+                            report_date += timedelta(days=1)
+                            last_attempt_at = 0.0
+                        else:
+                            logger.warning(
+                                "[PAPER-VENUE-DAILY-REPORT] Telegram send failed venue=%s date=%s",
+                                _venue,
+                                date_key,
+                            )
+                    except Exception:
+                        logger.exception(
+                            "[PAPER-VENUE-DAILY-REPORT] failed venue=%s date=%s",
+                            _venue,
+                            date_key,
+                        )
+        except Exception:
+            logger.exception("Venue daily close report loop failed venue=%s", _venue)
+        _stop_event.wait(30.0)
 
 
 def _shadow_experiment_report_payload() -> dict:
@@ -514,6 +632,11 @@ def main() -> None:
             name=f"{_venue.lower()}-paper-market-cycle",
         ).start()
         if not monitor_only:
+            threading.Thread(
+                target=_venue_daily_close_report_loop,
+                daemon=True,
+                name=f"{_venue.lower()}-daily-close-report",
+            ).start()
             threading.Thread(
                 target=_shadow_experiment_progress_loop,
                 daemon=True,
