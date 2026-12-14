@@ -275,19 +275,19 @@ class PaperPriceActionPatternRuntime:
         return str(symbol or "").strip().upper(), str(timeframe or "").strip().lower()
 
     @classmethod
-    def _cursor_record_id(cls, symbol: str, timeframe: str) -> str:
-        symbol_key, timeframe_key = cls._series_key(symbol, timeframe)
-        return f"PATTERN_CURSOR:{symbol_key}:{timeframe_key}"
+    def _cursor_record_id(cls, venue: str) -> str:
+        venue_key = str(venue or "UNKNOWN").strip().upper()
+        return f"PATTERN_CURSOR_STATE:{venue_key}"
 
     def restore(self) -> int:
-        """Restore active watches and the last atomically persisted scan cursors."""
+        """Restore active watches and one compact, venue-wide scan-cursor record."""
         if self.store is None or self._restored:
             return 0
         reader = getattr(self.store, "read_by_payload_values", None)
         if not callable(reader):
             self._restored = True
             return 0
-        rows = reader("record_type", ["WATCH", "CURSOR"])
+        rows = reader("record_type", ["WATCH", "CURSOR_STATE"])
         error = getattr(self.store, "last_error", None)
         if error:
             self.logger.error(
@@ -298,18 +298,22 @@ class PaperPriceActionPatternRuntime:
             return 0
 
         restored_watches = 0
-        restored_cursors: set[tuple[str, str]] = set()
         with self._lock:
             for row in rows:
                 if not isinstance(row, Mapping):
                     continue
                 record_type = str(row.get("record_type") or "").upper()
-                if record_type == "CURSOR":
-                    key = self._series_key(row.get("symbol"), row.get("timeframe"))
-                    cursor = _as_int(row.get("last_processed_open_time_ms"))
-                    if key[0] and key[1] in _SUPPORTED_TIMEFRAMES and cursor is not None:
-                        self._last_processed_open_time[key] = cursor
-                        restored_cursors.add(key)
+                if record_type == "CURSOR_STATE":
+                    cursors = row.get("scan_cursors")
+                    if isinstance(cursors, Mapping):
+                        for raw_key, raw_cursor in cursors.items():
+                            parts = str(raw_key).split("|", 1)
+                            if len(parts) != 2:
+                                continue
+                            key = self._series_key(parts[0], parts[1])
+                            cursor = _as_int(raw_cursor)
+                            if key[0] and key[1] in _SUPPORTED_TIMEFRAMES and cursor is not None:
+                                self._last_processed_open_time[key] = cursor
                     continue
                 if record_type != "WATCH":
                     continue
@@ -324,32 +328,42 @@ class PaperPriceActionPatternRuntime:
                 for symbol in self.symbols
                 for timeframe in _SUPPORTED_TIMEFRAMES
             }
-            self._needs_initial_checkpoint = not expected_cursors.issubset(restored_cursors)
+            self._needs_initial_checkpoint = not expected_cursors.issubset(
+                set(self._last_processed_open_time)
+            )
             self._restored = True
 
         self.logger.info(
             "[PAPER-PRICE-ACTION] restored venue=%s active_watches=%d scan_cursors=%d initial_checkpoint_required=%s",
             self.venue,
             restored_watches,
-            len(restored_cursors),
+            len(self._last_processed_open_time),
             self._needs_initial_checkpoint,
         )
         return restored_watches
 
     def _queue_cursor(self, symbol: str, timeframe: str, open_time: int) -> None:
+        """Advance the in-memory cursor; the complete map is queued once per cycle."""
         key = self._series_key(symbol, timeframe)
-        record_id = self._cursor_record_id(*key)
         self._last_processed_open_time[key] = int(open_time)
+
+    def _queue_cursor_checkpoint(self) -> None:
+        """Build one venue-wide checkpoint row for all symbol/timeframe cursors."""
+        record_id = self._cursor_record_id(self.venue)
+        scan_cursors = {
+            f"{symbol}|{timeframe}": int(open_time)
+            for (symbol, timeframe), open_time in sorted(self._last_processed_open_time.items())
+        }
+        if not scan_cursors:
+            return
         self._pending_records[record_id] = {
             "schema_version": 1,
             "trial_name": TRIAL_NAME,
-            "record_type": "CURSOR",
+            "record_type": "CURSOR_STATE",
             "record_id": record_id,
-            "symbol": key[0],
-            "timeframe": key[1],
-            "last_processed_open_time_ms": int(open_time),
             "venue": self.venue,
             "venue_mode": self.venue_mode,
+            "scan_cursors": scan_cursors,
             "mode": "PAPER_ONLY",
             "trading_logic_changed": False,
         }
@@ -503,6 +517,7 @@ class PaperPriceActionPatternRuntime:
             return 0
 
         candidates: dict[str, dict[str, Any]] = {}
+        cursor_advanced = False
         for symbol in self.symbols:
             for timeframe in _SUPPORTED_TIMEFRAMES:
                 try:
@@ -564,6 +579,10 @@ class PaperPriceActionPatternRuntime:
 
                 if last_scanned_time is not None:
                     self._queue_cursor(symbol, timeframe, last_scanned_time)
+                    cursor_advanced = True
+
+        if cursor_advanced:
+            self._queue_cursor_checkpoint()
 
         detected = self._queue_new_events(candidates)
         with self._lock:
