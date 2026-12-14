@@ -471,3 +471,40 @@ def test_failed_atomic_checkpoint_is_replayed_after_restart(monkeypatch):
     assert restarted.observe() == 1
     assert any(row.get("record_type") == "CURSOR_STATE" for row in store.rows.values())
     assert any(row.get("event_id") == "event-123" for row in store.rows.values())
+
+
+def test_initial_scan_uses_only_latest_contiguous_candle_segment(monkeypatch):
+    import core.paper_price_action_pattern_runtime as runtime_module
+
+    candles = [
+        {
+            "open_time": open_time,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "volume": 100.0,
+            "is_closed": True,
+        }
+        for open_time in (0, 300_000, 900_000, 1_200_000)
+    ]
+    seen = []
+
+    def analyze(rows, *, symbol, timeframe):
+        if timeframe == "5m":
+            seen.append([int(row["open_time"]) for row in rows])
+        return {"patterns": []}
+
+    monkeypatch.setattr(runtime_module, "analyze_price_action_patterns", analyze)
+    runtime = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=_FakePatternStream(candles),
+        symbols=["BTCUSDT"],
+        evidence_store=_FakePatternStore(),
+    )
+
+    runtime.observe()
+
+    assert seen == [[900_000, 1_200_000]]
+    assert runtime.snapshot()["scan_gap_count"] == 1
