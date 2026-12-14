@@ -264,6 +264,7 @@ class PaperPriceActionPatternRuntime:
         self._detected = 0
         self._completed = 0
         self._excluded = 0
+        self._scan_gaps = 0
         self.restore()
 
     @staticmethod
@@ -512,6 +513,10 @@ class PaperPriceActionPatternRuntime:
         """
         if self.store is None or self.stream is None:
             return 0
+        if not self._restored:
+            self.restore()
+            if not self._restored:
+                return 0
         getter = getattr(self.stream, "get_kline_history", None)
         if not callable(getter):
             return 0
@@ -552,14 +557,17 @@ class PaperPriceActionPatternRuntime:
 
                 last_scanned_time = previous_time
                 interval_ms = _INTERVAL_MS[timeframe]
+                segment_start_index = 0
                 for index in scan_indexes:
                     candle_time = int(rows[index]["open_time"])
                     if (
                         last_scanned_time is not None
                         and candle_time - last_scanned_time > int(interval_ms * 1.5)
                     ):
+                        self._scan_gaps += 1
+                        segment_start_index = index
                         self.logger.warning(
-                            "[PAPER-PRICE-ACTION-SCAN-GAP] venue=%s symbol=%s timeframe=%s previous_open_time_ms=%d next_open_time_ms=%d",
+                            "[PAPER-PRICE-ACTION-SCAN-GAP] venue=%s symbol=%s timeframe=%s previous_open_time_ms=%d next_open_time_ms=%d; restarting pattern context after gap",
                             self.venue,
                             symbol,
                             timeframe,
@@ -567,7 +575,7 @@ class PaperPriceActionPatternRuntime:
                             candle_time,
                         )
                     analysis = analyze_price_action_patterns(
-                        rows[: index + 1],
+                        rows[segment_start_index: index + 1],
                         symbol=symbol,
                         timeframe=timeframe,
                     )
@@ -697,6 +705,7 @@ class PaperPriceActionPatternRuntime:
                 "persistence_interval_seconds": self.PERSIST_INTERVAL_SECONDS,
                 "pending_persistence_records": len(self._pending_records),
                 "scan_cursor_count": len(self._last_processed_open_time),
+                "scan_gap_count": self._scan_gaps,
                 "trading_logic_changed": False,
             }
 
