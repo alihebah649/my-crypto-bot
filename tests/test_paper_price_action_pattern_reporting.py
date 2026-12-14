@@ -90,7 +90,7 @@ def test_report_ignores_internal_scan_cursor_checkpoints():
     records = [
         _record("sample-1", kind="FINAL", value=0.25),
         {
-            "record_type": "CURSOR",
+            "record_type": "CURSOR_STATE",
             "record_id": "PATTERN_CURSOR:BTCUSDT:5m",
             "venue": "MAIN",
             "symbol": "BTCUSDT",
