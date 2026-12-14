@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from core.paper_structural_stop_comparison import build_structural_stop_comparison_watch
 from core.paper_structural_stop_comparison_runtime import (
     PaperStructuralStopComparisonCoordinator,
+    persist_structural_stop_checkpoint_batch,
 )
 
 
@@ -146,6 +147,50 @@ def bar(open_time, *, high, low, close, closed=True):
 def first_bar_open():
     ts = datetime.fromisoformat("2026-11-08T08:00:30+00:00").timestamp()
     return (int(ts * 1000) // 300000 + 1) * 300000
+
+
+def test_structural_stop_checkpoint_helper_uses_one_multirow_write():
+    class BatchStore:
+        def __init__(self):
+            self.last_error = None
+            self.calls = 0
+            self.rows = []
+
+        def upsert_many(self, records):
+            self.calls += 1
+            self.rows.extend(dict(row) for row in records)
+            return len(records)
+
+        def upsert(self, _record):
+            raise AssertionError("checkpoint helper must prefer batch persistence")
+
+    store = BatchStore()
+    records = [
+        {"capture_id": "POS-A:START", "bars_observed": 4},
+        {"capture_id": "POS-B:START", "bars_observed": 7},
+    ]
+
+    assert persist_structural_stop_checkpoint_batch(store, records) == 2
+    assert store.calls == 1
+    assert store.rows == records
+
+
+def test_structural_stop_checkpoint_helper_rejects_partial_batch_write():
+    class FailingBatchStore:
+        last_error = None
+
+        def upsert_many(self, _records):
+            return 1
+
+    try:
+        persist_structural_stop_checkpoint_batch(
+            FailingBatchStore(),
+            [{"capture_id": "POS-A:START"}, {"capture_id": "POS-B:START"}],
+        )
+    except RuntimeError as exc:
+        assert "COUNT_MISMATCH" in str(exc)
+    else:
+        raise AssertionError("partial checkpoint batch must fail closed")
 
 
 def test_hosts_independent_venue_contexts_and_never_cross_uses_candles():
