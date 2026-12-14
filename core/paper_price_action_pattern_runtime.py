@@ -1,13 +1,14 @@
 """Venue-isolated Paper shadow runtime for confirmed price-action patterns.
 
-The runtime reads only already-buffered, closed candles. It writes one compact
-WATCH row per unique pattern event and updates that row once when the forward
-measurement horizon completes. It never submits orders or changes a strategy.
+The runtime reads only buffered, closed candles. It checkpoints event rows and
+per-series scan cursors in one bounded transaction. It never submits orders or
+changes a strategy.
 """
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
