@@ -296,3 +296,36 @@ def test_advance_batches_final_pattern_updates_and_preserves_sample_eligibility(
     assert store.rows[watch["record_id"]]["record_type"] == "FINAL"
     assert runtime.snapshot()["active_watches"] == 0
     assert runtime.snapshot()["completed_samples"] == 1
+
+
+def test_replay_keeps_first_signal_candle_for_repeated_structure_identity(monkeypatch):
+    import core.paper_price_action_pattern_runtime as runtime_module
+
+    stream = _FakePatternStream(_history_rows())
+    store = _FakePatternStore()
+    event_times = {40 * 300_000, 41 * 300_000}
+
+    def analyze(rows, *, symbol, timeframe):
+        if timeframe != "5m" or not rows or int(rows[-1]["open_time"]) not in event_times:
+            return {"patterns": []}
+        open_time = int(rows[-1]["open_time"])
+        return {
+            "patterns": [
+                dict(_event("stable-structure", signal_time=open_time), symbol=symbol)
+            ]
+        }
+
+    monkeypatch.setattr(runtime_module, "analyze_price_action_patterns", analyze)
+    runtime = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=stream,
+        symbols=["BTCUSDT"],
+        evidence_store=store,
+    )
+    runtime.observe()
+    stream.candles = _history_rows(42)
+
+    assert runtime.observe() == 1
+    pending = runtime._pending_records["PATTERN:stable-structure"]
+    assert pending["signal_open_time_ms"] == 40 * 300_000
