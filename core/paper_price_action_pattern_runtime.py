@@ -265,6 +265,7 @@ class PaperPriceActionPatternRuntime:
         self._completed = 0
         self._excluded = 0
         self._scan_gaps = 0
+        self._scan_gap_boundaries: set[tuple[str, str, int, int]] = set()
         self.restore()
 
     @staticmethod
@@ -570,6 +571,19 @@ class PaperPriceActionPatternRuntime:
                         > int(interval_ms * 1.5)
                     ):
                         segment_start_index = row_index
+                        previous_candle_time = int(rows[row_index - 1]["open_time"])
+                        gap_key = (symbol, timeframe, previous_candle_time, int(row["open_time"]))
+                        if gap_key not in self._scan_gap_boundaries:
+                            self._scan_gap_boundaries.add(gap_key)
+                            self._scan_gaps += 1
+                            self.logger.warning(
+                                "[PAPER-PRICE-ACTION-SCAN-GAP] venue=%s symbol=%s timeframe=%s previous_open_time_ms=%d next_open_time_ms=%d; restarting pattern context after gap",
+                                self.venue,
+                                symbol,
+                                timeframe,
+                                previous_candle_time,
+                                int(row["open_time"]),
+                            )
                     segment_starts.append(segment_start_index)
 
                 for index in scan_indexes:
@@ -578,15 +592,18 @@ class PaperPriceActionPatternRuntime:
                         last_scanned_time is not None
                         and candle_time - last_scanned_time > int(interval_ms * 1.5)
                     ):
-                        self._scan_gaps += 1
-                        self.logger.warning(
-                            "[PAPER-PRICE-ACTION-SCAN-GAP] venue=%s symbol=%s timeframe=%s previous_open_time_ms=%d next_open_time_ms=%d; restarting pattern context after gap",
-                            self.venue,
-                            symbol,
-                            timeframe,
-                            last_scanned_time,
-                            candle_time,
-                        )
+                        gap_key = (symbol, timeframe, int(last_scanned_time), candle_time)
+                        if gap_key not in self._scan_gap_boundaries:
+                            self._scan_gap_boundaries.add(gap_key)
+                            self._scan_gaps += 1
+                            self.logger.warning(
+                                "[PAPER-PRICE-ACTION-SCAN-GAP] venue=%s symbol=%s timeframe=%s previous_open_time_ms=%d next_open_time_ms=%d; restarting pattern context after gap",
+                                self.venue,
+                                symbol,
+                                timeframe,
+                                last_scanned_time,
+                                candle_time,
+                            )
                     analysis = analyze_price_action_patterns(
                         rows[segment_starts[index]: index + 1],
                         symbol=symbol,
