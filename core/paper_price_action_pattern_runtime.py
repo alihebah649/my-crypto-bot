@@ -1,19 +1,20 @@
 """Venue-isolated Paper shadow runtime for confirmed price-action patterns.
 
-The runtime reads only already-buffered, closed candles. It writes one compact
-WATCH row per unique pattern event and updates that row once when the forward
-measurement horizon completes. It never submits orders or changes a strategy.
+The runtime reads only buffered, closed candles. It checkpoints event rows and
+per-series scan cursors in one bounded transaction. It never submits orders or
+changes a strategy.
 """
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
-from core.paper_price_action_patterns import analyze_price_action_patterns
+from core.paper_price_action_patterns import analyze_price_action_patterns, closed_candles
 
 TRIAL_NAME = "PAPER_PRICE_ACTION_PATTERN"
 _INTERVAL_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
@@ -221,7 +222,15 @@ def advance_pattern_watch(
 
 
 class PaperPriceActionPatternRuntime:
-    """One-venue detector and forward-outcome collector using local candle caches."""
+    """One-venue pattern observer with restart-safe, batched evidence checkpoints.
+
+    Candle analysis still runs on every market cycle. Only Neon persistence is
+    coalesced into aligned 15-minute checkpoints. Each checkpoint stores the
+    event changes and per-series candle cursors in one atomic upsert batch, so
+    a restart can replay every candle newer than the last committed cursor.
+    """
+
+    PERSIST_INTERVAL_SECONDS = 900.0
 
     def __init__(
         self,
@@ -244,70 +253,128 @@ class PaperPriceActionPatternRuntime:
         self._lock = threading.RLock()
         self._active: dict[str, dict[str, Any]] = {}
         self._known_ids: set[str] = set()
+        self._last_processed_open_time: dict[tuple[str, str], int] = {}
+        self._pending_records: dict[str, dict[str, Any]] = {}
+        self._pending_new_event_ids: set[str] = set()
+        self._last_flush_slot = int(time.time() // self.PERSIST_INTERVAL_SECONDS)
+        self._last_flush_attempt_slot = -1
+        self._needs_initial_checkpoint = True
         self._restored = False
         self._cycles = 0
         self._detected = 0
         self._completed = 0
         self._excluded = 0
+        self._scan_gaps = 0
+        self._scan_gap_boundaries: set[tuple[str, str, int, int]] = set()
         self.restore()
 
     @staticmethod
     def _store_identity(event_id: str) -> str:
         return f"PATTERN:{event_id}"
 
+    @staticmethod
+    def _series_key(symbol: str, timeframe: str) -> tuple[str, str]:
+        return str(symbol or "").strip().upper(), str(timeframe or "").strip().lower()
+
+    @classmethod
+    def _cursor_record_id(cls, venue: str) -> str:
+        venue_key = str(venue or "UNKNOWN").strip().upper()
+        return f"PATTERN_CURSOR_STATE:{venue_key}"
+
     def restore(self) -> int:
+        """Restore active watches and one compact, venue-wide scan-cursor record."""
         if self.store is None or self._restored:
             return 0
         reader = getattr(self.store, "read_by_payload_values", None)
         if not callable(reader):
             self._restored = True
             return 0
-        rows = reader("record_type", ["WATCH"])
+        rows = reader("record_type", ["WATCH", "CURSOR_STATE"])
         error = getattr(self.store, "last_error", None)
         if error:
-            self.logger.error("[PAPER-PRICE-ACTION] restore failed venue=%s error=%s", self.venue, error)
+            self.logger.error(
+                "[PAPER-PRICE-ACTION] restore failed venue=%s error=%s",
+                self.venue,
+                error,
+            )
             return 0
-        restored = 0
+
+        restored_watches = 0
         with self._lock:
             for row in rows:
                 if not isinstance(row, Mapping):
+                    continue
+                record_type = str(row.get("record_type") or "").upper()
+                if record_type == "CURSOR_STATE":
+                    cursors = row.get("scan_cursors")
+                    if isinstance(cursors, Mapping):
+                        for raw_key, raw_cursor in cursors.items():
+                            parts = str(raw_key).split("|", 1)
+                            if len(parts) != 2:
+                                continue
+                            key = self._series_key(parts[0], parts[1])
+                            cursor = _as_int(raw_cursor)
+                            if key[0] and key[1] in _SUPPORTED_TIMEFRAMES and cursor is not None:
+                                self._last_processed_open_time[key] = cursor
+                    continue
+                if record_type != "WATCH":
                     continue
                 event_id = str(row.get("event_id") or "").strip()
                 if not event_id:
                     continue
                 self._active[event_id] = dict(row)
                 self._known_ids.add(event_id)
-                restored += 1
+                restored_watches += 1
+            expected_cursors = {
+                (symbol, timeframe)
+                for symbol in self.symbols
+                for timeframe in _SUPPORTED_TIMEFRAMES
+            }
+            self._needs_initial_checkpoint = not expected_cursors.issubset(
+                set(self._last_processed_open_time)
+            )
             self._restored = True
-        self.logger.info("[PAPER-PRICE-ACTION] restored venue=%s active_watches=%d", self.venue, restored)
-        return restored
 
-    def _persist_new_event(
-        self,
-        event: Mapping[str, Any],
-        *,
-        existing_keys: set[str],
-    ) -> bool:
-        return self._persist_new_events((event,), existing_keys=existing_keys) == 1
+        self.logger.info(
+            "[PAPER-PRICE-ACTION] restored venue=%s active_watches=%d scan_cursors=%d initial_checkpoint_required=%s",
+            self.venue,
+            restored_watches,
+            len(self._last_processed_open_time),
+            self._needs_initial_checkpoint,
+        )
+        return restored_watches
 
-    def _persist_new_events(
-        self,
-        events: Sequence[Mapping[str, Any]],
-        *,
-        existing_keys: set[str],
-    ) -> int:
-        """Persist new event watches in one bounded database upsert batch."""
-        pending: list[tuple[str, dict[str, Any]]] = []
-        for event in events:
-            event_id = str(event.get("event_id") or "").strip()
-            if not event_id:
-                continue
-            identity_key = self._store_identity(event_id)
-            with self._lock:
-                if event_id in self._known_ids:
-                    continue
-                self._known_ids.add(event_id)
-            if identity_key in existing_keys:
+    def _queue_cursor(self, symbol: str, timeframe: str, open_time: int) -> None:
+        """Advance the in-memory cursor; the complete map is queued once per cycle."""
+        key = self._series_key(symbol, timeframe)
+        self._last_processed_open_time[key] = int(open_time)
+
+    def _queue_cursor_checkpoint(self) -> None:
+        """Build one venue-wide checkpoint row for all symbol/timeframe cursors."""
+        record_id = self._cursor_record_id(self.venue)
+        scan_cursors = {
+            f"{symbol}|{timeframe}": int(open_time)
+            for (symbol, timeframe), open_time in sorted(self._last_processed_open_time.items())
+        }
+        if not scan_cursors:
+            return
+        self._pending_records[record_id] = {
+            "schema_version": 1,
+            "trial_name": TRIAL_NAME,
+            "record_type": "CURSOR_STATE",
+            "record_id": record_id,
+            "venue": self.venue,
+            "venue_mode": self.venue_mode,
+            "scan_cursors": scan_cursors,
+            "mode": "PAPER_ONLY",
+            "trading_logic_changed": False,
+        }
+
+    def _queue_new_events(self, events: Mapping[str, Mapping[str, Any]]) -> int:
+        detected = 0
+        for event_id, event in events.items():
+            identity = str(event_id or "").strip()
+            if not identity or identity in self._known_ids:
                 continue
             try:
                 record = build_pattern_watch(
@@ -322,53 +389,17 @@ class PaperPriceActionPatternRuntime:
                     self.venue,
                     exc,
                 )
+                self._known_ids.add(identity)
                 continue
-            pending.append((event_id, record))
 
-        if not pending:
-            return 0
-
-        batch_writer = getattr(self.store, "upsert_many", None)
-        if callable(batch_writer):
-            persisted = batch_writer([record for _event_id, record in pending])
-            error = getattr(self.store, "last_error", None)
-            if error or int(persisted or 0) != len(pending):
-                reason = error or "BATCH_UPSERT_COUNT_MISMATCH"
-                with self._lock:
-                    for event_id, _record in pending:
-                        self._known_ids.discard(event_id)
-                for event_id, _record in pending:
-                    self.logger.error(
-                        "[PAPER-PRICE-ACTION] WATCH persistence failed venue=%s event_id=%s error=%s",
-                        self.venue,
-                        event_id,
-                        reason,
-                    )
-                return 0
-        else:
-            persisted_rows: list[tuple[str, dict[str, Any]]] = []
-            for event_id, record in pending:
-                self.store.upsert(record)
-                error = getattr(self.store, "last_error", None)
-                if error:
-                    with self._lock:
-                        self._known_ids.discard(event_id)
-                    self.logger.error(
-                        "[PAPER-PRICE-ACTION] WATCH persistence failed venue=%s event_id=%s error=%s",
-                        self.venue,
-                        event_id,
-                        error,
-                    )
-                    continue
-                persisted_rows.append((event_id, record))
-            pending = persisted_rows
-
-        with self._lock:
-            for event_id, record in pending:
-                if record["record_type"] == "WATCH":
-                    self._active[event_id] = record
-                self._detected += 1
-        for event_id, record in pending:
+            record_id = str(record["record_id"])
+            self._known_ids.add(identity)
+            self._pending_new_event_ids.add(identity)
+            self._pending_records[record_id] = record
+            if record["record_type"] == "WATCH":
+                self._active[identity] = record
+            self._detected += 1
+            detected += 1
             self.logger.info(
                 "[PAPER-PRICE-ACTION] detected venue=%s symbol=%s timeframe=%s pattern=%s direction=%s state=%s event_id=%s",
                 self.venue,
@@ -377,89 +408,242 @@ class PaperPriceActionPatternRuntime:
                 record.get("pattern"),
                 record.get("direction"),
                 record.get("record_type"),
-                event_id,
+                identity,
             )
-        return len(pending)
+        return detected
+
+    def _flush_pending(self, *, force: bool = False) -> bool:
+        """Persist event changes and scan cursors together at a bounded cadence."""
+        if self.store is None:
+            return False
+        slot = int(time.time() // self.PERSIST_INTERVAL_SECONDS)
+        if not force and slot <= self._last_flush_slot:
+            return False
+        if slot <= self._last_flush_attempt_slot:
+            return False
+
+        with self._lock:
+            pending = dict(self._pending_records)
+            new_event_ids = set(self._pending_new_event_ids)
+        if not pending:
+            return False
+
+        self._last_flush_attempt_slot = slot
+        existing_keys: set[str] = set()
+        if new_event_ids:
+            checker = getattr(self.store, "existing_identity_keys", None)
+            if callable(checker):
+                identity_keys = [self._store_identity(event_id) for event_id in sorted(new_event_ids)]
+                existing_keys = set(checker(identity_keys) or ())
+                error = getattr(self.store, "last_error", None)
+                if error:
+                    self.logger.error(
+                        "[PAPER-PRICE-ACTION] checkpoint identity lookup failed venue=%s candidate_count=%d error=%s",
+                        self.venue,
+                        len(identity_keys),
+                        error,
+                    )
+                    return False
+
+        # A replay can rediscover an event already finalized before the last
+        # legacy cursor existed. Never replace that FINAL row with a new WATCH.
+        for event_id in new_event_ids:
+            if self._store_identity(event_id) not in existing_keys:
+                continue
+            record_id = self._store_identity(event_id)
+            pending.pop(record_id, None)
+            with self._lock:
+                self._pending_records.pop(record_id, None)
+                self._pending_new_event_ids.discard(event_id)
+                self._known_ids.add(event_id)
+                self._active.pop(event_id, None)
+
+        batch_writer = getattr(self.store, "upsert_many", None)
+        if not callable(batch_writer):
+            self.logger.error(
+                "[PAPER-PRICE-ACTION] checkpoint store lacks atomic upsert_many venue=%s",
+                self.venue,
+            )
+            return False
+
+        if pending:
+            persisted = batch_writer(list(pending.values()))
+            error = getattr(self.store, "last_error", None)
+            if error or int(persisted or 0) != len(pending):
+                reason = error or "CHECKPOINT_UPSERT_COUNT_MISMATCH"
+                self.logger.error(
+                    "[PAPER-PRICE-ACTION] checkpoint persistence failed venue=%s rows=%d error=%s",
+                    self.venue,
+                    len(pending),
+                    reason,
+                )
+                return False
+
+        committed_event_ids = {
+            str(record.get("event_id") or "").strip()
+            for record in pending.values()
+            if record.get("event_id")
+        }
+        with self._lock:
+            for record_id, record in pending.items():
+                if self._pending_records.get(record_id) == record:
+                    self._pending_records.pop(record_id, None)
+            self._pending_new_event_ids.difference_update(committed_event_ids)
+            self._last_flush_slot = slot
+            self._needs_initial_checkpoint = False
+
+        self.logger.info(
+            "[PAPER-PRICE-ACTION] checkpoint committed venue=%s rows=%d event_rows=%d cursor_rows=%d interval_seconds=%.0f",
+            self.venue,
+            len(pending),
+            sum(1 for row in pending.values() if row.get("record_type") in {"WATCH", "STRUCTURE", "FINAL"}),
+            sum(1 for row in pending.values() if row.get("record_type") == "CURSOR_STATE"),
+            self.PERSIST_INTERVAL_SECONDS,
+        )
+        return True
 
     def observe(self) -> int:
-        """Detect patterns from the existing local stream cache; no network I/O.
+        """Capture every newly closed candle from local caches without per-cycle DB reads.
 
-        Existence checks are batched once per cycle, avoiding one Postgres
-        read for every candidate in a busy market.
+        For a new deployment or a series with no cursor, preserve the previous
+        behavior by scanning its current bounded history once. After that, run
+        the same analyzer at each newly closed candle prefix. This catches up
+        after restart and prevents an event from disappearing behind the
+        analyzer's latest-per-pattern window before it reaches the next DB
+        checkpoint.
         """
         if self.store is None or self.stream is None:
             return 0
+        if not self._restored:
+            self.restore()
+            if not self._restored:
+                return 0
         getter = getattr(self.stream, "get_kline_history", None)
         if not callable(getter):
             return 0
+
         candidates: dict[str, dict[str, Any]] = {}
+        cursor_advanced = False
         for symbol in self.symbols:
             for timeframe in _SUPPORTED_TIMEFRAMES:
                 try:
-                    rows = getter(symbol, timeframe, _HISTORY_LIMIT[timeframe]) or []
+                    raw_rows = getter(symbol, timeframe, _HISTORY_LIMIT[timeframe]) or []
                 except Exception:
                     self.logger.exception(
                         "[PAPER-PRICE-ACTION] local history read failed venue=%s symbol=%s timeframe=%s",
-                        self.venue, symbol, timeframe,
+                        self.venue,
+                        symbol,
+                        timeframe,
                     )
                     continue
-                analysis = analyze_price_action_patterns(
-                    rows,
-                    symbol=symbol,
-                    timeframe=timeframe,
-                )
-                for event in analysis.get("patterns", []):
-                    event_id = str(event.get("event_id") or "").strip()
-                    if event_id:
-                        candidates[event_id] = dict(event)
 
-        if not candidates:
-            with self._lock:
-                self._cycles += 1
-            return 0
+                rows = closed_candles(raw_rows)
+                if not rows:
+                    continue
 
-        unseen = []
-        with self._lock:
-            unseen = [
-                event_id for event_id in candidates
-                if event_id not in self._known_ids
-            ]
-        if not unseen:
-            with self._lock:
-                self._cycles += 1
-            return 0
+                series_key = self._series_key(symbol, timeframe)
+                previous_time = self._last_processed_open_time.get(series_key)
+                scan_indexes: list[int]
+                if previous_time is None:
+                    scan_indexes = [len(rows) - 1]
+                else:
+                    scan_indexes = [
+                        index
+                        for index, row in enumerate(rows)
+                        if int(row["open_time"]) > previous_time
+                    ]
 
-        identity_keys = [self._store_identity(event_id) for event_id in unseen]
-        existing = self.store.existing_identity_keys(identity_keys)
-        if getattr(self.store, "last_error", None):
-            self.logger.error(
-                "[PAPER-PRICE-ACTION] batched identity lookup failed venue=%s candidate_count=%d error=%s",
-                self.venue, len(identity_keys), self.store.last_error,
-            )
-            with self._lock:
-                self._cycles += 1
-            return 0
+                if not scan_indexes:
+                    continue
 
-        detected = self._persist_new_events(
-            [candidates[event_id] for event_id in unseen],
-            existing_keys=existing,
-        )
+                last_scanned_time = previous_time
+                interval_ms = _INTERVAL_MS[timeframe]
+                # Determine the latest contiguous candle segment for every
+                # prefix, including gaps already present in the local cache.
+                # Otherwise the first scan after startup could bridge an old
+                # gap even though no new gap occurred after the saved cursor.
+                segment_starts: list[int] = []
+                segment_start_index = 0
+                for row_index, row in enumerate(rows):
+                    if (
+                        row_index > 0
+                        and int(row["open_time"]) - int(rows[row_index - 1]["open_time"])
+                        > int(interval_ms * 1.5)
+                    ):
+                        segment_start_index = row_index
+                        previous_candle_time = int(rows[row_index - 1]["open_time"])
+                        gap_key = (symbol, timeframe, previous_candle_time, int(row["open_time"]))
+                        if gap_key not in self._scan_gap_boundaries:
+                            self._scan_gap_boundaries.add(gap_key)
+                            self._scan_gaps += 1
+                            self.logger.warning(
+                                "[PAPER-PRICE-ACTION-SCAN-GAP] venue=%s symbol=%s timeframe=%s previous_open_time_ms=%d next_open_time_ms=%d; restarting pattern context after gap",
+                                self.venue,
+                                symbol,
+                                timeframe,
+                                previous_candle_time,
+                                int(row["open_time"]),
+                            )
+                    segment_starts.append(segment_start_index)
+
+                for index in scan_indexes:
+                    candle_time = int(rows[index]["open_time"])
+                    if (
+                        last_scanned_time is not None
+                        and candle_time - last_scanned_time > int(interval_ms * 1.5)
+                    ):
+                        gap_key = (symbol, timeframe, int(last_scanned_time), candle_time)
+                        if gap_key not in self._scan_gap_boundaries:
+                            self._scan_gap_boundaries.add(gap_key)
+                            self._scan_gaps += 1
+                            self.logger.warning(
+                                "[PAPER-PRICE-ACTION-SCAN-GAP] venue=%s symbol=%s timeframe=%s previous_open_time_ms=%d next_open_time_ms=%d; restarting pattern context after gap",
+                                self.venue,
+                                symbol,
+                                timeframe,
+                                last_scanned_time,
+                                candle_time,
+                            )
+                    analysis = analyze_price_action_patterns(
+                        rows[segment_starts[index]: index + 1],
+                        symbol=symbol,
+                        timeframe=timeframe,
+                    )
+                    for event in analysis.get("patterns", []):
+                        event_id = str(event.get("event_id") or "").strip()
+                        if event_id:
+                            candidates.setdefault(event_id, dict(event))
+                    last_scanned_time = candle_time
+
+                if last_scanned_time is not None:
+                    self._queue_cursor(symbol, timeframe, last_scanned_time)
+                    cursor_advanced = True
+
+        if cursor_advanced:
+            self._queue_cursor_checkpoint()
+
+        detected = self._queue_new_events(candidates)
         with self._lock:
             self._cycles += 1
+        self._flush_pending(force=self._needs_initial_checkpoint)
         return detected
 
     def advance(self) -> int:
-        """Advance watches in groups so each symbol/timeframe cache is read once."""
+        """Advance active watches in memory; persist completed updates at checkpoints."""
         if self.store is None or self.stream is None:
             return 0
         with self._lock:
             active = list(self._active.items())
         grouped: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = defaultdict(list)
         for event_id, watch in active:
-            grouped[(str(watch.get("symbol") or "").upper(), str(watch.get("timeframe") or "").lower())].append((event_id, watch))
+            grouped[
+                (
+                    str(watch.get("symbol") or "").upper(),
+                    str(watch.get("timeframe") or "").lower(),
+                )
+            ].append((event_id, watch))
 
         completed = 0
-        pending_finals: list[tuple[str, str, str, dict[str, Any]]] = []
         for (symbol, timeframe), watches in grouped.items():
             getter = getattr(self.stream, "get_kline_history", None)
             if not callable(getter):
@@ -469,79 +653,55 @@ class PaperPriceActionPatternRuntime:
             except Exception:
                 self.logger.exception(
                     "[PAPER-PRICE-ACTION] forward history read failed venue=%s symbol=%s timeframe=%s",
-                    self.venue, symbol, timeframe,
+                    self.venue,
+                    symbol,
+                    timeframe,
                 )
                 continue
+
             for event_id, previous in watches:
                 try:
                     updated, changed = advance_pattern_watch(previous, candles)
                 except Exception:
                     self.logger.exception(
                         "[PAPER-PRICE-ACTION] forward watch failed venue=%s event_id=%s",
-                        self.venue, event_id,
+                        self.venue,
+                        event_id,
                     )
                     continue
                 if not changed:
                     continue
+
+                record_id = self._store_identity(event_id)
                 if str(updated.get("record_type") or "").upper() == "FINAL":
-                    pending_finals.append((event_id, symbol, timeframe, updated))
+                    with self._lock:
+                        self._active.pop(event_id, None)
+                        self._pending_records[record_id] = updated
+                        self._completed += int(bool(updated.get("sample_eligible")))
+                        self._excluded += int(not bool(updated.get("sample_eligible")))
+                    completed += 1
+                    self.logger.info(
+                        "[PAPER-PRICE-ACTION] FINAL venue=%s symbol=%s timeframe=%s pattern=%s direction=%s status=%s directional_return_after_cost=%s event_id=%s",
+                        self.venue,
+                        symbol,
+                        timeframe,
+                        updated.get("pattern"),
+                        updated.get("direction"),
+                        updated.get("status"),
+                        updated.get("directional_return_after_estimated_cost_percent"),
+                        event_id,
+                    )
                 else:
                     with self._lock:
                         self._active[event_id] = updated
+                        if record_id in self._pending_records:
+                            self._pending_records[record_id] = updated
 
-        if pending_finals:
-            batch_writer = getattr(self.store, "upsert_many", None)
-            if callable(batch_writer):
-                persisted = batch_writer([record for _event_id, _symbol, _timeframe, record in pending_finals])
-                error = getattr(self.store, "last_error", None)
-                if error or int(persisted or 0) != len(pending_finals):
-                    reason = error or "FINAL_BATCH_UPSERT_COUNT_MISMATCH"
-                    for event_id, _symbol, _timeframe, _record in pending_finals:
-                        self.logger.error(
-                            "[PAPER-PRICE-ACTION] FINAL persistence failed venue=%s event_id=%s error=%s",
-                            self.venue,
-                            event_id,
-                            reason,
-                        )
-                    return completed
-            else:
-                successful = []
-                for item in pending_finals:
-                    event_id, _symbol, _timeframe, record = item
-                    self.store.upsert(record)
-                    if getattr(self.store, "last_error", None):
-                        self.logger.error(
-                            "[PAPER-PRICE-ACTION] FINAL persistence failed venue=%s event_id=%s error=%s",
-                            self.venue,
-                            event_id,
-                            self.store.last_error,
-                        )
-                        continue
-                    successful.append(item)
-                pending_finals = successful
-
-            with self._lock:
-                for event_id, _symbol, _timeframe, updated in pending_finals:
-                    self._active.pop(event_id, None)
-                    self._completed += int(bool(updated.get("sample_eligible")))
-                    self._excluded += int(not bool(updated.get("sample_eligible")))
-            for event_id, symbol, timeframe, updated in pending_finals:
-                completed += 1
-                self.logger.info(
-                    "[PAPER-PRICE-ACTION] FINAL venue=%s symbol=%s timeframe=%s pattern=%s direction=%s status=%s directional_return_after_cost=%s event_id=%s",
-                    self.venue,
-                    symbol,
-                    timeframe,
-                    updated.get("pattern"),
-                    updated.get("direction"),
-                    updated.get("status"),
-                    updated.get("directional_return_after_estimated_cost_percent"),
-                    event_id,
-                )
+        self._flush_pending(force=self._needs_initial_checkpoint)
         return completed
 
     def process_cycle(self) -> dict[str, int]:
-        """Run detection then forward-path advancement for one venue cycle."""
+        """Run incremental detection then forward-path advancement for one venue cycle."""
         detected = self.observe()
         completed = self.advance()
         return {"detected": detected, "completed": completed}
@@ -552,7 +712,12 @@ class PaperPriceActionPatternRuntime:
         rows = self.store.read_all()
         if getattr(self.store, "last_error", None):
             raise RuntimeError("PAPER_PRICE_ACTION_PATTERN_REPORT_READ_FAILED")
-        return [dict(row) for row in rows if isinstance(row, Mapping)]
+        return [
+            dict(row)
+            for row in rows
+            if isinstance(row, Mapping)
+            and str(row.get("record_type") or "").upper() in {"WATCH", "FINAL", "STRUCTURE"}
+        ]
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -567,6 +732,10 @@ class PaperPriceActionPatternRuntime:
                 "excluded_samples": self._excluded,
                 "timeframes": list(_SUPPORTED_TIMEFRAMES),
                 "market_data_reads": "LOCAL_STREAM_CACHE_ONLY",
+                "persistence_interval_seconds": self.PERSIST_INTERVAL_SECONDS,
+                "pending_persistence_records": len(self._pending_records),
+                "scan_cursor_count": len(self._last_processed_open_time),
+                "scan_gap_count": self._scan_gaps,
                 "trading_logic_changed": False,
             }
 

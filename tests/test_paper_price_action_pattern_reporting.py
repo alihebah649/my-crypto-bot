@@ -84,3 +84,23 @@ def test_report_scopes_deduplication_to_venue_and_keeps_same_venue_final_update(
         for row in result["cohorts"]
     }
     assert cohort_returns == {"BYBIT": 0.2, "MAIN": 0.4}
+
+
+def test_report_ignores_internal_scan_cursor_checkpoints():
+    records = [
+        _record("sample-1", kind="FINAL", value=0.25),
+        {
+            "record_type": "CURSOR_STATE",
+            "record_id": "PATTERN_CURSOR:BTCUSDT:5m",
+            "venue": "MAIN",
+            "symbol": "BTCUSDT",
+            "timeframe": "5m",
+            "last_processed_open_time_ms": 1_800_000,
+        },
+    ]
+
+    result = build_price_action_pattern_report(records)
+
+    assert result["unique_pattern_events"] == 1
+    assert result["record_types"] == {"FINAL": 1}
+    assert result["completed_directional_samples"] == 1
