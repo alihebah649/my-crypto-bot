@@ -210,9 +210,10 @@ def test_observe_batches_events_and_initial_scan_cursors(monkeypatch):
     assert store.upsert_many_calls == 1
     assert store.upsert_calls == 0
     event_rows = [row for row in store.rows.values() if row.get("record_type") in {"WATCH", "STRUCTURE", "FINAL"}]
-    cursor_rows = [row for row in store.rows.values() if row.get("record_type") == "CURSOR"]
+    cursor_rows = [row for row in store.rows.values() if row.get("record_type") == "CURSOR_STATE"]
     assert len(event_rows) == 2
-    assert len(cursor_rows) == 4
+    assert len(cursor_rows) == 1
+    assert len(cursor_rows[0]["scan_cursors"]) == 4
     assert runtime.snapshot()["detected_events"] == 2
     assert runtime.snapshot()["active_watches"] == 2
 
@@ -248,7 +249,7 @@ def test_incremental_scan_catches_each_new_candle_and_batches_at_checkpoint(monk
     stream.candles = _history_rows(42)
     assert runtime.observe() == 2
     assert store.upsert_many_calls == 1  # the two new events are buffered, not written yet
-    assert runtime.snapshot()["pending_persistence_records"] >= 6
+    assert runtime.snapshot()["pending_persistence_records"] >= 3
     assert runtime.snapshot()["active_watches"] == 2
 
     # Simulate a process restart before the next checkpoint. Only the previous
