@@ -79,6 +79,32 @@ jobs:
                       out.write("| Venues | Clusters |\n|---|---:|\n")
                       for venues, count in report["cross_venue_cluster_venue_combinations"].items():
                           out.write(f"| {venues} | {count} |\n")
+                  diagnostic = report.get("seven_candle_structure_diagnostic", {})
+                  if diagnostic:
+                      out.write("\\n## 7C legacy vs confirmed swing-point diagnostic\\n\\n")
+                      out.write(f"- Raw replayed outcomes: **{diagnostic['sample_sizes']['raw_replayed_outcomes']}**\\n")
+                      out.write(f"- Approximate cross-venue deduplicated representatives: **{diagnostic['sample_sizes']['approx_cross_venue_deduplicated_representatives']}**\\n")
+                      out.write("\\n### Legacy/candidate agreement (all venues and modes)\\n\\n")
+                      out.write("| Sample set | Frame | Structure | Legacy present | Candidate present | Both | Legacy only | Candidate only |\\n")
+                      out.write("|---|---|---|---:|---:|---:|---:|---:|\\n")
+                      for row in diagnostic["legacy_vs_candidate"]:
+                          if row["venue"] == "ALL" and row["trade_mode"] == "ALL":
+                              out.write(
+                                  f"| {row['sample_set']} | {row['timeframe']} | {row['structure']} "
+                                  f"| {row['legacy_present']} | {row['candidate_present']} | {row['both_present']} "
+                                  f"| {row['legacy_only']} | {row['candidate_only']} |\\n"
+                              )
+                      out.write("\\n### Actual net PnL by detector and presence (all venues and modes)\\n\\n")
+                      out.write("| Sample set | Frame | Structure | Detector | Presence | N | W/L | Net after fees | PF |\\n")
+                      out.write("|---|---|---|---|---|---:|---:|---:|---:|\\n")
+                      for row in diagnostic["actual_pnl_by_presence"]:
+                          if row["venue"] == "ALL" and row["trade_mode"] == "ALL":
+                              out.write(
+                                  f"| {row['sample_set']} | {row['timeframe']} | {row['structure']} "
+                                  f"| {row['detector']} | {row['presence']} | {row['positions']} "
+                                  f"| {row['wins']}/{row['losses']} | {row['net_pnl_after_fees']} "
+                                  f"| {row['profit_factor_net']} |\\n"
+                              )
                   out.write(
                       "\n> Actual Paper PnL is net of fees. MAIN links use exact capture_id; hosted labs use exact venue-scoped position_id. "
                       "Unmatched or ambiguous outcomes remain in actual venue totals but are not assigned patterns. "
