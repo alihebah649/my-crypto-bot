@@ -559,7 +559,7 @@ class PaperPriceActionPatternRuntime:
                     for event in analysis.get("patterns", []):
                         event_id = str(event.get("event_id") or "").strip()
                         if event_id:
-                            candidates[event_id] = dict(event)
+                            candidates.setdefault(event_id, dict(event))
                     last_scanned_time = candle_time
 
                 if last_scanned_time is not None:
