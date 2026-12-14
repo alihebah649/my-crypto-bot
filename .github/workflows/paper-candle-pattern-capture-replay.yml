@@ -1,0 +1,68 @@
+name: Paper Candle Pattern Capture Replay
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/paper_candle_pattern_capture_replay.py"
+      - "tests/test_paper_candle_pattern_capture_replay.py"
+      - ".github/workflows/paper-candle-pattern-capture-replay.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  read-only-capture-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install minimal dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest psycopg[binary]
+      - name: Run unit tests
+        run: python -m pytest -q tests/test_paper_candle_pattern_capture_replay.py
+      - name: Replay exact frozen captures against actual Paper outcomes
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          PAPER_EVIDENCE_DATABASE_URL: ${{ secrets.PAPER_EVIDENCE_DATABASE_URL }}
+        run: |
+          python scripts/paper_candle_pattern_capture_replay.py --days 30 --output "${RUNNER_TEMP}/paper-candle-pattern-replay.json"
+      - name: Publish concise findings
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          report_path = Path(os.environ["RUNNER_TEMP"]) / "paper-candle-pattern-replay.json"
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          with summary.open("a", encoding="utf-8") as out:
+              if not report_path.exists():
+                  out.write("Replay report was not produced. Check the replay step for a missing secret or database error.\n")
+              else:
+                  report = json.loads(report_path.read_text(encoding="utf-8"))
+                  out.write("# Frozen candle capture replay (read-only)\n\n")
+                  out.write(f"- Exact capture-joined actual outcomes: **{report['analyzed_actual_outcomes']}**\n")
+                  out.write(f"- Approximate cross-venue signal clusters (10m): **{report['cross_venue_signal_clusters_approx_10m']}**\n\n")
+                  out.write("## Coverage by venue\n\n| Venue | Outcomes | Exact capture | Full 4-frame | Unmatched |\n|---|---:|---:|---:|---:|\n")
+                  for venue, row in report["coverage_by_venue"].items():
+                      out.write(f"| {venue} | {row['outcomes']} | {row['exact_capture_match']} | {row['full_four_frame_replay']} | {row['unmatched']} |\n")
+                  out.write("\n## Pattern presence vs absence\n\n| Venue | Mode | Frame | Pattern | Presence | N | W/L | Net after fees |\n|---|---|---|---|---|---:|---:|---:|\n")
+                  for row in report["pattern_presence_vs_absence"]:
+                      if row["pattern"] == "8C_SELL_OFF_TO_RECOVERY":
+                          out.write(f"| {row['venue']} | {row['trade_mode']} | {row['timeframe']} | {row['pattern']} | {row['presence']} | {row['positions']} | {row['wins']}/{row['losses']} | {row['net_pnl_after_fees']} |\n")
+                  out.write("\n> Actual Paper PnL is already net of fees. Presence/absence groups overlap across frames; do not sum them as independent samples. No counterfactual execution or PnL was simulated.\n")
+          PY
+      - name: Upload full JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-candle-pattern-capture-replay
+          path: ${{ runner.temp }}/paper-candle-pattern-replay.json
+          if-no-files-found: warn
+          retention-days: 7
