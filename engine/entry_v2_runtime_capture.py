@@ -445,8 +445,14 @@ class EntryV2RuntimeCapture:
 
         summary = self.summary(cycle_records, include_historical=False)
         summary["persisted_records"] = len(self._cycle_persisted_keys)
+        count_method = (
+            getattr(self.capture_store, "cached_count", None)
+            if self.capture_store is not None else None
+        )
         summary["persistent_total_records"] = (
-            self.capture_store.count() if self.capture_store is not None else 0
+            count_method()
+            if callable(count_method)
+            else (self.capture_store.count() if self.capture_store is not None else 0)
         )
         summary["persistent_store_error"] = (
             self.capture_store.last_error if self.capture_store is not None else None

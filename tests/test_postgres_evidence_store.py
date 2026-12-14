@@ -22,6 +22,7 @@ class _FakeDatabase:
     def __init__(self):
         self.rows = {}
         self.schema_created = False
+        self.count_queries = 0
 
 
 class _FakeConnection:
@@ -47,6 +48,7 @@ class _FakeConnection:
             self.db.rows[key] = json.loads(payload)
             return _FakeResult(rowcount=1)
         if normalized.startswith("SELECT COUNT(*)"):
+            self.db.count_queries += 1
             evidence_type = params[0]
             count = sum(1 for key in self.db.rows if key[0] == evidence_type)
             return _FakeResult(rows=[(count,)])
@@ -574,6 +576,38 @@ def test_selected_large_fields_are_compressed_at_rest_and_restored_on_reads():
     assert store.get_by_identity("CAP-COMPRESSED-1") == record
     assert store.read_by_payload_values("position_id", ["POS-COMPRESSED-1"]) == [record]
     assert store.read_all() == [record]
+
+
+def test_cached_count_tracks_appends_without_requerying_every_read():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="ENTRY_V2_CAPTURE",
+        connect_factory=connect,
+    )
+
+    assert store.append({"capture_id": "CACHE-1"}) is True
+    assert db.count_queries == 1
+    assert store.cached_count() == 1
+    assert store.cached_count() == 1
+    assert db.count_queries == 1
+
+    assert store.append({"capture_id": "CACHE-2"}) is True
+    assert store.cached_count() == 2
+    assert db.count_queries == 1
+
+    # A duplicate append does not inflate the cached unique-record count.
+    assert store.append({"capture_id": "CACHE-2"}) is False
+    assert store.cached_count() == 2
+    assert db.count_queries == 1
+
+    # count() deliberately remains an authoritative database read.
+    assert store.count() == 2
+    assert db.count_queries == 2
 
 
 def test_retention_count_checks_are_amortized_without_changing_record_ceiling(monkeypatch):
