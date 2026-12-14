@@ -1,6 +1,17 @@
 from scripts import paper_candle_pattern_capture_replay as replay
 
 
+def swing_candle(low, high, close_shift=0.0):
+    midpoint = (low + high) / 2
+    return {
+        "open": midpoint,
+        "high": high,
+        "low": low,
+        "close": midpoint + close_shift,
+        "volume": 100.0,
+    }
+
+
 def test_capture_id_accepts_all_exact_outcome_locations():
     assert replay._capture_id({"brain": {"capture_id": "cap-1"}}) == "cap-1"
     assert replay._capture_id({"entry_v2": {"capture_id": "cap-2"}}) == "cap-2"
@@ -160,7 +171,7 @@ def test_confirmed_swing_candidate_requires_two_higher_confirmed_swing_lows():
     lows = [9, 8, 10, 7, 9, 8, 11]
     highs = [11, 12, 13, 14, 15, 16, 17]
     candles = [
-        candle((low + high) / 2, high, low, (low + high) / 2 + 0.1)
+        swing_candle(low, high, 0.1)
         for low, high in zip(lows, highs)
     ]
 
@@ -176,7 +187,7 @@ def test_confirmed_swing_candidate_requires_two_lower_confirmed_swing_highs():
     highs = [14, 15, 13, 16, 12, 14, 13]
     lows = [1, 2, 3, 4, 5, 6, 7]
     candles = [
-        candle((low + high) / 2, high, low, (low + high) / 2 - 0.1)
+        swing_candle(low, high, -0.1)
         for low, high in zip(lows, highs)
     ]
 
@@ -192,7 +203,7 @@ def test_latest_bar_cannot_be_counted_as_an_unconfirmed_swing_pivot():
     lows = [9, 10, 8, 10, 9, 8, 7]
     highs = [20, 21, 22, 23, 24, 25, 26]
     candles = [
-        candle((low + high) / 2, high, low, (low + high) / 2)
+        swing_candle(low, high)
         for low, high in zip(lows, highs)
     ]
 
