@@ -288,54 +288,91 @@ class PostgresEvidenceStore:
         return self.append_many((record,)) == 1
 
     def upsert(self, record: Mapping[str, Any]) -> bool:
-        """Insert or replace one mutable state record by its stable identity.
+        """Insert or replace one mutable state record by its stable identity."""
+        return self.upsert_many((record,)) == 1
 
-        Append-only evidence must continue using append(). This method is for
-        compact runtime snapshots (for example, one Paper-lab account or
-        position-repository snapshot) where retaining every intermediate
-        version would waste the free Postgres allowance.
+    def upsert_many(
+        self,
+        records: Iterable[Mapping[str, Any]],
+        *,
+        batch_size: int = 100,
+    ) -> int:
+        """Insert or replace many mutable records with bounded multi-row SQL.
+
+        Append-only evidence must continue using append()/append_many(). This
+        method is for mutable runtime snapshots and checkpoints. Duplicate
+        identities within one input batch are collapsed to the last supplied
+        payload, matching sequential upsert semantics while avoiding
+        PostgreSQL's "cannot affect row a second time" conflict error.
         """
         try:
-            prepared = self._safe(record)
-            if not isinstance(prepared, Mapping):
-                raise ValueError("evidence record must be a JSON object")
-            self._validate_finite_json(prepared)
-            json.dumps(prepared, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            prepared_by_key: dict[str, dict[str, Any]] = {}
+            for index, record in enumerate(records):
+                prepared = self._safe(record)
+                if not isinstance(prepared, Mapping):
+                    raise ValueError(f"evidence record {index} must be a JSON object")
+                self._validate_finite_json(prepared, f"$[{index}]")
+                json.dumps(prepared, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                prepared_by_key[self._identity_key(prepared)] = dict(prepared)
+            if not prepared_by_key:
+                self.last_error = None
+                return 0
+            chunk_size = max(1, min(500, int(batch_size)))
+            prepared_rows = []
+            for key, record in prepared_by_key.items():
+                stored_record = self._compress_storage_record(record)
+                payload_json = json.dumps(
+                    stored_record,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                prepared_rows.append((key, payload_json))
         except (TypeError, ValueError, OverflowError) as exc:
             self.last_error = safe_database_error(exc)
-            return False
+            return 0
+
         with self._lock:
             for attempt in range(2):
                 try:
                     conn = self._connect()
                     self._ensure_schema()
-                    key = self._identity_key(prepared)
-                    stored_record = self._compress_storage_record(prepared)
-                    payload_json = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-                    result = self._execute(
-                        conn,
-                        "upsert",
-                        """
-                        INSERT INTO paper_evidence
-                            (evidence_type, identity_key, payload)
-                        VALUES (%s, %s, %s::jsonb)
-                        ON CONFLICT (evidence_type, identity_key)
-                        DO UPDATE SET payload = EXCLUDED.payload, recorded_at = NOW()
-                        """,
-                        (
-                            self.evidence_type,
-                            key,
-                            payload_json,
-                        ),
-                    )
-                    record_postgres_write(self.evidence_type, len(payload_json.encode("utf-8")))
+                    affected = 0
+                    for offset in range(0, len(prepared_rows), chunk_size):
+                        batch = prepared_rows[offset:offset + chunk_size]
+                        values_sql = ", ".join(
+                            ["(%s, %s, %s::jsonb)"] * len(batch)
+                        )
+                        params = tuple(
+                            value
+                            for key, payload_json in batch
+                            for value in (self.evidence_type, key, payload_json)
+                        )
+                        result = self._execute(
+                            conn,
+                            "upsert_many",
+                            f"""
+                            INSERT INTO paper_evidence
+                                (evidence_type, identity_key, payload)
+                            VALUES {values_sql}
+                            ON CONFLICT (evidence_type, identity_key)
+                            DO UPDATE SET payload = EXCLUDED.payload, recorded_at = NOW()
+                            """,
+                            params,
+                        )
+                        affected += int(getattr(result, "rowcount", 0) or 0)
                     conn.commit()
-                    # An upsert can insert a new identity or update an existing
-                    # one; its rowcount cannot distinguish those cases.
+                    for _key, payload_json in prepared_rows:
+                        record_postgres_write(
+                            self.evidence_type,
+                            len(payload_json.encode("utf-8")),
+                        )
+                    # A multi-row upsert can insert new identities or update
+                    # existing ones; rowcount cannot distinguish those cases.
                     self._record_count_cache = None
                     self._record_count_cache_attempted = False
                     self.last_error = None
-                    return bool(getattr(result, "rowcount", 0) or 0)
+                    return affected
                 except Exception as exc:
                     self.last_error = safe_database_error(exc)
                     self._record_count_cache = None
@@ -343,8 +380,8 @@ class PostgresEvidenceStore:
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
-                        return False
-        return False
+                        return 0
+        return 0
 
     def append_many(self, records: Iterable[Mapping[str, Any]]) -> int:
         try:
