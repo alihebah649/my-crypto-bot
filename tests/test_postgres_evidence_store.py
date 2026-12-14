@@ -29,9 +29,11 @@ class _FakeConnection:
 
     def __init__(self, db: _FakeDatabase):
         self.db = db
+        self.in_transaction = False
 
     def execute(self, sql, params=()):
         normalized = " ".join(str(sql).split()).upper()
+        self.in_transaction = True
         if normalized.startswith("CREATE TABLE"):
             self.db.schema_created = True
             return _FakeResult()
@@ -101,7 +103,10 @@ class _FakeConnection:
         raise AssertionError(f"Unhandled SQL: {normalized}")
 
     def commit(self):
-        return None
+        self.in_transaction = False
+
+    def rollback(self):
+        self.in_transaction = False
 
     def close(self):
         self.closed = True
@@ -243,6 +248,55 @@ def test_existing_identity_keys_checks_presence_without_fetching_payloads():
     )
     safe_snapshot = json.dumps(sorted(store.existing_identity_keys(["POS-EXISTING"])), sort_keys=True)
     assert "secret@" not in safe_snapshot
+
+
+def test_all_evidence_store_read_paths_close_idle_transactions():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="READ_TRANSACTION_CHECK",
+        connect_factory=connect,
+    )
+    record = {
+        "position_id": "POS-TX-1",
+        "symbol": "BTCUSDT",
+        "closed_at_utc": "2026-12-14T00:00:00+00:00",
+    }
+
+    # append_many performs a retention COUNT query on its first write. That
+    # read must be committed even when no retention deletion is necessary.
+    assert store.append(record) is True
+    connection = store._conn
+    assert connection is not None
+    assert connection.in_transaction is False
+
+    read_operations = [
+        ("read_all", lambda: store.read_all()),
+        ("get_by_identity", lambda: store.get_by_identity("POS-TX-1")),
+        ("existing_identity_keys", lambda: store.existing_identity_keys(["POS-TX-1"])),
+        ("read_by_identity_keys", lambda: store.read_by_identity_keys(["POS-TX-1"])),
+        ("read_by_payload_values", lambda: store.read_by_payload_values("symbol", ["BTCUSDT"])),
+        (
+            "read_time_range",
+            lambda: store.read_time_range(
+                "closed_at_utc",
+                "2026-12-13T00:00:00+00:00",
+                "2026-12-15T00:00:00+00:00",
+            ),
+        ),
+        ("count", lambda: store.count()),
+        ("summary", lambda: store.summary()),
+    ]
+
+    for operation, read in read_operations:
+        read()
+        assert connection.in_transaction is False, (
+            f"{operation} left the Postgres connection idle-in-transaction"
+        )
 
 
 def test_postgres_store_separates_evidence_types():
