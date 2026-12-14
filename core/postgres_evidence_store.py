@@ -397,6 +397,9 @@ class PostgresEvidenceStore:
             "SELECT COUNT(*) FROM paper_evidence WHERE evidence_type = %s",
             (self.evidence_type,),
         ).fetchone()
+        # SELECT opens a psycopg transaction too. Close it even when the
+        # retention cap is not exceeded so Neon can scale idle compute to zero.
+        conn.commit()
         count = int(row[0]) if row else 0
         record_postgres_read(
             self.evidence_type,
@@ -433,8 +436,9 @@ class PostgresEvidenceStore:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
+                    conn = self._connect()
                     row = self._execute(
-                        self._connect(),
+                        conn,
                         "get_by_identity",
                         """
                         SELECT payload
@@ -444,6 +448,7 @@ class PostgresEvidenceStore:
                         """,
                         (self.evidence_type, key),
                     ).fetchone()
+                    conn.commit()
                     self._record_read_payloads(
                         "get_by_identity",
                         [row[0]] if row and isinstance(row[0], Mapping) else [],
@@ -498,6 +503,7 @@ class PostgresEvidenceStore:
                             len(existing),
                             sum(len(value.encode("utf-8")) for value in existing),
                         )
+                    conn.commit()
                     self.last_error = None
                     return found
                 except Exception as exc:
@@ -540,6 +546,7 @@ class PostgresEvidenceStore:
                         ]
                         self._record_read_payloads("read_by_identity_keys", raw_records)
                         rows_out.extend(self._decode_rows(raw_records))
+                    conn.commit()
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -587,6 +594,7 @@ class PostgresEvidenceStore:
                         ]
                         self._record_read_payloads("read_by_payload_values", raw_records)
                         rows_out.extend(self._decode_rows(raw_records))
+                    conn.commit()
                     self.last_error = None
                     return rows_out
                 except Exception as exc:
@@ -603,8 +611,9 @@ class PostgresEvidenceStore:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
+                    conn = self._connect()
                     rows = self._execute(
-                        self._connect(),
+                        conn,
                         "read_all",
                         """
                         SELECT payload
@@ -614,6 +623,7 @@ class PostgresEvidenceStore:
                         """,
                         (self.evidence_type,),
                     ).fetchall()
+                    conn.commit()
                     raw_records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
                     self._record_read_payloads("read_all", raw_records)
                     records = self._decode_rows(raw_records)
@@ -647,8 +657,9 @@ class PostgresEvidenceStore:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
+                    conn = self._connect()
                     rows = self._execute(
-                        self._connect(),
+                        conn,
                         "read_time_range",
                         """
                         SELECT payload
@@ -668,6 +679,7 @@ class PostgresEvidenceStore:
                             str(end_utc),
                         ),
                     ).fetchall()
+                    conn.commit()
                     raw_records = [dict(row[0]) for row in rows if isinstance(row[0], Mapping)]
                     self._record_read_payloads("read_time_range", raw_records)
                     records = self._decode_rows(raw_records)
@@ -686,12 +698,14 @@ class PostgresEvidenceStore:
             for attempt in range(2):
                 try:
                     self._ensure_schema()
+                    conn = self._connect()
                     row = self._execute(
-                        self._connect(),
+                        conn,
                         "count",
                         "SELECT COUNT(*) FROM paper_evidence WHERE evidence_type = %s",
                         (self.evidence_type,),
                     ).fetchone()
+                    conn.commit()
                     count = int(row[0]) if row else 0
                     record_postgres_read(
                         self.evidence_type,
