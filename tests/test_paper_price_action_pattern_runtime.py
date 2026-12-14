@@ -330,3 +330,144 @@ def test_replay_keeps_first_signal_candle_for_repeated_structure_identity(monkey
     assert runtime.observe() == 1
     pending = runtime._pending_records["PATTERN:stable-structure"]
     assert pending["signal_open_time_ms"] == 40 * 300_000
+
+
+def test_restore_retries_after_transient_database_read_failure(monkeypatch):
+    class _FailOnceReadStore(_FakePatternStore):
+        def __init__(self, records):
+            super().__init__(records)
+            self.read_attempts = 0
+
+        def read_by_payload_values(self, field, values):
+            self.read_attempts += 1
+            if self.read_attempts == 1:
+                self.last_error = "TEMPORARY_READ_FAILURE"
+                return []
+            return super().read_by_payload_values(field, values)
+
+    watch = build_pattern_watch(
+        _event(), venue="MAIN", venue_mode="MIXED", fee_rate_per_side=0.001
+    )
+    cursor = {
+        "schema_version": 1,
+        "trial_name": "PAPER_PRICE_ACTION_PATTERN",
+        "record_type": "CURSOR_STATE",
+        "record_id": "PATTERN_CURSOR_STATE:MAIN",
+        "venue": "MAIN",
+        "scan_cursors": {
+            f"BTCUSDT|{timeframe}": 0
+            for timeframe in ("5m", "15m", "1h", "4h")
+        },
+    }
+    store = _FailOnceReadStore([watch, cursor])
+    runtime = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=_FakePatternStream(_history_rows(5)),
+        symbols=["BTCUSDT"],
+        evidence_store=store,
+    )
+    assert runtime._restored is False
+    assert runtime.snapshot()["active_watches"] == 0
+
+    import core.paper_price_action_pattern_runtime as runtime_module
+    monkeypatch.setattr(
+        runtime_module,
+        "analyze_price_action_patterns",
+        lambda *_args, **_kwargs: {"patterns": []},
+    )
+    runtime.observe()
+
+    assert store.read_attempts == 2
+    assert runtime._restored is True
+    assert runtime.snapshot()["active_watches"] == 1
+    assert "event-123" in runtime._active
+
+
+def test_pattern_analysis_restarts_context_after_missing_candle(monkeypatch):
+    import core.paper_price_action_pattern_runtime as runtime_module
+
+    candles = [
+        {
+            "open_time": open_time,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "volume": 100.0,
+            "is_closed": True,
+        }
+        for open_time in (0, 300_000, 900_000, 1_200_000)
+    ]
+    seen_prefixes = []
+
+    def analyze(rows, *, symbol, timeframe):
+        if timeframe == "5m":
+            seen_prefixes.append([int(row["open_time"]) for row in rows])
+        return {"patterns": []}
+
+    monkeypatch.setattr(runtime_module, "analyze_price_action_patterns", analyze)
+    runtime = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=_FakePatternStream(candles),
+        symbols=["BTCUSDT"],
+        evidence_store=_FakePatternStore(),
+    )
+    runtime._last_processed_open_time = {
+        ("BTCUSDT", timeframe): 300_000
+        for timeframe in ("5m", "15m", "1h", "4h")
+    }
+    runtime.observe()
+
+    assert seen_prefixes == [[900_000], [900_000, 1_200_000]]
+    assert runtime.snapshot()["scan_gap_count"] == 1
+
+
+def test_failed_atomic_checkpoint_is_replayed_after_restart(monkeypatch):
+    class _FailOnceWriteStore(_FakePatternStore):
+        def __init__(self):
+            super().__init__()
+            self.fail_next_write = True
+
+        def upsert_many(self, records):
+            if self.fail_next_write:
+                self.fail_next_write = False
+                self.last_error = "TEMPORARY_WRITE_FAILURE"
+                return 0
+            return super().upsert_many(records)
+
+    import core.paper_price_action_pattern_runtime as runtime_module
+
+    stream = _FakePatternStream(_history_rows(40))
+    store = _FailOnceWriteStore()
+
+    def analyze(rows, *, symbol, timeframe):
+        if timeframe != "5m":
+            return {"patterns": []}
+        return {"patterns": [dict(_event(), symbol=symbol)]}
+
+    monkeypatch.setattr(runtime_module, "analyze_price_action_patterns", analyze)
+    first = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=stream,
+        symbols=["BTCUSDT"],
+        evidence_store=store,
+    )
+    assert first.observe() == 1
+    assert store.rows == {}
+    assert first.snapshot()["pending_persistence_records"] > 0
+
+    # No cursor or event record was committed: a new process must replay from
+    # its current candle cache and persist both together.
+    restarted = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=stream,
+        symbols=["BTCUSDT"],
+        evidence_store=store,
+    )
+    assert restarted.observe() == 1
+    assert any(row.get("record_type") == "CURSOR_STATE" for row in store.rows.values())
+    assert any(row.get("event_id") == "event-123" for row in store.rows.values())
