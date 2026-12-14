@@ -60,7 +60,9 @@ jobs:
                       out.write(
                           f"| {venue} | {totals['positions']} | {totals['wins']}/{totals['losses']} "
                           f"| {totals['net_pnl_after_fees']} | {coverage['exact_capture_match']} "
-                          f"| {coverage['full_four_frame_replay']} | {coverage['unmatched']} |\n"
+                          f"| {coverage['exact_capture_id_match']} | {coverage['exact_position_id_match']} "
+                          f"| {coverage['full_four_frame_replay']} | {coverage['unmatched']} "
+                          f"| {coverage['ambiguous_capture_link']} |\n"
                       )
                   out.write("\n## 8C presence vs absence (replayed outcomes only)\n\n")
                   out.write("| Venue | Mode | Frame | Presence | N | W/L | Net after fees |\n")
@@ -78,8 +80,8 @@ jobs:
                       for venues, count in report["cross_venue_cluster_venue_combinations"].items():
                           out.write(f"| {venues} | {count} |\n")
                   out.write(
-                      "\n> Actual Paper PnL is net of fees. Candle replay and pattern groups require an exact capture_id join; "
-                      "unmatched venue outcomes remain in actual venue totals but are not assigned patterns. "
+                      "\n> Actual Paper PnL is net of fees. MAIN links use exact capture_id; hosted labs use exact venue-scoped position_id. "
+                      "Unmatched or ambiguous outcomes remain in actual venue totals but are not assigned patterns. "
                       "Pattern groups overlap across timeframes and must not be summed. Cross-venue matches are approximate "
                       "same-symbol/mode entries within 10 minutes and are not independent trades. "
                       "No counterfactual execution or PnL was simulated.\n"
