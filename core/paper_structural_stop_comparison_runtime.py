@@ -524,6 +524,7 @@ class PaperStructuralStopComparisonCoordinator:
             contexts = dict(self._contexts)
 
         changed_count = 0
+        checkpoint_batches: dict[str, list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
         for watch_key, (context_key, previous) in items:
             context = contexts.get(context_key)
             if context is None:
@@ -575,21 +576,13 @@ class PaperStructuralStopComparisonCoordinator:
             # supply the authoritative close snapshot later.
             if not paths_complete or not actual_closed:
                 if state_changed:
-                    store = context["store"]
-                    try:
-                        persisted = store.upsert(updated)
-                        if not persisted and getattr(store, "last_error", None):
-                            raise RuntimeError("STRUCTURAL_STOP_COMPARISON_CHECKPOINT_FAILED")
-                        changed_count += 1
-                    except Exception:
-                        self._logger.exception(
-                            "[PAPER-STRUCTURAL-STOP-COMPARISON] checkpoint failed context=%s position=%s",
-                            context_key,
-                            position_id,
-                        )
-                with self._lock:
-                    if watch_key in self._active:
-                        self._active[watch_key] = (context_key, updated)
+                    checkpoint_batches.setdefault(context_key, []).append(
+                        (watch_key, previous, updated)
+                    )
+                else:
+                    with self._lock:
+                        if watch_key in self._active:
+                            self._active[watch_key] = (context_key, updated)
                 continue
 
             final_event = dict(updated)
@@ -618,6 +611,41 @@ class PaperStructuralStopComparisonCoordinator:
                     context_key,
                     position_id,
                 )
+        # Each venue context owns a separate evidence store. Persist all of
+        # its changed checkpoints in one bounded multi-row upsert so the
+        # five-minute path is not one database round trip per open position.
+        for context_key, batch in checkpoint_batches.items():
+            context = contexts.get(context_key)
+            store = context.get("store") if context is not None else None
+            records = [updated for _watch_key, _previous, updated in batch]
+            try:
+                batch_writer = getattr(store, "upsert_many", None)
+                if callable(batch_writer):
+                    persisted = batch_writer(records)
+                    error = getattr(store, "last_error", None)
+                    if error or int(persisted or 0) != len(batch):
+                        raise RuntimeError(
+                            error or "STRUCTURAL_STOP_COMPARISON_CHECKPOINT_COUNT_MISMATCH"
+                        )
+                else:
+                    for updated in records:
+                        if not store.upsert(updated) and getattr(store, "last_error", None):
+                            raise RuntimeError("STRUCTURAL_STOP_COMPARISON_CHECKPOINT_FAILED")
+                with self._lock:
+                    for watch_key, _previous, updated in batch:
+                        if watch_key in self._active:
+                            self._active[watch_key] = (context_key, updated)
+                changed_count += len(batch)
+            except Exception:
+                self._logger.exception(
+                    "[PAPER-STRUCTURAL-STOP-COMPARISON] checkpoint batch failed context=%s positions=%d",
+                    context_key,
+                    len(batch),
+                )
+                # Keep the prior in-memory checkpoint so the next cycle retries
+                # the same candle range rather than silently advancing past an
+                # uncommitted observation.
+
         return changed_count
 
     def read_all_records(self) -> list[dict[str, Any]]:
