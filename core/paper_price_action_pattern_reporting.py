@@ -38,7 +38,7 @@ def build_price_action_pattern_report(
     sample_target: int = PATTERN_SAMPLE_TARGET,
 ) -> dict[str, Any]:
     """Aggregate deduplicated events; only completed directional watches are samples."""
-    source = [dict(row) for row in records if isinstance(row, Mapping)] if isinstance(records, (list, tuple)) else []
+    source = [dict(row) for row in records if isinstance(row, Mapping) and str(row.get("record_type") or "").upper() in {"WATCH", "FINAL", "STRUCTURE"}] if isinstance(records, (list, tuple)) else []
     by_identity: dict[tuple[str, str], dict[str, Any]] = {}
     for row in source:
         identity = _event_key(row)
@@ -204,14 +204,20 @@ def read_price_action_pattern_sources(
     """Aggregate one MAIN and two standalone venue namespaces, failing closed."""
     records: list[dict[str, Any]] = []
     counts: dict[str, int] = {}
-    main_rows = _read_store("MAIN", main_store)
+    main_rows = [
+        row for row in _read_store("MAIN", main_store)
+        if str(row.get("record_type") or "").upper() in {"WATCH", "FINAL", "STRUCTURE"}
+    ]
     records.extend(main_rows)
     counts["MAIN"] = len(main_rows)
     for venue in ("BYBIT", "OKX"):
         store = venue_stores.get(venue)
         if store is None:
             raise RuntimeError(f"PAPER_PRICE_ACTION_PATTERN_STORE_UNAVAILABLE:{venue}")
-        rows = _read_store(venue, store)
+        rows = [
+            row for row in _read_store(venue, store)
+            if str(row.get("record_type") or "").upper() in {"WATCH", "FINAL", "STRUCTURE"}
+        ]
         records.extend(rows)
         counts[venue] = len(rows)
     return records, counts
