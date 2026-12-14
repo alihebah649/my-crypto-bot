@@ -189,6 +189,173 @@ def _find_capture(
     return None, None, False
 
 
+
+def _confirmed_swing_structure(candles: list[dict[str, Any]]) -> dict[str, Any]:
+    """Diagnostic-only 7-bar structure from two confirmed local swing points.
+
+    A pivot must be strictly lower/higher than its immediate neighbors. The
+    newest bar is never itself a pivot because it has no later closed bar to
+    confirm it. Only the last two confirmed pivots are compared.
+    """
+    empty = {
+        "candidate_higher_low": False,
+        "candidate_lower_high": False,
+        "confirmed_swing_low_count": 0,
+        "confirmed_swing_high_count": 0,
+    }
+    if not isinstance(candles, list) or len(candles) < 7:
+        return empty
+    try:
+        window = candles[-7:]
+        lows = [float(row["low"]) for row in window]
+        highs = [float(row["high"]) for row in window]
+        if any(not math.isfinite(value) for value in lows + highs):
+            return empty
+        if any(low > high for low, high in zip(lows, highs)):
+            return empty
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return empty
+
+    # Indices 1..5 are the only bars with both a left and right closed bar.
+    low_pivots = [
+        index for index in range(1, 6)
+        if lows[index] < lows[index - 1] and lows[index] < lows[index + 1]
+    ]
+    high_pivots = [
+        index for index in range(1, 6)
+        if highs[index] > highs[index - 1] and highs[index] > highs[index + 1]
+    ]
+    higher_low = (
+        len(low_pivots) >= 2
+        and lows[low_pivots[-1]] > lows[low_pivots[-2]]
+    )
+    lower_high = (
+        len(high_pivots) >= 2
+        and highs[high_pivots[-1]] < highs[high_pivots[-2]]
+    )
+    return {
+        "candidate_higher_low": higher_low,
+        "candidate_lower_high": lower_high,
+        "confirmed_swing_low_count": len(low_pivots),
+        "confirmed_swing_high_count": len(high_pivots),
+    }
+
+
+def _approx_deduplicated_representatives(
+    rows: list[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Keep every singleton; choose one venue-priority representative per cross-venue cluster."""
+    priority = {"MAIN": 0, "BYBIT": 1, "OKX": 2}
+    representatives: list[Mapping[str, Any]] = []
+    for group in _cluster_groups(rows):
+        venues = {str(row.get("venue") or "").upper() for row in group}
+        if len(venues) > 1:
+            representatives.append(min(
+                group,
+                key=lambda row: (
+                    priority.get(str(row.get("venue") or "").upper(), 99),
+                    _number(row.get("opened_at")) or 0.0,
+                ),
+            ))
+        else:
+            representatives.extend(group)
+    return representatives
+
+
+def _seven_candle_structure_diagnostic(
+    rows: list[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compare legacy labels with confirmed swing-point candidates; never changes scoring."""
+    deduplicated = _approx_deduplicated_representatives(rows)
+    sample_sets = (
+        ("RAW_REPLAYED_OUTCOMES", rows),
+        ("APPROX_CROSS_VENUE_DEDUP", deduplicated),
+    )
+    comparison_groups: dict[tuple[str, str, str, str, str], list[tuple[bool, bool, Mapping[str, Any]]]] = defaultdict(list)
+    pnl_groups: dict[tuple[str, str, str, str, str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
+
+    for sample_set, selected_rows in sample_sets:
+        for record in selected_rows:
+            frames = _mapping(record.get("seven_candle_structure_by_timeframe"))
+            for timeframe, diagnostic in frames.items():
+                if not isinstance(diagnostic, Mapping):
+                    continue
+                for structure, legacy_key, candidate_key in (
+                    ("HIGHER_LOW", "legacy_higher_low", "candidate_higher_low"),
+                    ("LOWER_HIGH", "legacy_lower_high", "candidate_lower_high"),
+                ):
+                    legacy_present = bool(diagnostic.get(legacy_key))
+                    candidate_present = bool(diagnostic.get(candidate_key))
+                    venues = (str(record.get("venue") or "UNKNOWN").upper(), "ALL")
+                    modes = (str(record.get("trade_mode") or "UNKNOWN").upper(), "ALL")
+                    for venue in set(venues):
+                        for mode in set(modes):
+                            group_key = (sample_set, venue, mode, str(timeframe), structure)
+                            comparison_groups[group_key].append(
+                                (legacy_present, candidate_present, record)
+                            )
+                            for detector, present in (
+                                ("LEGACY", legacy_present),
+                                ("CONFIRMED_SWING_CANDIDATE", candidate_present),
+                            ):
+                                pnl_key = (
+                                    sample_set, venue, mode, str(timeframe),
+                                    structure, detector, "PRESENT" if present else "ABSENT",
+                                )
+                                pnl_groups[pnl_key].append(record)
+
+    comparisons = []
+    for key, observations in sorted(comparison_groups.items()):
+        sample_set, venue, mode, timeframe, structure = key
+        comparisons.append({
+            "sample_set": sample_set,
+            "venue": venue,
+            "trade_mode": mode,
+            "timeframe": timeframe,
+            "structure": structure,
+            "positions": len(observations),
+            "legacy_present": sum(legacy for legacy, _candidate, _row in observations),
+            "candidate_present": sum(candidate for _legacy, candidate, _row in observations),
+            "both_present": sum(legacy and candidate for legacy, candidate, _row in observations),
+            "legacy_only": sum(legacy and not candidate for legacy, candidate, _row in observations),
+            "candidate_only": sum(candidate and not legacy for legacy, candidate, _row in observations),
+            "both_absent": sum(not legacy and not candidate for legacy, candidate, _row in observations),
+        })
+
+    pnl_by_presence = []
+    for key, group_rows in sorted(pnl_groups.items()):
+        sample_set, venue, mode, timeframe, structure, detector, presence = key
+        pnl_by_presence.append({
+            "sample_set": sample_set,
+            "venue": venue,
+            "trade_mode": mode,
+            "timeframe": timeframe,
+            "structure": structure,
+            "detector": detector,
+            "presence": presence,
+            **_rollup(group_rows),
+        })
+
+    return {
+        "method": (
+            "Candidate = last two strictly confirmed 3-bar swing lows/highs in each chronological "
+            "7-candle window; a pivot needs one closed candle on each side, so the newest candle "
+            "cannot be a pivot. Legacy flags are copied from the existing analyzer. "
+            "No candidate output is fed into bias, score, entry, or execution."
+        ),
+        "sample_sizes": {
+            "raw_replayed_outcomes": len(rows),
+            "approx_cross_venue_deduplicated_representatives": len(deduplicated),
+            "deduplication_note": (
+                "Approximate only: collapse a same-symbol/mode cluster within 10 minutes only "
+                "when more than one venue is present; choose MAIN, then BYBIT, then OKX. "
+                "Singleton and same-venue-only groups remain intact."
+            ),
+        },
+        "legacy_vs_candidate": comparisons,
+        "actual_pnl_by_presence": pnl_by_presence,
+    }
+
 def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]]) -> dict[str, Any]:
     actual_rows: list[dict[str, Any]] = []
     replay_rows: list[dict[str, Any]] = []
@@ -250,12 +417,21 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
         capture_id = str(capture.get("capture_id") or outcome_capture_id or "").strip()
         windows = _mapping(capture.get("closed_candle_windows"))
         analyzed_frames: dict[str, dict[str, Any]] = {}
+        structure_diagnostics: dict[str, dict[str, Any]] = {}
         for timeframe in PROJECT_TIMEFRAMES:
             candles = windows.get(timeframe)
             if not isinstance(candles, list) or len(candles) < 8:
                 continue
             try:
-                analyzed_frames[timeframe] = analyze_multi_candle_context(candles)
+                analyzed_frame = analyze_multi_candle_context(candles)
+                analyzed_frames[timeframe] = analyzed_frame
+                legacy_patterns = set(analyzed_frame.get("patterns") or [])
+                candidate = _confirmed_swing_structure(candles[-7:])
+                structure_diagnostics[timeframe] = {
+                    "legacy_higher_low": "7C_HIGHER_LOW_STRUCTURE" in legacy_patterns,
+                    "legacy_lower_high": "7C_LOWER_HIGH_STRUCTURE" in legacy_patterns,
+                    **candidate,
+                }
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
 
@@ -279,6 +455,7 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
                 timeframe: str(frame.get("bias") or "UNKNOWN").upper()
                 for timeframe, frame in analyzed_frames.items()
             },
+            "seven_candle_structure_by_timeframe": structure_diagnostics,
         })
 
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -322,6 +499,7 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
         "outcomes_in_cross_venue_clusters_approx_10m": cross_venue["outcomes"],
         "cross_venue_cluster_venue_combinations": cross_venue["venue_combinations"],
         "pattern_presence_vs_absence": pattern_stats,
+        "seven_candle_structure_diagnostic": _seven_candle_structure_diagnostic(replay_rows),
         "replayed_trade_rows": replay_rows,
         "interpretation": (
             "outcomes_by_venue includes every actual Paper outcome in the query window, "
