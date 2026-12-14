@@ -154,3 +154,94 @@ def test_empty_report_is_read_only_and_has_all_venue_buckets():
     assert set(report["coverage_by_venue"]) == {"MAIN", "BYBIT", "OKX"}
     assert set(report["outcomes_by_venue"]) == {"MAIN", "BYBIT", "OKX"}
     assert "READ_ONLY" in report["safety"]
+
+
+def test_confirmed_swing_candidate_requires_two_higher_confirmed_swing_lows():
+    lows = [9, 8, 10, 7, 9, 8, 11]
+    highs = [11, 12, 13, 14, 15, 16, 17]
+    candles = [
+        candle((low + high) / 2, high, low, (low + high) / 2 + 0.1)
+        for low, high in zip(lows, highs)
+    ]
+
+    result = replay._confirmed_swing_structure(candles)
+
+    assert result["candidate_higher_low"] is True
+    assert result["candidate_lower_high"] is False
+    assert result["confirmed_swing_low_count"] == 3
+    assert result["confirmed_swing_high_count"] == 0
+
+
+def test_confirmed_swing_candidate_requires_two_lower_confirmed_swing_highs():
+    highs = [14, 15, 13, 16, 12, 14, 13]
+    lows = [1, 2, 3, 4, 5, 6, 7]
+    candles = [
+        candle((low + high) / 2, high, low, (low + high) / 2 - 0.1)
+        for low, high in zip(lows, highs)
+    ]
+
+    result = replay._confirmed_swing_structure(candles)
+
+    assert result["candidate_lower_high"] is True
+    assert result["candidate_higher_low"] is False
+    assert result["confirmed_swing_high_count"] == 3
+    assert result["confirmed_swing_low_count"] == 0
+
+
+def test_latest_bar_cannot_be_counted_as_an_unconfirmed_swing_pivot():
+    lows = [9, 10, 8, 10, 9, 8, 7]
+    highs = [20, 21, 22, 23, 24, 25, 26]
+    candles = [
+        candle((low + high) / 2, high, low, (low + high) / 2)
+        for low, high in zip(lows, highs)
+    ]
+
+    result = replay._confirmed_swing_structure(candles)
+
+    assert result["candidate_higher_low"] is False
+    assert result["confirmed_swing_low_count"] == 1
+
+
+def test_malformed_or_short_swing_windows_fail_closed():
+    assert replay._confirmed_swing_structure([{}] * 7)["candidate_higher_low"] is False
+    assert replay._confirmed_swing_structure([{}] * 6)["candidate_lower_high"] is False
+
+
+def test_7c_diagnostic_keeps_legacy_and_candidate_separate_and_reports_actual_pnl():
+    rows = [{
+        "venue": "MAIN",
+        "trade_mode": "SCALP",
+        "opened_at": 1000,
+        "realized_pnl": 0.75,
+        "symbol": "BTCUSDT",
+        "seven_candle_structure_by_timeframe": {
+            "5m": {
+                "legacy_higher_low": True,
+                "candidate_higher_low": False,
+                "legacy_lower_high": True,
+                "candidate_lower_high": True,
+            }
+        },
+    }]
+
+    result = replay._seven_candle_structure_diagnostic(rows)
+
+    assert result["sample_sizes"]["raw_replayed_outcomes"] == 1
+    assert result["sample_sizes"]["approx_cross_venue_deduplicated_representatives"] == 1
+    higher_low = next(
+        row for row in result["legacy_vs_candidate"]
+        if row["venue"] == "ALL" and row["trade_mode"] == "ALL"
+        and row["timeframe"] == "5m" and row["structure"] == "HIGHER_LOW"
+    )
+    assert higher_low["legacy_only"] == 1
+    assert higher_low["candidate_only"] == 0
+    candidate_present = next(
+        row for row in result["actual_pnl_by_presence"]
+        if row["venue"] == "ALL" and row["trade_mode"] == "ALL"
+        and row["structure"] == "LOWER_HIGH"
+        and row["detector"] == "CONFIRMED_SWING_CANDIDATE"
+        and row["presence"] == "PRESENT"
+    )
+    assert candidate_present["positions"] == 1
+    assert candidate_present["net_pnl_after_fees"] == 0.75
+
