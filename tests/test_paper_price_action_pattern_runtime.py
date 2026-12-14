@@ -7,9 +7,9 @@ from core.paper_price_action_pattern_runtime import (
 )
 
 
-def _event():
+def _event(event_id="event-123", signal_time=1_800_000):
     return {
-        "event_id": "event-123",
+        "event_id": event_id,
         "symbol": "BTCUSDT",
         "timeframe": "5m",
         "trade_mode": "SCALP",
@@ -17,12 +17,27 @@ def _event():
         "direction": "BULLISH",
         "pattern_state": "CONFIRMED",
         "confirmation_type": "NECKLINE_BREAK",
-        "signal_open_time_ms": 1_800_000,
+        "signal_open_time_ms": signal_time,
         "signal_price": 100.0,
         "reference_level": 99.0,
         "pivot_open_times_ms": [600_000, 1_200_000],
         "pivot_levels": [95.0, 95.2],
     }
+
+
+def _history_rows(count=40, *, start=0, interval=300_000):
+    return [
+        {
+            "open_time": start + index * interval,
+            "open": 100.0 + index * 0.1,
+            "high": 100.5 + index * 0.1,
+            "low": 99.7 + index * 0.1,
+            "close": 100.3 + index * 0.1,
+            "volume": 100.0,
+            "is_closed": True,
+        }
+        for index in range(count)
+    ]
 
 
 def _future_rows(count=24, start=2_100_000):
@@ -70,7 +85,9 @@ def test_forward_outcome_waits_for_24_new_closed_bars_and_deducts_fee_hurdle():
 
 def test_bearish_follow_through_is_directional_not_spot_trade_profit():
     event = dict(_event(), event_id="event-bear", direction="BEARISH")
-    watch = build_pattern_watch(event, venue="BYBIT", venue_mode="BYBIT_HOSTED_PAPER_LAB", fee_rate_per_side=0.001)
+    watch = build_pattern_watch(
+        event, venue="BYBIT", venue_mode="BYBIT_HOSTED_PAPER_LAB", fee_rate_per_side=0.001
+    )
     falling = [
         {
             "open_time": 2_100_000 + index * 300_000,
@@ -89,7 +106,9 @@ def test_bearish_follow_through_is_directional_not_spot_trade_profit():
 
 
 def test_candle_gap_is_excluded_not_counted_as_a_loss():
-    watch = build_pattern_watch(_event(), venue="OKX", venue_mode="OKX_HOSTED_PAPER_LAB", fee_rate_per_side=0.001)
+    watch = build_pattern_watch(
+        _event(), venue="OKX", venue_mode="OKX_HOSTED_PAPER_LAB", fee_rate_per_side=0.001
+    )
     gap = [{
         "open_time": 2_100_000 + 3 * 300_000,
         "open": 100.0,
@@ -107,10 +126,13 @@ def test_candle_gap_is_excluded_not_counted_as_a_loss():
 
 def test_neutral_structure_is_catalogued_but_never_a_directional_sample():
     event = dict(_event(), event_id="neutral-1", pattern="RECTANGLE", direction="NEUTRAL")
-    record = build_pattern_watch(event, venue="OKX", venue_mode="OKX_HOSTED_PAPER_LAB", fee_rate_per_side=0.001)
+    record = build_pattern_watch(
+        event, venue="OKX", venue_mode="OKX_HOSTED_PAPER_LAB", fee_rate_per_side=0.001
+    )
     assert record["record_type"] == "STRUCTURE"
     assert record["status"] == "STRUCTURE_ONLY"
     assert record["sample_eligible"] is False
+
 
 class _FakePatternStore:
     def __init__(self, records=None):
@@ -133,6 +155,7 @@ class _FakePatternStore:
 
     def existing_identity_keys(self, identity_keys):
         self.identity_lookups += 1
+        self.last_error = None
         return {key for key in identity_keys if key in self.rows}
 
     def upsert(self, record):
@@ -159,12 +182,12 @@ class _FakePatternStream:
         return list(self.candles)
 
 
-def test_observe_batches_new_pattern_watch_upserts(monkeypatch):
+def test_observe_batches_events_and_initial_scan_cursors(monkeypatch):
     import core.paper_price_action_pattern_runtime as runtime_module
 
     events = [
         _event(),
-        dict(_event(), event_id="event-456", pattern="TRIPLE_BOTTOM"),
+        dict(_event("event-456"), pattern="TRIPLE_BOTTOM"),
     ]
 
     def analyze(_rows, *, symbol, timeframe):
@@ -177,7 +200,7 @@ def test_observe_batches_new_pattern_watch_upserts(monkeypatch):
     runtime = PaperPriceActionPatternRuntime(
         venue="MAIN",
         venue_mode="MIXED",
-        stream=_FakePatternStream(),
+        stream=_FakePatternStream(_history_rows()),
         symbols=["BTCUSDT"],
         evidence_store=store,
     )
@@ -186,12 +209,73 @@ def test_observe_batches_new_pattern_watch_upserts(monkeypatch):
     assert store.identity_lookups == 1
     assert store.upsert_many_calls == 1
     assert store.upsert_calls == 0
-    assert len(store.rows) == 2
+    event_rows = [row for row in store.rows.values() if row.get("record_type") in {"WATCH", "STRUCTURE", "FINAL"}]
+    cursor_rows = [row for row in store.rows.values() if row.get("record_type") == "CURSOR"]
+    assert len(event_rows) == 2
+    assert len(cursor_rows) == 4
     assert runtime.snapshot()["detected_events"] == 2
     assert runtime.snapshot()["active_watches"] == 2
 
 
-def test_advance_batches_final_pattern_watch_upserts():
+def test_incremental_scan_catches_each_new_candle_and_batches_at_checkpoint(monkeypatch):
+    import core.paper_price_action_pattern_runtime as runtime_module
+
+    stream = _FakePatternStream(_history_rows())
+    store = _FakePatternStore()
+    event_times = {40 * 300_000, 41 * 300_000}
+
+    def analyze(rows, *, symbol, timeframe):
+        if timeframe != "5m" or not rows or int(rows[-1]["open_time"]) not in event_times:
+            return {"patterns": []}
+        open_time = int(rows[-1]["open_time"])
+        event = dict(
+            _event(f"event-{open_time}", signal_time=open_time),
+            symbol=symbol,
+        )
+        return {"patterns": [event]}
+
+    monkeypatch.setattr(runtime_module, "analyze_price_action_patterns", analyze)
+    runtime = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=stream,
+        symbols=["BTCUSDT"],
+        evidence_store=store,
+    )
+    runtime.observe()
+    assert store.upsert_many_calls == 1  # first cursor checkpoint
+
+    stream.candles = _history_rows(42)
+    assert runtime.observe() == 2
+    assert store.upsert_many_calls == 1  # the two new events are buffered, not written yet
+    assert runtime.snapshot()["pending_persistence_records"] >= 6
+    assert runtime.snapshot()["active_watches"] == 2
+
+    # Simulate a process restart before the next checkpoint. Only the previous
+    # committed cursors are restored, so the same new candles must be replayed.
+    restarted = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=stream,
+        symbols=["BTCUSDT"],
+        evidence_store=store,
+    )
+    assert restarted.observe() == 2
+    assert store.upsert_many_calls == 1
+
+    current_time = runtime_module.time.time()
+    monkeypatch.setattr(runtime_module.time, "time", lambda: current_time + 901.0)
+    assert restarted.observe() == 0
+    assert store.upsert_many_calls == 2
+    persisted_events = {
+        row.get("event_id")
+        for row in store.rows.values()
+        if row.get("record_type") == "WATCH"
+    }
+    assert {f"event-{40 * 300_000}", f"event-{41 * 300_000}"} <= persisted_events
+
+
+def test_advance_batches_final_pattern_updates_and_preserves_sample_eligibility():
     watch = build_pattern_watch(
         _event(), venue="MAIN", venue_mode="MIXED", fee_rate_per_side=0.001
     )
@@ -212,4 +296,3 @@ def test_advance_batches_final_pattern_watch_upserts():
     assert store.rows[watch["record_id"]]["record_type"] == "FINAL"
     assert runtime.snapshot()["active_watches"] == 0
     assert runtime.snapshot()["completed_samples"] == 1
-
