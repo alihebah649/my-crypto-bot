@@ -75,6 +75,11 @@ class PostgresEvidenceStore:
         self.retention_check_interval = max(1, int(retention_check_interval))
         self._writes_since_retention_check = 0
         self._retention_check_due = True
+        # Hot-path diagnostics may read a cheap instance-local count. Explicit
+        # count() remains authoritative; retention checks periodically refresh
+        # this cache from Postgres.
+        self._record_count_cache: int | None = None
+        self._record_count_cache_attempted = False
         self._lock = threading.RLock()
         self._conn: Any | None = None
         self.last_error: str | None = None
@@ -325,10 +330,16 @@ class PostgresEvidenceStore:
                     )
                     record_postgres_write(self.evidence_type, len(payload_json.encode("utf-8")))
                     conn.commit()
+                    # An upsert can insert a new identity or update an existing
+                    # one; its rowcount cannot distinguish those cases.
+                    self._record_count_cache = None
+                    self._record_count_cache_attempted = False
                     self.last_error = None
                     return bool(getattr(result, "rowcount", 0) or 0)
                 except Exception as exc:
                     self.last_error = safe_database_error(exc)
+                    self._record_count_cache = None
+                    self._record_count_cache_attempted = True
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
@@ -376,11 +387,15 @@ class PostgresEvidenceStore:
                         record_postgres_write(self.evidence_type, len(payload_json.encode("utf-8")))
                         inserted += int(getattr(result, "rowcount", 0) or 0)
                     conn.commit()
+                    if self._record_count_cache is not None:
+                        self._record_count_cache += inserted
                     self.last_error = None
                     self._maybe_compact_after_append(conn, inserted)
                     return inserted
                 except Exception as exc:
                     self.last_error = safe_database_error(exc)
+                    self._record_count_cache = None
+                    self._record_count_cache_attempted = True
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
@@ -401,6 +416,8 @@ class PostgresEvidenceStore:
         # retention cap is not exceeded so Neon can scale idle compute to zero.
         conn.commit()
         count = int(row[0]) if row else 0
+        self._record_count_cache = count
+        self._record_count_cache_attempted = True
         record_postgres_read(
             self.evidence_type,
             "retention_count",
@@ -426,6 +443,8 @@ class PostgresEvidenceStore:
             (self.evidence_type, delete_count),
         )
         conn.commit()
+        self._record_count_cache = max(0, count - delete_count)
+        self._record_count_cache_attempted = True
 
     def get_by_identity(self, identity_key: str) -> dict[str, Any] | None:
         """Fetch one evidence record by its stable identity without loading its history."""
@@ -692,8 +711,24 @@ class PostgresEvidenceStore:
                     if attempt == 1:
                         return []
         return []
+    def cached_count(self) -> int:
+        """Return an instance-local count for hot-path diagnostics.
+
+        The first read is loaded from Postgres. Successful appends update the
+        cache, and retention checks refresh it periodically. Call count() when
+        an authoritative database count is required.
+        """
+        with self._lock:
+            if self._record_count_cache is not None:
+                return self._record_count_cache
+            if self._record_count_cache_attempted:
+                # Do not retry a failed bootstrap query on every market cycle.
+                # Explicit count() remains available to retry and refresh it.
+                return 0
+            return self.count()
+
     def count(self) -> int:
-        """Return the record count without loading JSON payloads into memory."""
+        """Return the authoritative record count without loading JSON payloads."""
         with self._lock:
             for attempt in range(2):
                 try:
@@ -707,6 +742,8 @@ class PostgresEvidenceStore:
                     ).fetchone()
                     conn.commit()
                     count = int(row[0]) if row else 0
+                    self._record_count_cache = count
+                    self._record_count_cache_attempted = True
                     record_postgres_read(
                         self.evidence_type,
                         "count",
@@ -717,6 +754,8 @@ class PostgresEvidenceStore:
                     return count
                 except Exception as exc:
                     self.last_error = safe_database_error(exc)
+                    self._record_count_cache = None
+                    self._record_count_cache_attempted = True
                     self._reset_connection()
                     self._initialized = False
                     if attempt == 1:
