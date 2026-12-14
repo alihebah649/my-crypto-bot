@@ -63,3 +63,31 @@ def test_precalibration_shadow_initializes_risk_before_first_preflight_read():
     assert assignment_lines
     assert load_lines
     assert min(assignment_lines) < min(load_lines)
+
+
+
+def test_main_structural_stop_market_cycle_batches_changed_checkpoints():
+    source = (ROOT / "shadow_main.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    function = next(
+        node for node in module.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_advance_structural_stop_comparison_watches"
+    )
+    calls = [
+        node for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+    ]
+    helper_calls = [
+        node for node in calls
+        if isinstance(node.func, ast.Name)
+        and node.func.id == "persist_structural_stop_checkpoint_batch"
+    ]
+    single_upserts = [
+        node for node in calls
+        if isinstance(node.func, ast.Attribute)
+        and node.func.attr == "upsert"
+    ]
+
+    assert len(helper_calls) == 1
+    assert single_upserts == []
