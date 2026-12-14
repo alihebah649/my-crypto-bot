@@ -11,6 +11,7 @@ class FakeStore:
         self.rows = {}
         self.last_error = None
         self.read_all_calls = 0
+        self.batch_calls = 0
 
     def append(self, row):
         key = row["capture_id"]
@@ -22,6 +23,12 @@ class FakeStore:
     def upsert(self, row):
         self.rows[row["capture_id"]] = dict(row)
         return True
+
+    def upsert_many(self, rows):
+        self.batch_calls += 1
+        for row in rows:
+            self.upsert(row)
+        return len(rows)
 
     def read_all(self):
         self.read_all_calls += 1
@@ -182,6 +189,8 @@ def test_hosts_independent_venue_contexts_and_never_cross_uses_candles():
     assert okx_store.rows["OKX-1:START"]["venue"] == "OKX"
     assert bybit_store.rows["BYBIT-1:START"]["bars_observed"] == 1
     assert okx_store.rows["OKX-1:START"]["bars_observed"] == 1
+    assert bybit_store.batch_calls == 1
+    assert okx_store.batch_calls == 1
 
 
 def test_completed_pair_waits_for_real_position_close_then_writes_one_final():
