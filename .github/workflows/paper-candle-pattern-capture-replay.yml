@@ -84,6 +84,16 @@ jobs:
                       out.write("\n## 7C legacy vs confirmed swing-point diagnostic\n\n")
                       out.write(f"- Raw replayed outcomes: **{diagnostic['sample_sizes']['raw_replayed_outcomes']}**\n")
                       out.write(f"- Approximate cross-venue deduplicated representatives: **{diagnostic['sample_sizes']['approx_cross_venue_deduplicated_representatives']}**\n")
+                      out.write("\n### Selected cohort progress (50 samples = review eligibility only)\n\n")
+                      out.write("| Candidate cohort | Current samples | Remaining | W/L | Net after fees | Eligible for review |\n")
+                      out.write("|---|---:|---:|---:|---:|---|\n")
+                      for target in diagnostic.get("sample_targets", []):
+                          pnl = target["actual_pnl_when_present"]
+                          out.write(
+                              f"| {target['target_id']} | {target['sample_count']}/{target['target_sample_count']} "
+                              f"| {target['remaining_to_eligibility']} | {pnl['wins']}/{pnl['losses']} "
+                              f"| {pnl['net_pnl_after_fees']} | {'YES' if target['eligible_for_review'] else 'NO'} |\n"
+                          )
                       out.write("\n### Legacy/candidate agreement (all venues and modes)\n\n")
                       out.write("| Sample set | Frame | Structure | Legacy present | Candidate present | Both | Legacy only | Candidate only |\n")
                       out.write("|---|---|---|---:|---:|---:|---:|---:|\n")
