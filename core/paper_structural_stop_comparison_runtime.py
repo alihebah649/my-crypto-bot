@@ -37,6 +37,30 @@ def _position_value(position: Any, name: str, default: Any = None) -> Any:
     return getattr(position, name, default)
 
 
+def persist_structural_stop_checkpoint_batch(
+    store: Any,
+    records: list[Mapping[str, Any]],
+) -> int:
+    """Persist changed structural-stop checkpoints in one bounded batch."""
+    if not records:
+        return 0
+    batch_writer = getattr(store, "upsert_many", None)
+    if callable(batch_writer):
+        persisted = batch_writer(records)
+        error = getattr(store, "last_error", None)
+        if error or int(persisted or 0) != len(records):
+            raise RuntimeError(
+                error or "STRUCTURAL_STOP_COMPARISON_CHECKPOINT_COUNT_MISMATCH"
+            )
+        return int(persisted)
+    # Compatibility for older test doubles or adapters without batch support.
+    for record in records:
+        persisted = store.upsert(record)
+        if not persisted and getattr(store, "last_error", None):
+            raise RuntimeError("STRUCTURAL_STOP_COMPARISON_CHECKPOINT_FAILED")
+    return len(records)
+
+
 class PaperStructuralStopComparisonCoordinator:
     """Coordinate multiple isolated venue repositories with one Paper loop."""
 
@@ -619,18 +643,7 @@ class PaperStructuralStopComparisonCoordinator:
             store = context.get("store") if context is not None else None
             records = [updated for _watch_key, _previous, updated in batch]
             try:
-                batch_writer = getattr(store, "upsert_many", None)
-                if callable(batch_writer):
-                    persisted = batch_writer(records)
-                    error = getattr(store, "last_error", None)
-                    if error or int(persisted or 0) != len(batch):
-                        raise RuntimeError(
-                            error or "STRUCTURAL_STOP_COMPARISON_CHECKPOINT_COUNT_MISMATCH"
-                        )
-                else:
-                    for updated in records:
-                        if not store.upsert(updated) and getattr(store, "last_error", None):
-                            raise RuntimeError("STRUCTURAL_STOP_COMPARISON_CHECKPOINT_FAILED")
+                persist_structural_stop_checkpoint_batch(store, records)
                 with self._lock:
                     for watch_key, _previous, updated in batch:
                         if watch_key in self._active:
@@ -696,4 +709,7 @@ class PaperStructuralStopComparisonCoordinator:
         }
 
 
-__all__ = ["PaperStructuralStopComparisonCoordinator"]
+__all__ = [
+    "PaperStructuralStopComparisonCoordinator",
+    "persist_structural_stop_checkpoint_batch",
+]
