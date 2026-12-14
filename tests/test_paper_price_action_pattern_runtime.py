@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from core.paper_price_action_pattern_runtime import advance_pattern_watch, build_pattern_watch
+from core.paper_price_action_pattern_runtime import (
+    PaperPriceActionPatternRuntime,
+    advance_pattern_watch,
+    build_pattern_watch,
+)
 
 
 def _event():
@@ -107,3 +111,105 @@ def test_neutral_structure_is_catalogued_but_never_a_directional_sample():
     assert record["record_type"] == "STRUCTURE"
     assert record["status"] == "STRUCTURE_ONLY"
     assert record["sample_eligible"] is False
+
+class _FakePatternStore:
+    def __init__(self, records=None):
+        self.rows = {
+            str(row.get("record_id")): dict(row)
+            for row in (records or [])
+        }
+        self.last_error = None
+        self.upsert_calls = 0
+        self.upsert_many_calls = 0
+        self.identity_lookups = 0
+
+    def read_by_payload_values(self, field, values):
+        allowed = set(values)
+        self.last_error = None
+        return [
+            dict(row) for row in self.rows.values()
+            if row.get(field) in allowed
+        ]
+
+    def existing_identity_keys(self, identity_keys):
+        self.identity_lookups += 1
+        return {key for key in identity_keys if key in self.rows}
+
+    def upsert(self, record):
+        self.upsert_calls += 1
+        self.rows[str(record["record_id"])] = dict(record)
+        self.last_error = None
+        return True
+
+    def upsert_many(self, records):
+        self.upsert_many_calls += 1
+        for record in records:
+            self.rows[str(record["record_id"])] = dict(record)
+        self.last_error = None
+        return len(records)
+
+
+class _FakePatternStream:
+    def __init__(self, candles=None):
+        self.candles = list(candles or [])
+        self.calls = []
+
+    def get_kline_history(self, symbol, timeframe, limit):
+        self.calls.append((symbol, timeframe, limit))
+        return list(self.candles)
+
+
+def test_observe_batches_new_pattern_watch_upserts(monkeypatch):
+    import core.paper_price_action_pattern_runtime as runtime_module
+
+    events = [
+        _event(),
+        dict(_event(), event_id="event-456", pattern="TRIPLE_BOTTOM"),
+    ]
+
+    def analyze(_rows, *, symbol, timeframe):
+        if timeframe != "5m":
+            return {"patterns": []}
+        return {"patterns": [dict(event, symbol=symbol) for event in events]}
+
+    monkeypatch.setattr(runtime_module, "analyze_price_action_patterns", analyze)
+    store = _FakePatternStore()
+    runtime = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=_FakePatternStream(),
+        symbols=["BTCUSDT"],
+        evidence_store=store,
+    )
+
+    assert runtime.observe() == 2
+    assert store.identity_lookups == 1
+    assert store.upsert_many_calls == 1
+    assert store.upsert_calls == 0
+    assert len(store.rows) == 2
+    assert runtime.snapshot()["detected_events"] == 2
+    assert runtime.snapshot()["active_watches"] == 2
+
+
+def test_advance_batches_final_pattern_watch_upserts():
+    watch = build_pattern_watch(
+        _event(), venue="MAIN", venue_mode="MIXED", fee_rate_per_side=0.001
+    )
+    store = _FakePatternStore([watch])
+    stream = _FakePatternStream(_future_rows(24))
+    runtime = PaperPriceActionPatternRuntime(
+        venue="MAIN",
+        venue_mode="MIXED",
+        stream=stream,
+        symbols=["BTCUSDT"],
+        evidence_store=store,
+    )
+
+    assert runtime.snapshot()["active_watches"] == 1
+    assert runtime.advance() == 1
+    assert store.upsert_many_calls == 1
+    assert store.upsert_calls == 0
+    assert store.rows[watch["record_id"]]["record_type"] == "FINAL"
+    assert runtime.snapshot()["active_watches"] == 0
+    assert runtime.snapshot()["completed_samples"] == 1
+
