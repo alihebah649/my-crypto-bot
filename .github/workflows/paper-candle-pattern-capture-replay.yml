@@ -39,6 +39,7 @@ jobs:
           python - <<'PY'
           import json, os
           from pathlib import Path
+
           report_path = Path(os.environ["RUNNER_TEMP"]) / "paper-candle-pattern-replay.json"
           summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
           with summary.open("a", encoding="utf-8") as out:
@@ -47,16 +48,42 @@ jobs:
               else:
                   report = json.loads(report_path.read_text(encoding="utf-8"))
                   out.write("# Frozen candle capture replay (read-only)\n\n")
-                  out.write(f"- Exact capture-joined actual outcomes: **{report['analyzed_actual_outcomes']}**\n")
-                  out.write(f"- Approximate cross-venue signal clusters (10m): **{report['cross_venue_signal_clusters_approx_10m']}**\n\n")
-                  out.write("## Coverage by venue\n\n| Venue | Outcomes | Exact capture | Full 4-frame | Unmatched |\n|---|---:|---:|---:|---:|\n")
-                  for venue, row in report["coverage_by_venue"].items():
-                      out.write(f"| {venue} | {row['outcomes']} | {row['exact_capture_match']} | {row['full_four_frame_replay']} | {row['unmatched']} |\n")
-                  out.write("\n## Pattern presence vs absence\n\n| Venue | Mode | Frame | Pattern | Presence | N | W/L | Net after fees |\n|---|---|---|---|---|---:|---:|---:|\n")
+                  out.write(f"- Actual Paper outcomes in window: **{report['actual_outcomes_total']}**\n")
+                  out.write(f"- Outcomes replayed from exact frozen captures: **{report['analyzed_actual_outcomes']}**\n")
+                  out.write(f"- Approximate cross-venue clusters (10m): **{report['cross_venue_signal_clusters_approx_10m']}** across **{report['outcomes_in_cross_venue_clusters_approx_10m']}** outcome rows\n\n")
+                  out.write("## Actual Paper outcomes and capture coverage by venue\n\n")
+                  out.write("| Venue | Outcomes | W/L | Net after fees | Exact capture | Full 4-frame replay | Unmatched |\n")
+                  out.write("|---|---:|---:|---:|---:|---:|---:|\n")
+                  for venue in ("MAIN", "BYBIT", "OKX"):
+                      totals = report["outcomes_by_venue"][venue]
+                      coverage = report["coverage_by_venue"][venue]
+                      out.write(
+                          f"| {venue} | {totals['positions']} | {totals['wins']}/{totals['losses']} "
+                          f"| {totals['net_pnl_after_fees']} | {coverage['exact_capture_match']} "
+                          f"| {coverage['full_four_frame_replay']} | {coverage['unmatched']} |\n"
+                      )
+                  out.write("\n## 8C presence vs absence (replayed outcomes only)\n\n")
+                  out.write("| Venue | Mode | Frame | Presence | N | W/L | Net after fees |\n")
+                  out.write("|---|---|---|---|---:|---:|---:|\n")
                   for row in report["pattern_presence_vs_absence"]:
                       if row["pattern"] == "8C_SELL_OFF_TO_RECOVERY":
-                          out.write(f"| {row['venue']} | {row['trade_mode']} | {row['timeframe']} | {row['pattern']} | {row['presence']} | {row['positions']} | {row['wins']}/{row['losses']} | {row['net_pnl_after_fees']} |\n")
-                  out.write("\n> Actual Paper PnL is already net of fees. Presence/absence groups overlap across frames; do not sum them as independent samples. No counterfactual execution or PnL was simulated.\n")
+                          out.write(
+                              f"| {row['venue']} | {row['trade_mode']} | {row['timeframe']} "
+                              f"| {row['presence']} | {row['positions']} | {row['wins']}/{row['losses']} "
+                              f"| {row['net_pnl_after_fees']} |\n"
+                          )
+                  if report["cross_venue_cluster_venue_combinations"]:
+                      out.write("\n## Approximate cross-venue cluster composition\n\n")
+                      out.write("| Venues | Clusters |\n|---|---:|\n")
+                      for venues, count in report["cross_venue_cluster_venue_combinations"].items():
+                          out.write(f"| {venues} | {count} |\n")
+                  out.write(
+                      "\n> Actual Paper PnL is net of fees. Candle replay and pattern groups require an exact capture_id join; "
+                      "unmatched venue outcomes remain in actual venue totals but are not assigned patterns. "
+                      "Pattern groups overlap across timeframes and must not be summed. Cross-venue matches are approximate "
+                      "same-symbol/mode entries within 10 minutes and are not independent trades. "
+                      "No counterfactual execution or PnL was simulated.\n"
+                  )
           PY
       - name: Upload full JSON report
         if: always()
