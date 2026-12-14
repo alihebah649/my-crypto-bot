@@ -256,3 +256,59 @@ def test_7c_diagnostic_keeps_legacy_and_candidate_separate_and_reports_actual_pn
     assert candidate_present["positions"] == 1
     assert candidate_present["net_pnl_after_fees"] == 0.75
 
+
+def test_7c_selected_cohorts_report_rolling_progress_toward_50():
+    rows = [
+        {
+            "venue": "MAIN",
+            "trade_mode": "SCALP",
+            "opened_at": 1000,
+            "realized_pnl": 0.4,
+            "symbol": "BTCUSDT",
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": True},
+                "1h": {"candidate_higher_low": False},
+            },
+        },
+        {
+            "venue": "BYBIT",
+            "trade_mode": "SCALP",
+            "opened_at": 3000,
+            "realized_pnl": -0.1,
+            "symbol": "ETHUSDT",
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": True},
+                "1h": {"candidate_higher_low": False},
+            },
+        },
+        {
+            "venue": "OKX",
+            "trade_mode": "SWING",
+            "opened_at": 5000,
+            "realized_pnl": 0.7,
+            "symbol": "SOLUSDT",
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": False},
+                "1h": {"candidate_higher_low": True},
+            },
+        },
+    ]
+
+    result = replay._seven_candle_structure_diagnostic(rows)
+    targets = {row["target_id"]: row for row in result["sample_targets"]}
+
+    scalp = targets["HIGHER_LOW_5M_SCALP"]
+    assert scalp["sample_count"] == 2
+    assert scalp["target_sample_count"] == 50
+    assert scalp["remaining_to_eligibility"] == 48
+    assert scalp["eligible_for_review"] is False
+    assert scalp["actual_pnl_when_present"]["wins"] == 1
+    assert scalp["actual_pnl_when_present"]["losses"] == 1
+    assert scalp["representative_sample_breakdown_by_venue"]["MAIN"]["positions"] == 1
+    assert scalp["representative_sample_breakdown_by_venue"]["BYBIT"]["positions"] == 1
+
+    swing = targets["HIGHER_LOW_1H_SWING"]
+    assert swing["sample_count"] == 1
+    assert swing["remaining_to_eligibility"] == 49
+    assert swing["actual_pnl_when_present"]["net_pnl_after_fees"] == 0.7
+
