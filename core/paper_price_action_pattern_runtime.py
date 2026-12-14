@@ -288,51 +288,98 @@ class PaperPriceActionPatternRuntime:
         *,
         existing_keys: set[str],
     ) -> bool:
-        event_id = str(event.get("event_id") or "").strip()
-        if not event_id:
-            return False
-        identity_key = self._store_identity(event_id)
-        with self._lock:
-            if event_id in self._known_ids:
-                return False
-            self._known_ids.add(event_id)
-        if identity_key in existing_keys:
-            return False
+        return self._persist_new_events((event,), existing_keys=existing_keys) == 1
 
-        try:
-            record = build_pattern_watch(
-                event,
-                venue=self.venue,
-                venue_mode=self.venue_mode,
-                fee_rate_per_side=self.fee_rate_per_side,
-            )
-        except (TypeError, ValueError) as exc:
-            self.logger.warning("[PAPER-PRICE-ACTION] invalid event venue=%s reason=%s", self.venue, exc)
-            return False
-        self.store.upsert(record)
-        if getattr(self.store, "last_error", None):
+    def _persist_new_events(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        existing_keys: set[str],
+    ) -> int:
+        """Persist new event watches in one bounded database upsert batch."""
+        pending: list[tuple[str, dict[str, Any]]] = []
+        for event in events:
+            event_id = str(event.get("event_id") or "").strip()
+            if not event_id:
+                continue
+            identity_key = self._store_identity(event_id)
             with self._lock:
-                self._known_ids.discard(event_id)
-            self.logger.error(
-                "[PAPER-PRICE-ACTION] WATCH persistence failed venue=%s event_id=%s error=%s",
-                self.venue, event_id, self.store.last_error,
-            )
-            return False
+                if event_id in self._known_ids:
+                    continue
+                self._known_ids.add(event_id)
+            if identity_key in existing_keys:
+                continue
+            try:
+                record = build_pattern_watch(
+                    event,
+                    venue=self.venue,
+                    venue_mode=self.venue_mode,
+                    fee_rate_per_side=self.fee_rate_per_side,
+                )
+            except (TypeError, ValueError) as exc:
+                self.logger.warning(
+                    "[PAPER-PRICE-ACTION] invalid event venue=%s reason=%s",
+                    self.venue,
+                    exc,
+                )
+                continue
+            pending.append((event_id, record))
+
+        if not pending:
+            return 0
+
+        batch_writer = getattr(self.store, "upsert_many", None)
+        if callable(batch_writer):
+            persisted = batch_writer([record for _event_id, record in pending])
+            error = getattr(self.store, "last_error", None)
+            if error or int(persisted or 0) != len(pending):
+                reason = error or "BATCH_UPSERT_COUNT_MISMATCH"
+                with self._lock:
+                    for event_id, _record in pending:
+                        self._known_ids.discard(event_id)
+                for event_id, _record in pending:
+                    self.logger.error(
+                        "[PAPER-PRICE-ACTION] WATCH persistence failed venue=%s event_id=%s error=%s",
+                        self.venue,
+                        event_id,
+                        reason,
+                    )
+                return 0
+        else:
+            persisted_rows: list[tuple[str, dict[str, Any]]] = []
+            for event_id, record in pending:
+                self.store.upsert(record)
+                error = getattr(self.store, "last_error", None)
+                if error:
+                    with self._lock:
+                        self._known_ids.discard(event_id)
+                    self.logger.error(
+                        "[PAPER-PRICE-ACTION] WATCH persistence failed venue=%s event_id=%s error=%s",
+                        self.venue,
+                        event_id,
+                        error,
+                    )
+                    continue
+                persisted_rows.append((event_id, record))
+            pending = persisted_rows
+
         with self._lock:
-            if record["record_type"] == "WATCH":
-                self._active[event_id] = record
-            self._detected += 1
-        self.logger.info(
-            "[PAPER-PRICE-ACTION] detected venue=%s symbol=%s timeframe=%s pattern=%s direction=%s state=%s event_id=%s",
-            self.venue,
-            record.get("symbol"),
-            record.get("timeframe"),
-            record.get("pattern"),
-            record.get("direction"),
-            record.get("record_type"),
-            event_id,
-        )
-        return True
+            for event_id, record in pending:
+                if record["record_type"] == "WATCH":
+                    self._active[event_id] = record
+                self._detected += 1
+        for event_id, record in pending:
+            self.logger.info(
+                "[PAPER-PRICE-ACTION] detected venue=%s symbol=%s timeframe=%s pattern=%s direction=%s state=%s event_id=%s",
+                self.venue,
+                record.get("symbol"),
+                record.get("timeframe"),
+                record.get("pattern"),
+                record.get("direction"),
+                record.get("record_type"),
+                event_id,
+            )
+        return len(pending)
 
     def observe(self) -> int:
         """Detect patterns from the existing local stream cache; no network I/O.
@@ -393,10 +440,10 @@ class PaperPriceActionPatternRuntime:
                 self._cycles += 1
             return 0
 
-        detected = 0
-        for event_id in unseen:
-            if self._persist_new_event(candidates[event_id], existing_keys=existing):
-                detected += 1
+        detected = self._persist_new_events(
+            [candidates[event_id] for event_id in unseen],
+            existing_keys=existing,
+        )
         with self._lock:
             self._cycles += 1
         return detected
@@ -412,6 +459,7 @@ class PaperPriceActionPatternRuntime:
             grouped[(str(watch.get("symbol") or "").upper(), str(watch.get("timeframe") or "").lower())].append((event_id, watch))
 
         completed = 0
+        pending_finals: list[tuple[str, str, str, dict[str, Any]]] = []
         for (symbol, timeframe), watches in grouped.items():
             getter = getattr(self.stream, "get_kline_history", None)
             if not callable(getter):
@@ -436,32 +484,60 @@ class PaperPriceActionPatternRuntime:
                 if not changed:
                     continue
                 if str(updated.get("record_type") or "").upper() == "FINAL":
-                    persisted = self.store.upsert(updated)
-                    if getattr(self.store, "last_error", None):
-                        self.logger.error(
-                            "[PAPER-PRICE-ACTION] FINAL persistence failed venue=%s event_id=%s error=%s",
-                            self.venue, event_id, self.store.last_error,
-                        )
-                        continue
-                    with self._lock:
-                        self._active.pop(event_id, None)
-                        self._completed += int(bool(updated.get("sample_eligible")))
-                        self._excluded += int(not bool(updated.get("sample_eligible")))
-                    completed += 1
-                    self.logger.info(
-                        "[PAPER-PRICE-ACTION] FINAL venue=%s symbol=%s timeframe=%s pattern=%s direction=%s status=%s directional_return_after_cost=%s event_id=%s",
-                        self.venue,
-                        symbol,
-                        timeframe,
-                        updated.get("pattern"),
-                        updated.get("direction"),
-                        updated.get("status"),
-                        updated.get("directional_return_after_estimated_cost_percent"),
-                        event_id,
-                    )
+                    pending_finals.append((event_id, symbol, timeframe, updated))
                 else:
                     with self._lock:
                         self._active[event_id] = updated
+
+        if pending_finals:
+            batch_writer = getattr(self.store, "upsert_many", None)
+            if callable(batch_writer):
+                persisted = batch_writer([record for _event_id, _symbol, _timeframe, record in pending_finals])
+                error = getattr(self.store, "last_error", None)
+                if error or int(persisted or 0) != len(pending_finals):
+                    reason = error or "FINAL_BATCH_UPSERT_COUNT_MISMATCH"
+                    for event_id, _symbol, _timeframe, _record in pending_finals:
+                        self.logger.error(
+                            "[PAPER-PRICE-ACTION] FINAL persistence failed venue=%s event_id=%s error=%s",
+                            self.venue,
+                            event_id,
+                            reason,
+                        )
+                    return completed
+            else:
+                successful = []
+                for item in pending_finals:
+                    event_id, _symbol, _timeframe, record = item
+                    self.store.upsert(record)
+                    if getattr(self.store, "last_error", None):
+                        self.logger.error(
+                            "[PAPER-PRICE-ACTION] FINAL persistence failed venue=%s event_id=%s error=%s",
+                            self.venue,
+                            event_id,
+                            self.store.last_error,
+                        )
+                        continue
+                    successful.append(item)
+                pending_finals = successful
+
+            with self._lock:
+                for event_id, _symbol, _timeframe, updated in pending_finals:
+                    self._active.pop(event_id, None)
+                    self._completed += int(bool(updated.get("sample_eligible")))
+                    self._excluded += int(not bool(updated.get("sample_eligible")))
+            for event_id, symbol, timeframe, updated in pending_finals:
+                completed += 1
+                self.logger.info(
+                    "[PAPER-PRICE-ACTION] FINAL venue=%s symbol=%s timeframe=%s pattern=%s direction=%s status=%s directional_return_after_cost=%s event_id=%s",
+                    self.venue,
+                    symbol,
+                    timeframe,
+                    updated.get("pattern"),
+                    updated.get("direction"),
+                    updated.get("status"),
+                    updated.get("directional_return_after_estimated_cost_percent"),
+                    event_id,
+                )
         return completed
 
     def process_cycle(self) -> dict[str, int]:

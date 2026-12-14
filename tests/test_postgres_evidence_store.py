@@ -23,6 +23,7 @@ class _FakeDatabase:
         self.rows = {}
         self.schema_created = False
         self.count_queries = 0
+        self.upsert_queries = 0
 
 
 class _FakeConnection:
@@ -41,12 +42,20 @@ class _FakeConnection:
         if normalized.startswith("CREATE INDEX"):
             return _FakeResult()
         if normalized.startswith("INSERT INTO PAPER_EVIDENCE"):
-            evidence_type, identity_key, payload = params
-            key = (evidence_type, identity_key)
-            if key in self.db.rows and "DO UPDATE" not in normalized:
-                return _FakeResult(rowcount=0)
-            self.db.rows[key] = json.loads(payload)
-            return _FakeResult(rowcount=1)
+            is_upsert = "DO UPDATE" in normalized
+            if is_upsert:
+                self.db.upsert_queries += 1
+            affected = 0
+            if len(params) % 3:
+                raise AssertionError("Paper evidence insert parameters must be triplets")
+            for offset in range(0, len(params), 3):
+                evidence_type, identity_key, payload = params[offset:offset + 3]
+                key = (evidence_type, identity_key)
+                if key in self.db.rows and not is_upsert:
+                    continue
+                self.db.rows[key] = json.loads(payload)
+                affected += 1
+            return _FakeResult(rowcount=affected)
         if normalized.startswith("SELECT COUNT(*)"):
             self.db.count_queries += 1
             evidence_type = params[0]
@@ -477,6 +486,44 @@ def test_upsert_replaces_mutable_state_without_growing_evidence_rows():
         "assets": {"BTCUSDT": 0.01},
     }]
 
+
+
+def test_upsert_many_batches_mutable_records_and_collapses_duplicate_identities():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_LAB_ACCOUNT_STATE_BYBIT",
+        connect_factory=connect,
+    )
+
+    assert store.upsert_many([
+        {"record_id": "account-A", "cash": 1000.0},
+        {"record_id": "account-B", "cash": 500.0},
+    ]) == 2
+    assert db.upsert_queries == 1
+    assert len(db.rows) == 2
+
+    # Existing identities are updated in the same multi-row statement.
+    assert store.upsert_many([
+        {"record_id": "account-A", "cash": 987.5},
+        {"record_id": "account-B", "cash": 490.0},
+    ]) == 2
+    assert db.upsert_queries == 2
+    assert len(db.rows) == 2
+
+    # A repeated key in one batch uses its last payload instead of causing
+    # PostgreSQL's ON CONFLICT DO UPDATE multiple-affect error.
+    assert store.upsert_many([
+        {"record_id": "account-C", "cash": 1.0},
+        {"record_id": "account-C", "cash": 2.0},
+    ]) == 1
+    assert db.upsert_queries == 3
+    assert len(db.rows) == 3
+    assert store.get_by_identity("account-C") == {"record_id": "account-C", "cash": 2.0}
 
 
 def test_read_by_identity_keys_loads_only_matching_capture_payloads(monkeypatch):
