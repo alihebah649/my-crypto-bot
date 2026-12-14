@@ -337,6 +337,57 @@ def _seven_candle_structure_diagnostic(
             **_rollup(group_rows),
         })
 
+    # Explicit rolling progress for the two cohorts selected for further
+    # observation. These are descriptive sample targets, not trade filters.
+    target_specs = (
+        {
+            "target_id": "HIGHER_LOW_5M_SCALP",
+            "timeframe": "5m",
+            "structure": "HIGHER_LOW",
+            "trade_mode": "SCALP",
+        },
+        {
+            "target_id": "HIGHER_LOW_1H_SWING",
+            "timeframe": "1h",
+            "structure": "HIGHER_LOW",
+            "trade_mode": "SWING",
+        },
+    )
+    sample_targets = []
+    for spec in target_specs:
+        matching_present = []
+        matching_absent = []
+        for record in deduplicated:
+            if str(record.get("trade_mode") or "UNKNOWN").upper() != spec["trade_mode"]:
+                continue
+            frame = _mapping(
+                _mapping(record.get("seven_candle_structure_by_timeframe")).get(spec["timeframe"])
+            )
+            if bool(frame.get("candidate_higher_low")):
+                matching_present.append(record)
+            else:
+                matching_absent.append(record)
+        per_venue = {}
+        for venue in VENUES:
+            venue_rows = [
+                record for record in matching_present
+                if str(record.get("venue") or "UNKNOWN").upper() == venue
+            ]
+            per_venue[venue] = _rollup(venue_rows)
+        target_size = 50
+        current_size = len(matching_present)
+        sample_targets.append({
+            **spec,
+            "sample_set": "APPROX_CROSS_VENUE_DEDUP",
+            "sample_count": current_size,
+            "target_sample_count": target_size,
+            "remaining_to_eligibility": max(0, target_size - current_size),
+            "eligible_for_review": current_size >= target_size,
+            "actual_pnl_when_present": _rollup(matching_present),
+            "actual_pnl_when_absent": _rollup(matching_absent),
+            "representative_sample_breakdown_by_venue": per_venue,
+        })
+
     return {
         "method": (
             "Candidate = last two strictly confirmed 3-bar swing lows/highs in each chronological "
@@ -355,6 +406,7 @@ def _seven_candle_structure_diagnostic(
         },
         "legacy_vs_candidate": comparisons,
         "actual_pnl_by_presence": pnl_by_presence,
+        "sample_targets": sample_targets,
     }
 
 def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]]) -> dict[str, Any]:
