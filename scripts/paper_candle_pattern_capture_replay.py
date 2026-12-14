@@ -27,6 +27,11 @@ OUTCOME_TYPES = {
     "PAPER_OUTCOME_BYBIT_HOSTED_LAB": "BYBIT",
     "PAPER_OUTCOME_OKX_HOSTED_LAB": "OKX",
 }
+CAPTURE_TYPES = {
+    "MAIN": "ENTRY_V2_CAPTURE",
+    "BYBIT": "ENTRY_V2_CAPTURE_BYBIT_HOSTED_LAB",
+    "OKX": "ENTRY_V2_CAPTURE_OKX_HOSTED_LAB",
+}
 VENUES = ("MAIN", "BYBIT", "OKX")
 PATTERNS = (
     "8C_SELL_OFF_TO_RECOVERY",
@@ -44,9 +49,19 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 def _capture_id(outcome: Mapping[str, Any]) -> str:
     brain = _mapping(outcome.get("brain"))
+    entry_v2 = _mapping(outcome.get("entry_v2"))
     authority = _mapping(outcome.get("brain_authority"))
+    chain = _mapping(outcome.get("entry_decision_chain"))
+    chain_authority = _mapping(chain.get("brain_authority"))
     shadow = _mapping(_mapping(authority.get("context")).get("entry_v2_shadow"))
-    return str(brain.get("capture_id") or shadow.get("capture_id") or "").strip()
+    return str(
+        brain.get("capture_id")
+        or entry_v2.get("capture_id")
+        or chain_authority.get("capture_id")
+        or authority.get("capture_id")
+        or shadow.get("capture_id")
+        or ""
+    ).strip()
 
 
 def _number(value: Any) -> float | None:
@@ -130,34 +145,84 @@ def _cross_venue_cluster_summary(
     }
 
 
+def _capture_index(
+    captures: list[dict[str, Any]],
+) -> tuple[dict[tuple[str, str], list[dict[str, Any]]],
+           dict[tuple[str, str], list[dict[str, Any]]]]:
+    by_venue_position: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    by_venue_capture_id: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    capture_type_to_venue = {capture_type: venue for venue, capture_type in CAPTURE_TYPES.items()}
+    for capture in captures:
+        venue = capture_type_to_venue.get(str(capture.get("_evidence_type") or ""))
+        if not venue:
+            continue
+        position_id = str(capture.get("position_id") or "").strip()
+        capture_id = str(capture.get("capture_id") or "").strip()
+        if position_id:
+            by_venue_position[(venue, position_id)].append(capture)
+        if capture_id:
+            by_venue_capture_id[(venue, capture_id)].append(capture)
+    return by_venue_position, by_venue_capture_id
+
+
+def _find_capture(
+    outcome: Mapping[str, Any],
+    venue: str,
+    by_venue_position: Mapping[tuple[str, str], list[dict[str, Any]]],
+    by_venue_capture_id: Mapping[tuple[str, str], list[dict[str, Any]]],
+) -> tuple[dict[str, Any] | None, str | None, bool]:
+    """Use a unique exact position_id link for hosted labs, capture_id for MAIN."""
+    if venue in ("BYBIT", "OKX"):
+        position_id = str(outcome.get("position_id") or "").strip()
+        matches = by_venue_position.get((venue, position_id), []) if position_id else []
+        if len(matches) == 1:
+            return matches[0], "POSITION_ID", True
+        if len(matches) > 1:
+            return None, "AMBIGUOUS_POSITION_ID", False
+
+    capture_id = _capture_id(outcome)
+    matches = by_venue_capture_id.get((venue, capture_id), []) if capture_id else []
+    if len(matches) == 1:
+        return matches[0], "CAPTURE_ID", True
+    if len(matches) > 1:
+        return None, "AMBIGUOUS_CAPTURE_ID", False
+    return None, None, False
+
+
 def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]]) -> dict[str, Any]:
-    capture_by_id = {
-        str(row.get("capture_id") or "").strip(): row
-        for row in captures if str(row.get("capture_id") or "").strip()
-    }
     actual_rows: list[dict[str, Any]] = []
     replay_rows: list[dict[str, Any]] = []
     coverage: dict[str, dict[str, int]] = {
-        venue: {"outcomes": 0, "with_capture_id": 0, "exact_capture_match": 0,
-                "full_four_frame_replay": 0, "partial_replay": 0, "unmatched": 0,
-                "malformed_or_missing_windows": 0}
+        venue: {
+            "outcomes": 0,
+            "outcome_capture_id_present": 0,
+            "exact_capture_id_match": 0,
+            "exact_position_id_match": 0,
+            "exact_capture_match": 0,
+            "full_four_frame_replay": 0,
+            "partial_replay": 0,
+            "unmatched": 0,
+            "ambiguous_capture_link": 0,
+            "malformed_or_missing_windows": 0,
+        }
         for venue in VENUES
     }
+    by_venue_position, by_venue_capture_id = _capture_index(captures)
 
     for source in outcomes:
-        venue = OUTCOME_TYPES.get(str(source.get("_evidence_type") or ""), "")
+        venue = OUTCOME_TYPES.get(str(source.get("_evidence_type") or ""))
         if not venue:
             continue
 
         coverage[venue]["outcomes"] += 1
-        capture_id = _capture_id(source)
-        if capture_id:
-            coverage[venue]["with_capture_id"] += 1
+        outcome_capture_id = _capture_id(source)
+        if outcome_capture_id:
+            coverage[venue]["outcome_capture_id_present"] += 1
 
         actual = {
             "venue": venue,
             "position_id": str(source.get("position_id") or ""),
-            "capture_id": capture_id or None,
+            "capture_id": outcome_capture_id or None,
             "symbol": str(source.get("symbol") or "UNKNOWN").upper(),
             "trade_mode": str(source.get("trade_mode") or "UNKNOWN").upper(),
             "opened_at": _number(source.get("opened_at")),
@@ -166,12 +231,23 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
         }
         actual_rows.append(actual)
 
-        capture = capture_by_id.get(capture_id) if capture_id else None
-        if capture is None:
-            coverage[venue]["unmatched"] += 1
+        capture, link_method, exact_link = _find_capture(
+            source, venue, by_venue_position, by_venue_capture_id
+        )
+        if not exact_link or capture is None:
+            if link_method and link_method.startswith("AMBIGUOUS_"):
+                coverage[venue]["ambiguous_capture_link"] += 1
+            else:
+                coverage[venue]["unmatched"] += 1
             continue
 
         coverage[venue]["exact_capture_match"] += 1
+        if link_method == "CAPTURE_ID":
+            coverage[venue]["exact_capture_id_match"] += 1
+        elif link_method == "POSITION_ID":
+            coverage[venue]["exact_position_id_match"] += 1
+
+        capture_id = str(capture.get("capture_id") or outcome_capture_id or "").strip()
         windows = _mapping(capture.get("closed_candle_windows"))
         analyzed_frames: dict[str, dict[str, Any]] = {}
         for timeframe in PROJECT_TIMEFRAMES:
@@ -193,7 +269,8 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
 
         replay_rows.append({
             **actual,
-            "capture_id": capture_id,
+            "capture_id": capture_id or None,
+            "capture_link_method": link_method,
             "patterns_by_timeframe": {
                 timeframe: sorted(set(frame.get("patterns") or []))
                 for timeframe, frame in analyzed_frames.items()
@@ -232,9 +309,9 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
     cross_venue = _cross_venue_cluster_summary(actual_rows)
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "source": "Neon paper_evidence; exact ENTRY_V2_CAPTURE.capture_id joins for candle replay",
+        "source": "Neon paper_evidence; exact capture_id / hosted-lab position_id joins for candle replay",
         "window_days": 30,
         "coverage_by_venue": coverage,
         "actual_outcomes_total": len(actual_rows),
@@ -248,12 +325,14 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
         "replayed_trade_rows": replay_rows,
         "interpretation": (
             "outcomes_by_venue includes every actual Paper outcome in the query window, "
-            "whether or not a frozen capture exists. replayed_outcomes_by_venue and pattern "
-            "groups include only outcomes with a usable exact capture_id join. Pattern groups "
-            "overlap across timeframes and are not independent samples. PAPER_OUTCOME "
+            "whether or not a frozen capture exists. Main outcomes are linked by exact capture_id; "
+            "hosted-lab outcomes are linked by exact venue-scoped position_id to the capture row "
+            "written when that Paper position opened. Only unique exact links are accepted; ambiguous "
+            "links are excluded. Pattern groups include only outcomes with usable frozen windows. "
+            "Pattern groups overlap across timeframes and are not independent samples. PAPER_OUTCOME "
             "realized_pnl is actual Paper net PnL after fees. No alternate entry, fill, exit, "
-            "or counterfactual PnL is simulated. Cross-venue groups are approximate "
-            "same-symbol/mode matches within 10 minutes and require at least two venues."
+            "or counterfactual PnL is simulated. Cross-venue groups are approximate same-symbol/mode "
+            "matches within 10 minutes and require at least two venues."
         ),
         "safety": "READ_ONLY; no exchange calls, database writes, strategy changes, or order execution",
     }
@@ -280,30 +359,51 @@ def load_evidence(database_url: str, days: int = 30) -> tuple[list[dict[str, Any
         ).fetchall()
 
         outcomes: list[dict[str, Any]] = []
-        capture_ids: set[str] = set()
+        capture_ids: dict[str, set[str]] = {venue: set() for venue in VENUES}
+        position_ids: dict[str, set[str]] = {venue: set() for venue in VENUES}
         for row in rows:
-            payload = dict(row["payload"])
-            payload["_evidence_type"] = row["evidence_type"]
+            payload = PostgresEvidenceStore._restore_storage_record(dict(row["payload"]))
+            evidence_type = str(row["evidence_type"])
+            payload["_evidence_type"] = evidence_type
             outcomes.append(payload)
+            venue = OUTCOME_TYPES.get(evidence_type)
+            if not venue:
+                continue
             capture_id = _capture_id(payload)
             if capture_id:
-                capture_ids.add(capture_id)
+                capture_ids[venue].add(capture_id)
+            position_id = str(payload.get("position_id") or "").strip()
+            if position_id and venue in ("BYBIT", "OKX"):
+                position_ids[venue].add(position_id)
+
+        capture_rows = conn.execute(
+            """
+            SELECT evidence_type, payload
+            FROM paper_evidence
+            WHERE recorded_at >= NOW() - (%s * INTERVAL '1 day')
+              AND (
+                    (evidence_type = 'ENTRY_V2_CAPTURE'
+                     AND payload->>'capture_id' = ANY(%s))
+                 OR (evidence_type = 'ENTRY_V2_CAPTURE_BYBIT_HOSTED_LAB'
+                     AND payload->>'position_id' = ANY(%s))
+                 OR (evidence_type = 'ENTRY_V2_CAPTURE_OKX_HOSTED_LAB'
+                     AND payload->>'position_id' = ANY(%s))
+              )
+            """,
+            (
+                int(days),
+                sorted(capture_ids["MAIN"]),
+                sorted(position_ids["BYBIT"]),
+                sorted(position_ids["OKX"]),
+            ),
+        ).fetchall()
 
         captures: list[dict[str, Any]] = []
-        if capture_ids:
-            capture_rows = conn.execute(
-                """
-                SELECT payload
-                FROM paper_evidence
-                WHERE evidence_type = 'ENTRY_V2_CAPTURE'
-                  AND payload->>'capture_id' = ANY(%s)
-                """,
-                (sorted(capture_ids),),
-            ).fetchall()
-            captures = [
-                PostgresEvidenceStore._restore_storage_record(dict(row["payload"]))
-                for row in capture_rows
-            ]
+        for row in capture_rows:
+            payload = PostgresEvidenceStore._restore_storage_record(dict(row["payload"]))
+            payload["_evidence_type"] = row["evidence_type"]
+            captures.append(payload)
+
     return outcomes, captures
 
 
