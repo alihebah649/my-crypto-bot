@@ -1,16 +1,16 @@
-from scripts.paper_candle_pattern_capture_replay import (
-    _capture_id,
-    _cross_venue_cluster_summary,
-    build_report,
-)
+from scripts import paper_candle_pattern_capture_replay as replay
 
 
-def test_capture_id_uses_actual_brain_capture_reference():
-    assert _capture_id({"brain": {"capture_id": "cap-1"}}) == "cap-1"
-    assert _capture_id({
+def test_capture_id_accepts_all_exact_outcome_locations():
+    assert replay._capture_id({"brain": {"capture_id": "cap-1"}}) == "cap-1"
+    assert replay._capture_id({"entry_v2": {"capture_id": "cap-2"}}) == "cap-2"
+    assert replay._capture_id({
         "brain": {},
-        "brain_authority": {"context": {"entry_v2_shadow": {"capture_id": "cap-2"}}},
-    }) == "cap-2"
+        "brain_authority": {"context": {"entry_v2_shadow": {"capture_id": "cap-3"}}},
+    }) == "cap-3"
+    assert replay._capture_id({
+        "entry_decision_chain": {"brain_authority": {"capture_id": "cap-4"}},
+    }) == "cap-4"
 
 
 def test_cross_venue_cluster_summary_counts_only_distinct_venue_groups():
@@ -22,7 +22,7 @@ def test_cross_venue_cluster_summary_counts_only_distinct_venue_groups():
         {"symbol": "BTCUSDT", "trade_mode": "SCALP", "opened_at": 1100, "venue": "BYBIT"},
         {"symbol": "BTCUSDT", "trade_mode": "SWING", "opened_at": 1800, "venue": "OKX"},
     ]
-    assert _cross_venue_cluster_summary(rows) == {
+    assert replay._cross_venue_cluster_summary(rows) == {
         "clusters": 1,
         "outcomes": 3,
         "venue_combinations": {"MAIN+OKX": 1},
@@ -63,7 +63,7 @@ def test_unmatched_lab_outcomes_remain_in_actual_venue_rollups():
         },
     ]
 
-    report = build_report(outcomes, [])
+    report = replay.build_report(outcomes, [])
 
     assert report["actual_outcomes_total"] == 3
     assert report["outcomes_by_venue"]["MAIN"]["positions"] == 1
@@ -77,8 +77,78 @@ def test_unmatched_lab_outcomes_remain_in_actual_venue_rollups():
     assert report["cross_venue_cluster_venue_combinations"] == {"BYBIT+MAIN": 1}
 
 
+def test_hosted_lab_capture_joins_exactly_by_position_id(monkeypatch):
+    monkeypatch.setattr(
+        replay,
+        "analyze_multi_candle_context",
+        lambda candles: {"patterns": ["8C_SELL_OFF_TO_RECOVERY"], "bias": "BULLISH"},
+    )
+    outcomes = [{
+        "_evidence_type": "PAPER_OUTCOME_BYBIT_HOSTED_LAB",
+        "position_id": "POS-BYBIT-1",
+        "symbol": "BTCUSDT",
+        "trade_mode": "SWING",
+        "opened_at": 1000,
+        "realized_pnl": 0.75,
+        "close_reason": "TRAILING_STOP",
+        "brain": {"capture_id": None},
+        "entry_v2": {"capture_id": None},
+    }]
+    captures = [{
+        "_evidence_type": "ENTRY_V2_CAPTURE_BYBIT_HOSTED_LAB",
+        "position_id": "POS-BYBIT-1",
+        "capture_id": "capture-bybit-1",
+        "closed_candle_windows": {
+            timeframe: [{} for _ in range(8)]
+            for timeframe in replay.PROJECT_TIMEFRAMES
+        },
+    }]
+
+    report = replay.build_report(outcomes, captures)
+
+    assert report["coverage_by_venue"]["BYBIT"]["exact_position_id_match"] == 1
+    assert report["coverage_by_venue"]["BYBIT"]["full_four_frame_replay"] == 1
+    assert report["coverage_by_venue"]["BYBIT"]["unmatched"] == 0
+    assert report["replayed_outcomes_by_venue"]["BYBIT"]["positions"] == 1
+    assert report["replayed_trade_rows"][0]["capture_id"] == "capture-bybit-1"
+    assert report["replayed_trade_rows"][0]["capture_link_method"] == "POSITION_ID"
+    assert {
+        row["timeframe"]: row["presence"]
+        for row in report["pattern_presence_vs_absence"]
+        if row["pattern"] == "8C_SELL_OFF_TO_RECOVERY"
+    } == {timeframe: "PRESENT" for timeframe in replay.PROJECT_TIMEFRAMES}
+
+
+def test_ambiguous_position_id_capture_is_not_replayed():
+    outcome = {
+        "_evidence_type": "PAPER_OUTCOME_OKX_HOSTED_LAB",
+        "position_id": "POS-OKX-DUP",
+        "symbol": "ETHUSDT",
+        "trade_mode": "SCALP",
+        "opened_at": 1000,
+        "realized_pnl": -0.4,
+        "close_reason": "STOP_LOSS",
+    }
+    windows = {timeframe: [{} for _ in range(8)] for timeframe in replay.PROJECT_TIMEFRAMES}
+    captures = [
+        {
+            "_evidence_type": "ENTRY_V2_CAPTURE_OKX_HOSTED_LAB",
+            "position_id": "POS-OKX-DUP",
+            "capture_id": f"capture-{index}",
+            "closed_candle_windows": windows,
+        }
+        for index in range(2)
+    ]
+
+    report = replay.build_report([outcome], captures)
+
+    assert report["coverage_by_venue"]["OKX"]["ambiguous_capture_link"] == 1
+    assert report["replayed_outcomes_by_venue"]["OKX"]["positions"] == 0
+    assert report["outcomes_by_venue"]["OKX"]["positions"] == 1
+
+
 def test_empty_report_is_read_only_and_has_all_venue_buckets():
-    report = build_report([], [])
+    report = replay.build_report([], [])
     assert report["actual_outcomes_total"] == 0
     assert report["analyzed_actual_outcomes"] == 0
     assert set(report["coverage_by_venue"]) == {"MAIN", "BYBIT", "OKX"}
