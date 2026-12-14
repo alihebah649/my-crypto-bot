@@ -235,6 +235,41 @@ def test_runtime_capture_separates_dual_lane_candidates_and_position_identity():
 
 
 
+def test_capture_cycle_uses_cached_persistent_count_for_diagnostics(tmp_path):
+    class Legacy:
+        latest_scores = {}
+
+        def fetch_strategy_data(self):
+            return ({}, {}, {})
+
+    class Runtime:
+        def __init__(self):
+            self.persistence_dir = str(tmp_path)
+            self.last_entry_diagnostics = {}
+
+    class CaptureStore:
+        last_error = None
+
+        def cached_count(self):
+            return 27
+
+        def count(self):
+            raise AssertionError("market-cycle diagnostics must not issue count()")
+
+    bridge = install(
+        legacy=Legacy(),
+        runtime=Runtime(),
+        mtf_candles={},
+        trading_symbols=[],
+        capture_store=CaptureStore(),
+    )
+
+    bridge.legacy.fetch_strategy_data()
+    summary = bridge.capture_cycle()
+
+    assert summary["persistent_total_records"] == 27
+
+
 def test_capture_cycle_skips_expensive_historical_analysis(tmp_path, monkeypatch):
     class Legacy:
         latest_scores = {}
