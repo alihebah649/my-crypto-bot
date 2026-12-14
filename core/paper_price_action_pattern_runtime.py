@@ -557,7 +557,21 @@ class PaperPriceActionPatternRuntime:
 
                 last_scanned_time = previous_time
                 interval_ms = _INTERVAL_MS[timeframe]
+                # Determine the latest contiguous candle segment for every
+                # prefix, including gaps already present in the local cache.
+                # Otherwise the first scan after startup could bridge an old
+                # gap even though no new gap occurred after the saved cursor.
+                segment_starts: list[int] = []
                 segment_start_index = 0
+                for row_index, row in enumerate(rows):
+                    if (
+                        row_index > 0
+                        and int(row["open_time"]) - int(rows[row_index - 1]["open_time"])
+                        > int(interval_ms * 1.5)
+                    ):
+                        segment_start_index = row_index
+                    segment_starts.append(segment_start_index)
+
                 for index in scan_indexes:
                     candle_time = int(rows[index]["open_time"])
                     if (
@@ -565,7 +579,6 @@ class PaperPriceActionPatternRuntime:
                         and candle_time - last_scanned_time > int(interval_ms * 1.5)
                     ):
                         self._scan_gaps += 1
-                        segment_start_index = index
                         self.logger.warning(
                             "[PAPER-PRICE-ACTION-SCAN-GAP] venue=%s symbol=%s timeframe=%s previous_open_time_ms=%d next_open_time_ms=%d; restarting pattern context after gap",
                             self.venue,
@@ -575,7 +588,7 @@ class PaperPriceActionPatternRuntime:
                             candle_time,
                         )
                     analysis = analyze_price_action_patterns(
-                        rows[segment_start_index: index + 1],
+                        rows[segment_starts[index]: index + 1],
                         symbol=symbol,
                         timeframe=timeframe,
                     )
