@@ -495,7 +495,7 @@ class PaperPriceActionPatternRuntime:
             self.venue,
             len(pending),
             sum(1 for row in pending.values() if row.get("record_type") in {"WATCH", "STRUCTURE", "FINAL"}),
-            sum(1 for row in pending.values() if row.get("record_type") == "CURSOR"),
+            sum(1 for row in pending.values() if row.get("record_type") == "CURSOR_STATE"),
             self.PERSIST_INTERVAL_SECONDS,
         )
         return True
