@@ -23,6 +23,8 @@ Credentials, environment variables, market-data caches, and source files are nev
 3. Keep the Access Key ID and Secret Access Key private. Do not commit them or paste them into chat.
 4. Copy the Cloudflare Account ID and bucket name.
 
+R2 encrypts stored objects at rest automatically and the S3 client uploads over HTTPS. This implementation does not add separate client-side encryption; the bucket-scoped token must therefore remain private and limited to this bot's backup bucket.
+
 R2 Standard currently includes 10 GB-month storage, 1 million Class A requests and 10 million Class B requests per month. Egress is free. Usage above the allowance is billed, so the worker also keeps a project-prefix budget below the free storage allowance and retains only two complete snapshots per service.
 
 ## Render environment variables
