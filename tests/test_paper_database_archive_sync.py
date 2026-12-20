@@ -82,3 +82,27 @@ def test_worker_refuses_missing_stable_source_identity(monkeypatch):
         source_id="",
     )
     assert worker is None
+
+
+def test_bootstrap_venue_filter_keeps_each_exchange_in_its_own_database():
+    from core.paper_database_archive_bootstrap import _venue_filter
+
+    okx_sql, okx_params = _venue_filter("OKX")
+    bybit_sql, bybit_params = _venue_filter("BYBIT")
+    main_sql, main_params = _venue_filter("MAIN")
+
+    assert "evidence_type ~*" in okx_sql
+    assert okx_params == (r"(^|_)OKX(_|$)",)
+    assert bybit_params == (r"(^|_)BYBIT(_|$)",)
+    assert "NOT (" in main_sql
+    assert main_params == (
+        r"(^|_)OKX(_|$)",
+        r"(^|_)BYBIT(_|$)",
+    )
+
+
+def test_bootstrap_rejects_unknown_venue():
+    from core.paper_database_archive_bootstrap import _venue_filter
+
+    with pytest.raises(ValueError, match="venue must be"):
+        _venue_filter("BINANCE")
