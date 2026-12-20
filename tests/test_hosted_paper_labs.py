@@ -184,6 +184,44 @@ def _runner(database, telegram_notifier=None):
 
 
 
+def test_state_snapshots_use_aligned_fifteen_minute_slots_but_force_is_immediate(monkeypatch):
+    now = [18_001.0]
+    monkeypatch.setattr("core.hosted_paper_labs.time.time", lambda: now[0])
+    database = FakeDatabase()
+    runner = _runner(database)
+    try:
+        lab = runner.labs["BYBIT"]
+        saved_at = []
+        monkeypatch.setattr(
+            lab.state,
+            "save",
+            lambda _adapter, _repository: saved_at.append(now[0]) or True,
+        )
+
+        lab._save_state()
+        assert saved_at == []
+
+        now[0] = 18_899.0
+        lab._save_state()
+        assert saved_at == []
+
+        now[0] = 18_900.0
+        lab._save_state()
+        assert saved_at == [18_900.0]
+
+        # A material Paper transition bypasses the periodic checkpoint window.
+        lab._save_state(force=True)
+        assert saved_at == [18_900.0, 18_900.0]
+        lab._save_state()
+        assert saved_at == [18_900.0, 18_900.0]
+
+        now[0] = 19_800.0
+        lab._save_state()
+        assert saved_at == [18_900.0, 18_900.0, 19_800.0]
+    finally:
+        runner.close()
+
+
 def test_required_existing_state_disables_lab_instead_of_creating_empty_account(monkeypatch):
     monkeypatch.setenv("PAPER_HOSTED_LAB_REQUIRE_EXISTING_STATE", "1")
     database = FakeDatabase()
