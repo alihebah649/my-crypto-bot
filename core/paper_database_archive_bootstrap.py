@@ -301,9 +301,9 @@ def bootstrap_render_database_from_archive(
             )
 
         archive = _connect(archive_url, connect_factory)
+        _target_schema(archive)
         with archive.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        _target_schema(archive)
 
         evidence_rows = _copy_evidence(
             archive, local, normalized_venue, limit
