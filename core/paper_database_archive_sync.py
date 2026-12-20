@@ -278,10 +278,7 @@ def _sync_position_history(
     if not _source_table_exists(source, "paper_position_history"):
         return 0
     cursor_state = _read_cursor(archive, source_id, "paper_position_history")
-    last_timestamp, last_key, last_position = (
-        (cursor_state[0], str(cursor_state[2]), str(cursor_state[3]))
-        if cursor_state else ("-infinity", "", "")
-    )
+    last_timestamp = cursor_state[0] if cursor_state else "-infinity"
     total = 0
     with source.cursor(name=f"paper_position_history_{threading.get_ident()}") as reader:
         reader.itersize = batch_size
@@ -387,7 +384,10 @@ def sync_render_database_to_archive(
         archive = _connect(archive_url, connect_factory)
         with source.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        _target_schema(archive)
+        # The archive schema is provisioned once, not re-created on every
+        # low-frequency sync cycle. This avoids repeat catalog DDL on Neon.
+        if not _source_table_exists(archive, "paper_archive_sync_cursor"):
+            _target_schema(archive)
         counts: dict[str, int] = {}
         counts["paper_evidence"] = _sync_evidence(source, archive, source_key, limit)
         counts["paper_runtime_state"] = _sync_runtime_state(source, archive)
