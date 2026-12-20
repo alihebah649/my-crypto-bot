@@ -323,6 +323,8 @@ def bootstrap_render_database_from_archive(
             runtime_rows, history_rows = _copy_main_runtime_state(
                 archive, local, normalized_state_key, limit
             )
+        # End the read-only Neon snapshot before writing its archive cursors.
+        archive.commit()
         # Seed the destination-side watermarks with the rows just bootstrapped.
         # The first online archive pass then transfers only post-bootstrap changes.
         from core.paper_database_archive_sync import _write_cursor
@@ -377,7 +379,7 @@ def bootstrap_render_database_from_archive(
             "runtime_rows": runtime_rows,
             "history_rows": history_rows,
         }
-    except Exception:
+    except Exception as exc:
         if archive is not None:
             try:
                 archive.rollback()
