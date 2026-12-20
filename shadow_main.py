@@ -11,6 +11,26 @@ from copy import deepcopy
 from pathlib import Path
 from flask import request as _flask_request
 
+from core.postgres_evidence_store import database_url_from_env
+from core.paper_database_archive_bootstrap import (
+    bootstrap_from_environment as _bootstrap_paper_archive_database,
+)
+from core.paper_database_archive_sync import start_paper_archive_sync_worker
+
+# An opt-in, resumable first-start migration copies the existing Neon account,
+# open positions and venue-scoped evidence into the new local Render database.
+# It runs before the legacy runtime is imported so no empty-account bootstrap
+# can occur ahead of the migration.
+try:
+    _bootstrap_paper_archive_database("MAIN")
+except Exception as exc:
+    print(
+        "[PAPER-ARCHIVE-BOOTSTRAP] blocked MAIN startup "
+        f"error={type(exc).__name__}: {exc}",
+        flush=True,
+    )
+    raise
+
 # Explicitly load the existing process-wide Binance instrumentation before the
 # legacy entrypoint is executed. Render starts this file directly with
 # `python shadow_main.py`, so relying only on automatic sitecustomize discovery
@@ -4537,6 +4557,11 @@ def _paper_engine_thread_watchdog() -> None:
 
 
 if __name__ == "__main__":
+    _paper_archive_sync_thread = start_paper_archive_sync_worker(
+        source_url=database_url_from_env(),
+        source_id=os.getenv("RENDER_SERVICE_ID", ""),
+        logger=_legacy.logger,
+    )
     _start_linked_entry_outcome_forensics()
     threading.Thread(target=_legacy._daily_report_loop, daemon=True, name="paper-daily-report").start()
     # Each independent venue_paper_bot service sends its own daily close report.
