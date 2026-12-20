@@ -289,10 +289,12 @@ def _sync_position_history(
             """
             SELECT state_key, position_id, payload, updated_at
             FROM paper_position_history
-            WHERE (updated_at, state_key, position_id) > (%s, %s, %s)
+            -- Re-read a short overlap window to avoid losing rows that share
+            -- PostgreSQL transaction timestamps but have lexically lower IDs.
+            WHERE updated_at >= %s - INTERVAL '5 minutes'
             ORDER BY updated_at, state_key, position_id
             """,
-            (last_timestamp, last_key, last_position),
+            (last_timestamp,),
         )
         while True:
             rows = reader.fetchmany(batch_size)
