@@ -683,15 +683,47 @@ def restore_latest_r2_backup(
     manifests = _manifest_candidates(client, config["bucket"], service_prefix)
     if not manifests:
         raise RuntimeError("NO_COMPLETE_R2_BACKUP_FOUND")
-    _modified, manifest_key = manifests[0]
-    manifest = _download_json(client, config["bucket"], manifest_key)
-    if (
-        manifest.get("format_version") != FORMAT_VERSION
-        or manifest.get("source_id") != service_id
-        or manifest.get("venue") != venue_name
-        or manifest.get("status") != "COMPLETE"
-    ):
-        raise RuntimeError("R2_BACKUP_MANIFEST_INVALID")
+    manifest = None
+    manifest_key = ""
+    last_candidate_error = "R2_BACKUP_MANIFEST_INVALID"
+    for _modified, candidate_key in manifests:
+        try:
+            candidate = _download_json(client, config["bucket"], candidate_key)
+            if (
+                candidate.get("format_version") != FORMAT_VERSION
+                or candidate.get("source_id") != service_id
+                or candidate.get("venue") != venue_name
+                or candidate.get("status") != "COMPLETE"
+            ):
+                raise RuntimeError("R2_BACKUP_MANIFEST_INVALID")
+            candidate_items = candidate.get("tables", [])
+            if not isinstance(candidate_items, list) or not any(
+                isinstance(item, dict) and item.get("table") == "paper_evidence"
+                for item in candidate_items
+            ):
+                raise RuntimeError("R2_BACKUP_MANIFEST_HAS_NO_EVIDENCE_TABLE")
+            for item in candidate_items:
+                if not isinstance(item, dict):
+                    raise RuntimeError("R2_BACKUP_TABLE_MANIFEST_INVALID")
+                table = str(item.get("table") or "")
+                key = str(item.get("object_key") or "")
+                if table not in TABLE_SPECS or not key.startswith(service_prefix):
+                    raise RuntimeError("R2_BACKUP_TABLE_REFERENCE_INVALID")
+                _verify_object(
+                    client,
+                    config["bucket"],
+                    key,
+                    str(item.get("sha256") or ""),
+                    int(item.get("compressed_bytes") or 0),
+                )
+            manifest = candidate
+            manifest_key = candidate_key
+            break
+        except Exception as exc:
+            last_candidate_error = type(exc).__name__
+            continue
+    if manifest is None:
+        raise RuntimeError(f"NO_VERIFIED_R2_BACKUP_FOUND:{last_candidate_error}")
 
     local = None
     try:
@@ -747,28 +779,6 @@ def restore_latest_r2_backup(
             local.commit()
 
         table_items = manifest.get("tables", [])
-        if not isinstance(table_items, list) or not any(
-            isinstance(item, dict) and item.get("table") == "paper_evidence"
-            for item in table_items
-        ):
-            raise RuntimeError("R2_BACKUP_MANIFEST_HAS_NO_EVIDENCE_TABLE")
-        # Validate every object before mutating the destination. A damaged
-        # latest snapshot must not leave a half-restored database.
-        for item in table_items:
-            if not isinstance(item, dict):
-                raise RuntimeError("R2_BACKUP_TABLE_MANIFEST_INVALID")
-            table = str(item.get("table") or "")
-            key = str(item.get("object_key") or "")
-            if table not in TABLE_SPECS or not key.startswith(service_prefix):
-                raise RuntimeError("R2_BACKUP_TABLE_REFERENCE_INVALID")
-            _verify_object(
-                client,
-                config["bucket"],
-                key,
-                str(item.get("sha256") or ""),
-                int(item.get("compressed_bytes") or 0),
-            )
-
         expected_counts: dict[str, int] = {}
         for item in table_items:
             if not isinstance(item, dict):
