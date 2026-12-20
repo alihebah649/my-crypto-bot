@@ -6,6 +6,7 @@ import threading
 from typing import Any, Callable
 
 from core.paper_database_archive_sync import _connect, _same_database, _target_schema
+from core.postgres_evidence_store import safe_database_error
 
 
 def _venue_filter(venue: str) -> tuple[str, tuple[Any, ...]]:
@@ -378,7 +379,9 @@ def bootstrap_render_database_from_archive(
                 local.rollback()
             except Exception:
                 pass
-        raise
+        raise RuntimeError(
+            f"Paper archive bootstrap failed: {safe_database_error(exc)}"
+        ) from None
     finally:
         for connection in (archive, local):
             if connection is not None:
