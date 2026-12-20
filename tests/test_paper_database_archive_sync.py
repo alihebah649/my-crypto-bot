@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from core.paper_database_archive_sync import (
+    _json_text,
     _same_database,
     archive_database_url_from_env,
     archive_sync_interval_seconds,
@@ -106,3 +109,15 @@ def test_bootstrap_rejects_unknown_venue():
 
     with pytest.raises(ValueError, match="venue must be"):
         _venue_filter("BINANCE")
+
+
+def test_jsonb_payloads_are_serialized_explicitly():
+    assert json.loads(_json_text({"cash": 1000.0, "positions": []})) == {
+        "cash": 1000.0,
+        "positions": [],
+    }
+
+
+def test_jsonb_payload_serializer_rejects_non_finite_values():
+    with pytest.raises(ValueError):
+        _json_text({"cash": float("nan")})
