@@ -7,6 +7,7 @@ strategy, risk, execution, or Trade Manager decision path.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import logging
 import os
 import threading
@@ -63,6 +64,20 @@ def _database_identity(dsn: str) -> tuple[str, str, str, str]:
 def _same_database(source_url: str, archive_url: str) -> bool:
     return bool(source_url and archive_url) and (
         _database_identity(source_url) == _database_identity(archive_url)
+    )
+
+
+def _json_text(value: Any) -> str:
+    """Serialize decoded JSONB values for an explicit PostgreSQL ::jsonb cast."""
+    if isinstance(value, str):
+        # JSONB drivers may return either decoded objects or raw JSON text.
+        json.loads(value)
+        return value
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
     )
 
 
@@ -220,13 +235,13 @@ def _sync_evidence(
                     """
                     INSERT INTO paper_evidence
                         (evidence_type, identity_key, recorded_at, payload)
-                    VALUES (%s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s::jsonb)
                     ON CONFLICT (evidence_type, identity_key) DO UPDATE SET
                         recorded_at = EXCLUDED.recorded_at,
                         payload = EXCLUDED.payload
                     WHERE EXCLUDED.recorded_at > paper_evidence.recorded_at
                     """,
-                    [(row[1], row[2], row[3], row[4]) for row in rows],
+                    [(row[1], row[2], row[3], _json_text(row[4])) for row in rows],
                 )
                 last = rows[-1]
                 _write_cursor(
@@ -256,14 +271,17 @@ def _sync_runtime_state(source: Any, archive: Any) -> int:
             """
             INSERT INTO paper_runtime_state
                 (state_key, schema_version, payload, updated_at)
-            VALUES (%s, %s, %s, %s)
+            VALUES (%s, %s, %s::jsonb, %s)
             ON CONFLICT (state_key) DO UPDATE SET
                 schema_version = EXCLUDED.schema_version,
                 payload = EXCLUDED.payload,
                 updated_at = EXCLUDED.updated_at
             WHERE EXCLUDED.updated_at > paper_runtime_state.updated_at
             """,
-            rows,
+            [
+                (row[0], row[1], _json_text(row[2]), row[3])
+                for row in rows
+            ],
         )
     archive.commit()
     return len(rows)
@@ -302,13 +320,13 @@ def _sync_position_history(
                     """
                     INSERT INTO paper_position_history
                         (state_key, position_id, payload, updated_at)
-                    VALUES (%s, %s, %s, %s)
+                    VALUES (%s, %s, %s::jsonb, %s)
                     ON CONFLICT (state_key, position_id) DO UPDATE SET
                         payload = EXCLUDED.payload,
                         updated_at = EXCLUDED.updated_at
                     WHERE EXCLUDED.updated_at > paper_position_history.updated_at
                     """,
-                    [(row[0], row[1], row[2], row[3]) for row in rows],
+                    [(row[0], row[1], _json_text(row[2]), row[3]) for row in rows],
                 )
                 last = rows[-1]
                 _write_cursor(
