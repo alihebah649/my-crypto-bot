@@ -329,40 +329,34 @@ def _sync_history_manifests(source: Any, archive: Any) -> int:
     with source.cursor() as reader:
         reader.execute(
             """
-            SELECT state_key, complete
+            SELECT state_key, complete, record_count
             FROM paper_position_history_meta
             """
         )
         rows = reader.fetchall()
     if not rows:
         return 0
+    # A fully bootstrapped local history archive is authoritative for this
+    # state_key, so its manifest count is already the total count to preserve
+    # in Neon. Avoid a repeated full COUNT(*) scan of Neon on every sync.
     with archive.cursor() as writer:
-        for state_key, complete in rows:
-            writer.execute(
-                """
-                SELECT COUNT(*)
-                FROM paper_position_history
-                WHERE state_key = %s
-                """,
-                (state_key,),
-            )
-            count_row = writer.fetchone()
-            actual_count = int(count_row[0]) if count_row else 0
-            writer.execute(
-                """
-                INSERT INTO paper_position_history_meta
-                    (state_key, complete, record_count, updated_at)
-                VALUES (%s, %s, %s, NOW())
-                ON CONFLICT (state_key) DO UPDATE SET
-                    complete = paper_position_history_meta.complete OR EXCLUDED.complete,
-                    record_count = EXCLUDED.record_count,
-                    updated_at = NOW()
-                """,
-                (state_key, bool(complete), actual_count),
-            )
+        writer.executemany(
+            """
+            INSERT INTO paper_position_history_meta
+                (state_key, complete, record_count, updated_at)
+            VALUES (%s, %s, %s, NOW())
+            ON CONFLICT (state_key) DO UPDATE SET
+                complete = paper_position_history_meta.complete OR EXCLUDED.complete,
+                record_count = GREATEST(
+                    paper_position_history_meta.record_count,
+                    EXCLUDED.record_count
+                ),
+                updated_at = NOW()
+            """,
+            [(key, bool(complete), int(count)) for key, complete, count in rows],
+        )
     archive.commit()
     return len(rows)
-
 
 def sync_render_database_to_archive(
     source_url: str,
