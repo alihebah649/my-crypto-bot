@@ -149,6 +149,42 @@ def first_bar_open():
     return (int(ts * 1000) // 300000 + 1) * 300000
 
 
+def test_intermediate_checkpoints_wait_for_aligned_fifteen_minute_slot():
+    now = [18_001.0]
+    coordinator = PaperStructuralStopComparisonCoordinator(clock=lambda: now[0])
+    opened = position("BYBIT-CADENCE", "BYBIT")
+    store = FakeStore()
+    coordinator.add_context(
+        context_key="BYBIT",
+        venue="BYBIT",
+        venue_mode="BYBIT_HOSTED_PAPER_LAB",
+        repository=FakeRepository(opened),
+        stream=FakeStream([
+            bar(first_bar_open(), high=101.0, low=99.0, close=100.5)
+        ]),
+        runtime=FakeRuntime(),
+        evidence_store=store,
+    )
+    coordinator.register_start("BYBIT", opened, capture("capture-bybit", "BYBIT"))
+
+    coordinator.advance()
+    assert store.rows["BYBIT-CADENCE:START"]["bars_observed"] == 0
+    assert store.batch_calls == 0
+    assert coordinator.snapshot()["pending_checkpoints"] == 1
+
+    # Repeated 30-second market cycles do not create more Neon writes.
+    now[0] = 18_899.0
+    coordinator.advance()
+    assert store.batch_calls == 0
+
+    # The next globally aligned 15-minute slot flushes the latest replayable state.
+    now[0] = 18_900.0
+    coordinator.advance()
+    assert store.batch_calls == 1
+    assert store.rows["BYBIT-CADENCE:START"]["bars_observed"] == 1
+    assert coordinator.snapshot()["pending_checkpoints"] == 0
+
+
 def test_structural_stop_checkpoint_helper_uses_one_multirow_write():
     class BatchStore:
         def __init__(self):
@@ -194,7 +230,7 @@ def test_structural_stop_checkpoint_helper_rejects_partial_batch_write():
 
 
 def test_hosts_independent_venue_contexts_and_never_cross_uses_candles():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     bybit_position = position("BYBIT-1", "BYBIT")
     okx_position = position("OKX-1", "OKX")
     bybit_stream = FakeStream([
@@ -239,7 +275,7 @@ def test_hosts_independent_venue_contexts_and_never_cross_uses_candles():
 
 
 def test_completed_pair_waits_for_real_position_close_then_writes_one_final():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     opened = position("BYBIT-2", "BYBIT")
     repository = FakeRepository(opened)
     store = FakeStore()
@@ -281,7 +317,7 @@ def test_completed_pair_waits_for_real_position_close_then_writes_one_final():
 
 
 def test_restore_resumes_each_context_only_from_its_own_start_record():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     opened = position("OKX-RESTORED", "OKX")
     store = FakeStore()
     start = {
@@ -320,7 +356,7 @@ def test_restore_resumes_each_context_only_from_its_own_start_record():
 
 
 def test_unmeasurable_capture_creates_decision_and_no_active_watch():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     opened = position("BYBIT-SKIP", "BYBIT")
     store = FakeStore()
     coordinator.add_context(
@@ -343,7 +379,7 @@ def test_unmeasurable_capture_creates_decision_and_no_active_watch():
 
 
 def test_existing_open_position_is_seeded_only_with_exact_capture_and_entry_bar_coverage():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     opened = position("BYBIT-BACKFILL", "BYBIT")
     capture_row = capture("capture-bybit", "BYBIT")
     entry_bar_open = first_bar_open() - 300000
@@ -379,7 +415,7 @@ def test_existing_open_position_is_seeded_only_with_exact_capture_and_entry_bar_
 
 
 def test_existing_open_position_is_skipped_when_5m_history_does_not_cover_entry():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     opened = position("BYBIT-OLD", "BYBIT")
     capture_row = capture("capture-bybit", "BYBIT")
     stream = FakeStream([
@@ -408,7 +444,7 @@ def test_existing_open_position_is_skipped_when_5m_history_does_not_cover_entry(
 
 
 def test_existing_open_position_is_skipped_when_exact_entry_capture_is_missing():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     opened = position("OKX-NO-CAPTURE", "OKX")
     store = FakeStore()
     coordinator.add_context(
@@ -433,7 +469,7 @@ def test_existing_open_position_is_skipped_when_exact_entry_capture_is_missing()
 
 
 def test_existing_position_backfill_retries_temporary_capture_store_failure():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     opened = position("BYBIT-RETRY", "BYBIT")
     capture_row = capture("capture-bybit", "BYBIT")
     store = FakeStore()
@@ -468,7 +504,7 @@ def test_existing_position_backfill_retries_temporary_capture_store_failure():
 
 
 def test_completed_pair_does_not_finalize_when_actual_paper_position_is_missing():
-    coordinator = PaperStructuralStopComparisonCoordinator()
+    coordinator = PaperStructuralStopComparisonCoordinator(checkpoint_interval_seconds=0)
     missing_position_id = "BYBIT-CLOSE-SNAPSHOT-MISSING"
     original_position = position(missing_position_id, "BYBIT")
 
