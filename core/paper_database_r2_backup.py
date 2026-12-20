@@ -26,7 +26,7 @@ from core.postgres_evidence_store import safe_database_error
 
 LOGGER = logging.getLogger("PaperR2Backup")
 FORMAT_VERSION = 1
-DEFAULT_INTERVAL_SECONDS = 24 * 60 * 60
+DEFAULT_INTERVAL_SECONDS = 12 * 60 * 60
 MIN_INTERVAL_SECONDS = 6 * 60 * 60
 MAX_INTERVAL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_KEEP_SNAPSHOTS = 2
