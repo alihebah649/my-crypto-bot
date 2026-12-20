@@ -40,10 +40,10 @@ def test_r2_config_requires_bucket_scoped_credentials(monkeypatch):
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        (None, 24 * 60 * 60),
+        (None, 12 * 60 * 60),
         ("3600", 6 * 60 * 60),
         ("999999999", 7 * 24 * 60 * 60),
-        ("bad", 24 * 60 * 60),
+        ("bad", 12 * 60 * 60),
     ],
 )
 def test_r2_backup_interval_is_bounded(monkeypatch, raw, expected):
