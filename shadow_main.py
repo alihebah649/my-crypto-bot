@@ -2077,6 +2077,11 @@ _paper_price_action_pattern_venue_stores = (
 _paper_structural_stop_comparison_lock = threading.RLock()
 _paper_structural_stop_comparison_active: dict[str, dict[str, Any]] = {}
 _paper_structural_stop_comparison_missing_stream_warned: set[str] = set()
+_PAPER_STRUCTURAL_STOP_COMPARISON_CHECKPOINT_INTERVAL_SECONDS = 900.0
+_paper_structural_stop_comparison_last_checkpoint_attempt_slot = int(
+    time.time() // _PAPER_STRUCTURAL_STOP_COMPARISON_CHECKPOINT_INTERVAL_SECONDS
+)
+_paper_structural_stop_comparison_pending_checkpoints: dict[str, dict[str, Any]] = {}
 _hosted_paper_structural_stop_coordinator = PaperStructuralStopComparisonCoordinator(
     logger=_legacy.logger
 )
@@ -2398,13 +2403,13 @@ def _structural_stop_actual_paper_outcome(position_id: str) -> dict[str, Any] | 
 
 
 def _advance_structural_stop_comparison_watches() -> None:
+    global _paper_structural_stop_comparison_last_checkpoint_attempt_slot
     store = _paper_structural_stop_comparison_store
     if store is None:
         return
     with _paper_structural_stop_comparison_lock:
         watches = list(_paper_structural_stop_comparison_active.items())
 
-    pending_checkpoints: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for position_id, previous in watches:
         updated = dict(previous)
         state_changed = False
@@ -2451,22 +2456,23 @@ def _advance_structural_stop_comparison_watches() -> None:
             "OPEN", "HOLD", "REVIEW_REQUIRED", "PARTIALLY_CLOSED"
         }
         if str(updated.get("status") or "").upper() == "OBSERVING" or actual_still_open:
-            # Only persist when a new closed candle or a real Paper state
-            # transition changes the comparison. Queue updates and commit them
-            # together after all active watches have been evaluated.
-            if state_changed:
-                pending_checkpoints.append((position_id, previous, updated))
-            else:
-                with _paper_structural_stop_comparison_lock:
-                    current = _paper_structural_stop_comparison_active.get(position_id)
-                    if current is not None:
-                        _paper_structural_stop_comparison_active[position_id] = updated
+            # Five-minute candle progress is replayable from the last committed
+            # cursor. Keep only the newest snapshot in memory and write all
+            # changed positions together on a shared 15-minute UTC slot.
+            with _paper_structural_stop_comparison_lock:
+                if position_id in _paper_structural_stop_comparison_active:
+                    _paper_structural_stop_comparison_active[position_id] = updated
+                    if state_changed:
+                        _paper_structural_stop_comparison_pending_checkpoints[position_id] = dict(updated)
             continue
 
         final_event = dict(updated)
         final_event["record_type"] = "FINAL"
         final_event["record_id"] = f"{position_id}:FINAL"
         final_event["capture_id"] = f"{position_id}:FINAL"
+        # A terminal event supersedes any buffered intermediate checkpoint.
+        with _paper_structural_stop_comparison_lock:
+            _paper_structural_stop_comparison_pending_checkpoints.pop(position_id, None)
         try:
             inserted = store.append(final_event)
             if not inserted and getattr(store, "last_error", None):
@@ -2488,25 +2494,35 @@ def _advance_structural_stop_comparison_watches() -> None:
                 position_id,
             )
 
-    if pending_checkpoints:
-        try:
-            persist_structural_stop_checkpoint_batch(
-                store,
-                [updated for _position_id, _previous, updated in pending_checkpoints],
-            )
-        except Exception:
-            # Keep the last committed snapshots in memory. The same closed
-            # candle range is retried on the next cycle rather than being
-            # silently skipped after a failed database write.
-            _legacy.logger.exception(
-                "[PAPER-STRUCTURAL-STOP-COMPARISON] checkpoint batch failed positions=%d",
-                len(pending_checkpoints),
-            )
-        else:
-            with _paper_structural_stop_comparison_lock:
-                for position_id, _previous, updated in pending_checkpoints:
-                    if position_id in _paper_structural_stop_comparison_active:
-                        _paper_structural_stop_comparison_active[position_id] = updated
+    checkpoint_slot = int(
+        time.time() // _PAPER_STRUCTURAL_STOP_COMPARISON_CHECKPOINT_INTERVAL_SECONDS
+    )
+    if checkpoint_slot <= _paper_structural_stop_comparison_last_checkpoint_attempt_slot:
+        return
+    _paper_structural_stop_comparison_last_checkpoint_attempt_slot = checkpoint_slot
+
+    with _paper_structural_stop_comparison_lock:
+        pending = {
+            position_id: dict(record)
+            for position_id, record in _paper_structural_stop_comparison_pending_checkpoints.items()
+        }
+    if not pending:
+        return
+
+    try:
+        persist_structural_stop_checkpoint_batch(store, list(pending.values()))
+    except Exception:
+        # Retain the latest in-memory versions. A restart replays closed candles
+        # from the previous persisted cursor rather than losing observations.
+        _legacy.logger.exception(
+            "[PAPER-STRUCTURAL-STOP-COMPARISON] checkpoint batch failed positions=%d",
+            len(pending),
+        )
+    else:
+        with _paper_structural_stop_comparison_lock:
+            for position_id, record in pending.items():
+                if _paper_structural_stop_comparison_pending_checkpoints.get(position_id) == record:
+                    _paper_structural_stop_comparison_pending_checkpoints.pop(position_id, None)
 
 
 def _paper_stop_fill_wrapper(position_id: str, decision: PositionExitDecision):
