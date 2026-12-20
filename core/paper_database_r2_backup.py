@@ -162,6 +162,67 @@ def _table_exists(connection: Any, table: str) -> bool:
     return bool(row and row[0])
 
 
+def _verify_service_account_state(connection: Any, source_id: str, venue: str) -> None:
+    """Confirm a backup contains the real durable account state, not only tables."""
+    if venue in {"OKX", "BYBIT"}:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT COUNT(*)
+                FROM paper_evidence
+                WHERE evidence_type = %s
+                  AND identity_key = %s
+                """,
+                (f"PAPER_LAB_STATE_{venue}", "paper_venue_lab_runtime_v1"),
+            )
+            count = int(cursor.fetchone()[0])
+        if count != 1:
+            raise RuntimeError(f"{venue}_PAPER_ACCOUNT_STATE_MISSING")
+        return
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT state_key
+            FROM paper_archive_bootstrap
+            WHERE source_id = %s AND venue = 'MAIN' AND status = 'COMPLETE'
+            """,
+            (source_id,),
+        )
+        marker = cursor.fetchone()
+    if not marker or not str(marker[0] or "").strip():
+        raise RuntimeError("MAIN_PAPER_BOOTSTRAP_STATE_KEY_MISSING")
+    state_key = str(marker[0]).strip()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM paper_runtime_state WHERE state_key = %s",
+            (state_key,),
+        )
+        runtime_count = int(cursor.fetchone()[0])
+        cursor.execute(
+            """
+            SELECT complete, record_count
+            FROM paper_position_history_meta
+            WHERE state_key = %s
+            """,
+            (state_key,),
+        )
+        manifest = cursor.fetchone()
+        cursor.execute(
+            "SELECT COUNT(*) FROM paper_position_history WHERE state_key = %s",
+            (state_key,),
+        )
+        actual_history_count = int(cursor.fetchone()[0])
+    if runtime_count != 1:
+        raise RuntimeError("MAIN_PAPER_RUNTIME_STATE_MISSING")
+    if (
+        not manifest
+        or not bool(manifest[0])
+        or int(manifest[1]) != actual_history_count
+    ):
+        raise RuntimeError("MAIN_PAPER_POSITION_HISTORY_INCOMPLETE")
+
+
 def _table_rows(connection: Any, table: str, columns: tuple[str, ...], batch_size: int):
     column_sql = ", ".join(f'"{column}"' for column in columns)
     order_by = {
@@ -402,6 +463,7 @@ def create_r2_database_backup(
             )
             if cursor.fetchone() is None:
                 raise RuntimeError("PAPER_ARCHIVE_BOOTSTRAP_NOT_COMPLETE")
+        _verify_service_account_state(local, service_id, venue_name)
         for table, columns in TABLE_SPECS.items():
             if not _table_exists(local, table):
                 continue
@@ -838,16 +900,7 @@ def restore_latest_r2_backup(
                     """
                 )
         local.commit()
-        with local.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT 1 FROM paper_archive_bootstrap
-                WHERE source_id = %s AND venue = %s AND status = 'COMPLETE'
-                """,
-                (service_id, venue_name),
-            )
-            if cursor.fetchone() is None:
-                raise RuntimeError("R2_RESTORE_BOOTSTRAP_MARKER_MISSING")
+        _verify_service_account_state(local, service_id, venue_name)
         with local.cursor() as cursor:
             cursor.execute(
                 """
