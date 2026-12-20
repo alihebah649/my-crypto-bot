@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import pytest
+
+from core.paper_database_archive_sync import (
+    _same_database,
+    archive_database_url_from_env,
+    archive_sync_interval_seconds,
+    start_paper_archive_sync_worker,
+    sync_render_database_to_archive,
+)
+
+
+def test_archive_dsn_is_separate_and_never_falls_back_to_runtime_dsn(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://render-user:secret@render/db")
+    monkeypatch.delenv("PAPER_ARCHIVE_DATABASE_URL", raising=False)
+    assert archive_database_url_from_env() is None
+
+    monkeypatch.setenv(
+        "PAPER_ARCHIVE_DATABASE_URL",
+        "postgresql://archive-user:secret@ep-example.neon.tech/archive",
+    )
+    assert archive_database_url_from_env().endswith("/archive")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 6 * 60 * 60),
+        ("60", 60 * 60),
+        ("300", 60 * 60),
+        ("999999", 24 * 60 * 60),
+        ("not-an-int", 6 * 60 * 60),
+    ],
+)
+def test_archive_sync_interval_is_bounded(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("PAPER_ARCHIVE_SYNC_INTERVAL_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("PAPER_ARCHIVE_SYNC_INTERVAL_SECONDS", raw)
+    assert archive_sync_interval_seconds() == expected
+
+
+def test_same_database_detection_ignores_credentials():
+    left = "postgresql://first:password@ep-example.neon.tech:5432/archive?sslmode=require"
+    right = "postgresql://second:other@ep-example.neon.tech:5432/archive?sslmode=verify-full"
+    assert _same_database(left, right)
+
+
+def test_different_render_and_neon_databases_are_not_equal():
+    render = "postgresql://render-user:secret@dpg-example-a.frankfurt-postgres.render.com/paper"
+    neon = "postgresql://neon-user:secret@ep-example.neon.tech/paper"
+    assert not _same_database(render, neon)
+
+
+def test_sync_refuses_to_copy_a_database_onto_itself():
+    dsn = "postgresql://user:secret@ep-example.neon.tech/paper"
+    with pytest.raises(ValueError, match="different databases"):
+        sync_render_database_to_archive(
+            dsn,
+            dsn,
+            source_id="srv-example",
+        )
+
+
+def test_worker_is_not_started_until_both_databases_are_configured(monkeypatch):
+    monkeypatch.delenv("PAPER_ARCHIVE_DATABASE_URL", raising=False)
+    worker = start_paper_archive_sync_worker(
+        source_url="postgresql://user:secret@render.example/db",
+        source_id="srv-example",
+    )
+    assert worker is None
+
+
+def test_worker_refuses_missing_stable_source_identity(monkeypatch):
+    monkeypatch.setenv(
+        "PAPER_ARCHIVE_DATABASE_URL",
+        "postgresql://user:secret@ep-example.neon.tech/archive",
+    )
+    worker = start_paper_archive_sync_worker(
+        source_url="postgresql://user:secret@render.example/local",
+        source_id="",
+    )
+    assert worker is None
