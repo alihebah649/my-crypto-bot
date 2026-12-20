@@ -148,3 +148,68 @@ def test_export_table_creates_compressed_jsonl_with_sha256(tmp_path):
     decoded = [json.loads(line) for line in gzip.decompress(raw).splitlines()]
     assert decoded[0]["payload"]["symbol"] == "BTCUSDT"
     assert decoded[1]["id"] == 2
+
+
+class _StateCursor:
+    def __init__(self, connection):
+        self.connection = connection
+        self.row = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def execute(self, sql, params=None):
+        sql = " ".join(sql.lower().split())
+        if "select state_key" in sql and "paper_archive_bootstrap" in sql:
+            self.row = (self.connection.state_key,)
+        elif "select count(*) from paper_runtime_state" in sql:
+            self.row = (self.connection.runtime_count,)
+        elif "select complete, record_count" in sql:
+            self.row = (self.connection.history_complete, self.connection.history_expected)
+        elif "select count(*) from paper_position_history" in sql:
+            self.row = (self.connection.history_actual,)
+        elif "select count(*)" in sql and "paper_evidence" in sql:
+            self.row = (self.connection.venue_state_count,)
+        else:
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    def fetchone(self):
+        return self.row
+
+
+class _StateConnection:
+    def __init__(self):
+        self.state_key = "main-service"
+        self.runtime_count = 1
+        self.history_complete = True
+        self.history_expected = 3
+        self.history_actual = 3
+        self.venue_state_count = 1
+
+    def cursor(self, *args, **kwargs):
+        return _StateCursor(self)
+
+
+def test_main_backup_requires_runtime_state_and_complete_position_history():
+    from core.paper_database_r2_backup import _verify_service_account_state
+
+    connection = _StateConnection()
+    _verify_service_account_state(connection, "srv-main", "MAIN")
+
+    connection.history_actual = 2
+    with pytest.raises(RuntimeError, match="MAIN_PAPER_POSITION_HISTORY_INCOMPLETE"):
+        _verify_service_account_state(connection, "srv-main", "MAIN")
+
+
+def test_venue_backup_requires_its_own_paper_lab_state_record():
+    from core.paper_database_r2_backup import _verify_service_account_state
+
+    connection = _StateConnection()
+    _verify_service_account_state(connection, "srv-okx", "OKX")
+
+    connection.venue_state_count = 0
+    with pytest.raises(RuntimeError, match="BYBIT_PAPER_ACCOUNT_STATE_MISSING"):
+        _verify_service_account_state(connection, "srv-bybit", "BYBIT")
