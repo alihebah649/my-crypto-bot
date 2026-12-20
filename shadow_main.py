@@ -16,6 +16,7 @@ from core.paper_database_archive_bootstrap import (
     bootstrap_from_environment as _bootstrap_paper_archive_database,
 )
 from core.paper_database_archive_sync import start_paper_archive_sync_worker
+from core.paper_database_r2_backup import start_r2_backup_worker
 
 # An opt-in, resumable first-start migration copies the existing Neon account,
 # open positions and venue-scoped evidence into the new local Render database.
@@ -4557,6 +4558,12 @@ def _paper_engine_thread_watchdog() -> None:
 
 
 if __name__ == "__main__":
+    _paper_r2_backup_thread = start_r2_backup_worker(
+        source_url=database_url_from_env(),
+        source_id=os.getenv("RENDER_SERVICE_ID", ""),
+        venue="MAIN",
+        logger=_legacy.logger,
+    )
     _paper_archive_sync_thread = start_paper_archive_sync_worker(
         source_url=database_url_from_env(),
         source_id=os.getenv("RENDER_SERVICE_ID", ""),
