@@ -264,10 +264,9 @@ def bootstrap_render_database_from_archive(
 
     archive = local = None
     try:
-        archive = _connect(archive_url, connect_factory)
+        # Check the local completion marker first. Once bootstrapped, a normal
+        # Render restart must not contact Neon merely to rediscover that fact.
         local = _connect(local_url, connect_factory)
-        with archive.cursor() as cursor:
-            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         _target_schema(local)
         _ensure_bootstrap_table(local)
         prior = _bootstrap_status(local, source_key, normalized_venue)
@@ -301,6 +300,11 @@ def bootstrap_render_database_from_archive(
                 "IN_PROGRESS", 0, 0, 0,
             )
 
+        archive = _connect(archive_url, connect_factory)
+        with archive.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        _target_schema(archive)
+
         evidence_rows = _copy_evidence(
             archive, local, normalized_venue, limit
         )
@@ -309,11 +313,52 @@ def bootstrap_render_database_from_archive(
             runtime_rows, history_rows = _copy_main_runtime_state(
                 archive, local, normalized_state_key, limit
             )
+        # Seed the destination-side watermarks with the rows just bootstrapped.
+        # The first online archive pass then transfers only post-bootstrap changes.
+        from core.paper_database_archive_sync import _write_cursor
+        with local.cursor() as cursor:
+            cursor.execute(
+                "SELECT recorded_at, id FROM paper_evidence ORDER BY recorded_at DESC, id DESC LIMIT 1"
+            )
+            evidence_max = cursor.fetchone()
+        if evidence_max:
+            _write_cursor(
+                archive, source_key, "paper_evidence",
+                evidence_max[0], int(evidence_max[1]), "", "",
+            )
+        else:
+            _write_cursor(
+                archive, source_key, "paper_evidence",
+                "-infinity", 0, "", "",
+            )
+        if normalized_venue == "MAIN":
+            with local.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT updated_at, state_key, position_id
+                    FROM paper_position_history
+                    WHERE state_key = %s
+                    ORDER BY updated_at DESC, state_key DESC, position_id DESC
+                    LIMIT 1
+                    """,
+                    (normalized_state_key,),
+                )
+                history_max = cursor.fetchone()
+            if history_max:
+                _write_cursor(
+                    archive, source_key, "paper_position_history",
+                    history_max[0], 0, str(history_max[1]), str(history_max[2]),
+                )
+            else:
+                _write_cursor(
+                    archive, source_key, "paper_position_history",
+                    "-infinity", 0, "", "",
+                )
+        archive.commit()
         _set_bootstrap_status(
             local, source_key, normalized_venue, normalized_state_key,
             "COMPLETE", evidence_rows, runtime_rows, history_rows,
         )
-        archive.commit()
         return {
             "status": "BOOTSTRAPPED",
             "venue": normalized_venue,
