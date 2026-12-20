@@ -125,6 +125,14 @@ def _target_schema(connection: Any) -> None:
         )
         """,
         """
+        CREATE INDEX IF NOT EXISTS idx_paper_evidence_recorded_id
+        ON paper_evidence (recorded_at, id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_paper_position_history_updated
+        ON paper_position_history (updated_at, state_key, position_id)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS paper_position_history_meta (
             state_key TEXT PRIMARY KEY,
             complete BOOLEAN NOT NULL DEFAULT FALSE,
