@@ -390,6 +390,18 @@ def create_r2_database_backup(
         local = _connect(source_url, connect_factory)
         with local.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        if not _table_exists(local, "paper_archive_bootstrap"):
+            raise RuntimeError("PAPER_ARCHIVE_BOOTSTRAP_NOT_COMPLETE")
+        with local.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT 1 FROM paper_archive_bootstrap
+                WHERE source_id = %s AND venue = %s AND status = 'COMPLETE'
+                """,
+                (service_id, venue_name),
+            )
+            if cursor.fetchone() is None:
+                raise RuntimeError("PAPER_ARCHIVE_BOOTSTRAP_NOT_COMPLETE")
         for table, columns in TABLE_SPECS.items():
             if not _table_exists(local, table):
                 continue
@@ -622,6 +634,21 @@ def _ensure_restore_state_table(connection: Any) -> None:
     with connection.cursor() as cursor:
         cursor.execute(
             """
+            CREATE TABLE IF NOT EXISTS paper_archive_bootstrap (
+                source_id TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                state_key TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                evidence_rows BIGINT NOT NULL DEFAULT 0,
+                runtime_rows BIGINT NOT NULL DEFAULT 0,
+                history_rows BIGINT NOT NULL DEFAULT 0,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (source_id, venue)
+            )
+            """
+        )
+        cursor.execute(
+            """
             CREATE TABLE IF NOT EXISTS paper_r2_restore_state (
                 source_id TEXT PRIMARY KEY,
                 snapshot_id TEXT NOT NULL,
@@ -801,6 +828,16 @@ def restore_latest_r2_backup(
                     """
                 )
         local.commit()
+        with local.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT 1 FROM paper_archive_bootstrap
+                WHERE source_id = %s AND venue = %s AND status = 'COMPLETE'
+                """,
+                (service_id, venue_name),
+            )
+            if cursor.fetchone() is None:
+                raise RuntimeError("R2_RESTORE_BOOTSTRAP_MARKER_MISSING")
         with local.cursor() as cursor:
             cursor.execute(
                 """
