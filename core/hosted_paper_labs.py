@@ -58,6 +58,9 @@ _REQUIRED_HISTORY = {"5m": 20, "15m": 100, "1h": 30, "4h": 30}
 _SUPPORTED_VENUES = ("BINANCE", "BYBIT", "OKX")
 _CPU_GUARD_BUDGET_CORES = 0.10
 _RENDER_FREE_CPU_LIMIT_CORES = 0.15
+# Persist live research snapshots in a shared UTC slot. Material Paper
+# transitions still force an immediate durable write.
+_PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS = 900.0
 
 
 class _DisabledEvidenceStore:
@@ -245,7 +248,9 @@ class _VenueLab:
         self._warmup_stop = threading.Event()
         self._warmup_cancelled = False
         self._warmup_thread: threading.Thread | None = None
-        self._last_state_save_at = 0.0
+        self._last_state_save_attempt_slot = int(
+            time.time() // _PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS
+        )
         self._reported_closed_ids: set[str] = set()
         self._lock = threading.RLock()
 
@@ -1357,14 +1362,17 @@ class _VenueLab:
         if self.monitor_only:
             return True
         self._compact_order_history()
-        now = time.time()
-        if not force and now - self._last_state_save_at < 60.0:
+        slot = int(time.time() // _PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS)
+        if not force and slot <= self._last_state_save_attempt_slot:
             return self.persistence_error is None
+        # Mark the slot before I/O so a transient failure does not trigger a
+        # database retry on every 30-second market cycle. Forced trade-state
+        # commits still bypass the cadence immediately.
+        self._last_state_save_attempt_slot = slot
         try:
             # A False return means the content hash was unchanged, not a
             # persistence error. A successful no-op is still durable.
             self.state.save(self.adapter, self.repository)
-            self._last_state_save_at = now
             self.persistence_error = None
             return True
         except Exception as exc:
