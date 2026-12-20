@@ -222,6 +222,47 @@ def test_state_snapshots_use_aligned_fifteen_minute_slots_but_force_is_immediate
         runner.close()
 
 
+def test_failed_durable_state_write_retries_within_sixty_seconds(monkeypatch):
+    now = [18_001.0]
+    monkeypatch.setattr("core.hosted_paper_labs.time.time", lambda: now[0])
+    database = FakeDatabase()
+    runner = _runner(database)
+    try:
+        lab = runner.labs["BYBIT"]
+        attempts = []
+
+        def fail_once_then_save(_adapter, _repository):
+            attempts.append(now[0])
+            if len(attempts) == 1:
+                raise OSError("temporary Neon write failure")
+            return True
+
+        monkeypatch.setattr(lab.state, "save", fail_once_then_save)
+
+        # Material state transitions still attempt an immediate durable write.
+        assert lab._save_state(force=True) is False
+        assert attempts == [18_001.0]
+        assert lab.persistence_error is not None
+
+        # Do not hammer Neon on every 30-second market cycle after a failure.
+        now[0] = 18_030.0
+        assert lab._save_state() is False
+        assert attempts == [18_001.0]
+
+        # But a failed financial snapshot is retried after at most 60 seconds,
+        # without waiting for the next 15-minute routine checkpoint.
+        now[0] = 18_062.0
+        assert lab._save_state() is True
+        assert attempts == [18_001.0, 18_062.0]
+        assert lab.persistence_error is None
+
+        now[0] = 18_070.0
+        assert lab._save_state() is True
+        assert attempts == [18_001.0, 18_062.0]
+    finally:
+        runner.close()
+
+
 def test_required_existing_state_disables_lab_instead_of_creating_empty_account(monkeypatch):
     monkeypatch.setenv("PAPER_HOSTED_LAB_REQUIRE_EXISTING_STATE", "1")
     database = FakeDatabase()
