@@ -321,9 +321,10 @@ def _prune_snapshots(
         if key and key not in retained_objects:
             client.delete_object(Bucket=bucket, Key=key)
 
+    project_prefix = service_prefix.split("/", 1)[0] + "/"
     current_total = sum(
         int(item.get("Size") or 0)
-        for item in _list_objects(client, bucket, service_prefix)
+        for item in _list_objects(client, bucket, project_prefix)
     )
     if current_total > max_stored_bytes:
         # Never delete the newest two complete checkpoints to force a backup
@@ -387,6 +388,8 @@ def create_r2_database_backup(
     total_bytes = 0
     try:
         local = _connect(source_url, connect_factory)
+        with local.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         for table, columns in TABLE_SPECS.items():
             if not _table_exists(local, table):
                 continue
@@ -434,6 +437,7 @@ def create_r2_database_backup(
         manifest_key = f"{snapshot_prefix}manifest.json"
         manifest = {
             "format_version": FORMAT_VERSION,
+            "manifest_key": manifest_key,
             "source_id": service_id,
             "venue": venue_name,
             "snapshot_id": snapshot_id,
@@ -715,8 +719,31 @@ def restore_latest_r2_backup(
                 )
             local.commit()
 
+        table_items = manifest.get("tables", [])
+        if not isinstance(table_items, list) or not any(
+            isinstance(item, dict) and item.get("table") == "paper_evidence"
+            for item in table_items
+        ):
+            raise RuntimeError("R2_BACKUP_MANIFEST_HAS_NO_EVIDENCE_TABLE")
+        # Validate every object before mutating the destination. A damaged
+        # latest snapshot must not leave a half-restored database.
+        for item in table_items:
+            if not isinstance(item, dict):
+                raise RuntimeError("R2_BACKUP_TABLE_MANIFEST_INVALID")
+            table = str(item.get("table") or "")
+            key = str(item.get("object_key") or "")
+            if table not in TABLE_SPECS or not key.startswith(service_prefix):
+                raise RuntimeError("R2_BACKUP_TABLE_REFERENCE_INVALID")
+            _verify_object(
+                client,
+                config["bucket"],
+                key,
+                str(item.get("sha256") or ""),
+                int(item.get("compressed_bytes") or 0),
+            )
+
         expected_counts: dict[str, int] = {}
-        for item in manifest.get("tables", []):
+        for item in table_items:
             if not isinstance(item, dict):
                 raise RuntimeError("R2_BACKUP_TABLE_MANIFEST_INVALID")
             table = str(item.get("table") or "")
@@ -725,13 +752,6 @@ def restore_latest_r2_backup(
                 raise RuntimeError("R2_BACKUP_TABLE_REFERENCE_INVALID")
             expected_hash = str(item.get("sha256") or "")
             expected_bytes = int(item.get("compressed_bytes") or 0)
-            _verify_object(
-                client,
-                config["bucket"],
-                key,
-                expected_hash,
-                expected_bytes,
-            )
             response = client.get_object(Bucket=config["bucket"], Key=key)
             body = response["Body"]
             row_count = 0
