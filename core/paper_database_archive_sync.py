@@ -158,6 +158,24 @@ def _source_table_exists(connection: Any, table_name: str) -> bool:
     return bool(row and row[0])
 
 
+def _assert_local_bootstrap_complete(source: Any, source_id: str) -> None:
+    """Never archive from a fresh empty database before its Neon seed is restored."""
+    if not _source_table_exists(source, "paper_archive_bootstrap"):
+        raise RuntimeError("PAPER_ARCHIVE_BOOTSTRAP_NOT_COMPLETE")
+    with source.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT 1
+            FROM paper_archive_bootstrap
+            WHERE source_id = %s AND status = 'COMPLETE'
+            LIMIT 1
+            """,
+            (source_id,),
+        )
+        if cursor.fetchone() is None:
+            raise RuntimeError("PAPER_ARCHIVE_BOOTSTRAP_NOT_COMPLETE")
+
+
 def _read_cursor(
     archive: Any, source_id: str, table_name: str
 ) -> tuple[Any, int, str, str] | None:
@@ -367,6 +385,8 @@ def _sync_history_manifests(source: Any, archive: Any) -> int:
                     EXCLUDED.record_count
                 ),
                 updated_at = NOW()
+            WHERE (EXCLUDED.complete AND NOT paper_position_history_meta.complete)
+               OR EXCLUDED.record_count > paper_position_history_meta.record_count
             """,
             [(key, bool(complete), int(count)) for key, complete, count in rows],
         )
@@ -402,6 +422,7 @@ def sync_render_database_to_archive(
         archive = _connect(archive_url, connect_factory)
         with source.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        _assert_local_bootstrap_complete(source, source_key)
         # The archive schema is provisioned once, not re-created on every
         # low-frequency sync cycle. This avoids repeat catalog DDL on Neon.
         if not _source_table_exists(archive, "paper_archive_sync_cursor"):
