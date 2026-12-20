@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
@@ -64,11 +65,31 @@ def persist_structural_stop_checkpoint_batch(
 class PaperStructuralStopComparisonCoordinator:
     """Coordinate multiple isolated venue repositories with one Paper loop."""
 
-    def __init__(self, *, logger: logging.Logger | None = None) -> None:
+    DEFAULT_CHECKPOINT_INTERVAL_SECONDS = 900.0
+
+    def __init__(
+        self,
+        *,
+        logger: logging.Logger | None = None,
+        checkpoint_interval_seconds: float = DEFAULT_CHECKPOINT_INTERVAL_SECONDS,
+        clock=None,
+    ) -> None:
         self._logger = logger or logging.getLogger(__name__)
+        try:
+            interval = float(checkpoint_interval_seconds)
+        except (TypeError, ValueError, OverflowError):
+            interval = self.DEFAULT_CHECKPOINT_INTERVAL_SECONDS
+        self._checkpoint_interval_seconds = interval if interval >= 0 else self.DEFAULT_CHECKPOINT_INTERVAL_SECONDS
+        self._clock = clock or time.time
         self._lock = threading.RLock()
         self._contexts: dict[str, dict[str, Any]] = {}
         self._active: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._pending_checkpoint_keys: set[str] = set()
+        self._last_checkpoint_attempt_slot = (
+            int(self._clock() // self._checkpoint_interval_seconds)
+            if self._checkpoint_interval_seconds > 0
+            else None
+        )
 
     @staticmethod
     def _watch_key(context_key: str, position_id: str) -> str:
@@ -542,13 +563,19 @@ class PaperStructuralStopComparisonCoordinator:
         }
 
     def advance(self) -> int:
-        """Advance all venue-specific price paths; persist only changed checkpoints."""
+        """Advance paths in memory and coalesce durable research checkpoints.
+
+        Start/FINAL events remain immediate. Intermediate five-minute candle
+        progress is replayable from the committed cursor, so checkpoint writes
+        are aligned to a 15-minute UTC cadence. This leaves Neon Free's
+        five-minute inactivity window available without changing any Paper
+        position or exit decision.
+        """
         with self._lock:
             items = list(self._active.items())
             contexts = dict(self._contexts)
 
         changed_count = 0
-        checkpoint_batches: dict[str, list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
         for watch_key, (context_key, previous) in items:
             context = contexts.get(context_key)
             if context is None:
@@ -599,16 +626,15 @@ class PaperStructuralStopComparisonCoordinator:
             # keep the watch active so a restart or repository recovery can
             # supply the authoritative close snapshot later.
             if not paths_complete or not actual_closed:
-                if state_changed:
-                    checkpoint_batches.setdefault(context_key, []).append(
-                        (watch_key, previous, updated)
-                    )
-                else:
-                    with self._lock:
-                        if watch_key in self._active:
-                            self._active[watch_key] = (context_key, updated)
+                with self._lock:
+                    if watch_key in self._active:
+                        self._active[watch_key] = (context_key, updated)
+                        if state_changed:
+                            self._pending_checkpoint_keys.add(watch_key)
                 continue
 
+            # A FINAL event is a material terminal observation and is persisted
+            # immediately. It supersedes any buffered intermediate checkpoint.
             final_event = dict(updated)
             final_event["record_type"] = "FINAL"
             final_event["record_id"] = f"{position_id}:FINAL"
@@ -620,6 +646,7 @@ class PaperStructuralStopComparisonCoordinator:
                     raise RuntimeError("STRUCTURAL_STOP_COMPARISON_FINAL_PERSIST_FAILED")
                 with self._lock:
                     self._active.pop(watch_key, None)
+                    self._pending_checkpoint_keys.discard(watch_key)
                 changed_count += 1
                 if inserted:
                     self._logger.info(
@@ -630,34 +657,59 @@ class PaperStructuralStopComparisonCoordinator:
             except Exception:
                 with self._lock:
                     self._active[watch_key] = (context_key, final_event)
+                    self._pending_checkpoint_keys.discard(watch_key)
                 self._logger.exception(
                     "[PAPER-STRUCTURAL-STOP-COMPARISON] FINAL persistence failed context=%s position=%s",
                     context_key,
                     position_id,
                 )
-        # Each venue context owns a separate evidence store. Persist all of
-        # its changed checkpoints in one bounded multi-row upsert so the
-        # five-minute path is not one database round trip per open position.
-        for context_key, batch in checkpoint_batches.items():
-            context = contexts.get(context_key)
-            store = context.get("store") if context is not None else None
-            records = [updated for _watch_key, _previous, updated in batch]
-            try:
-                persist_structural_stop_checkpoint_batch(store, records)
-                with self._lock:
-                    for watch_key, _previous, updated in batch:
-                        if watch_key in self._active:
-                            self._active[watch_key] = (context_key, updated)
-                changed_count += len(batch)
-            except Exception:
-                self._logger.exception(
-                    "[PAPER-STRUCTURAL-STOP-COMPARISON] checkpoint batch failed context=%s positions=%d",
-                    context_key,
-                    len(batch),
-                )
-                # Keep the prior in-memory checkpoint so the next cycle retries
-                # the same candle range rather than silently advancing past an
-                # uncommitted observation.
+
+        interval = self._checkpoint_interval_seconds
+        if interval <= 0:
+            checkpoint_due = True
+            slot = None
+        else:
+            slot = int(self._clock() // interval)
+            checkpoint_due = slot > int(self._last_checkpoint_attempt_slot or 0)
+
+        if checkpoint_due:
+            # Record the attempted slot before I/O. On failure, retain every
+            # pending row and retry at the next slot rather than polling Neon
+            # on every 30-second market cycle.
+            if slot is not None:
+                self._last_checkpoint_attempt_slot = slot
+            with self._lock:
+                pending_keys = sorted(self._pending_checkpoint_keys)
+                batches: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+                for watch_key in pending_keys:
+                    active = self._active.get(watch_key)
+                    if active is None:
+                        self._pending_checkpoint_keys.discard(watch_key)
+                        continue
+                    context_key, record = active
+                    batches.setdefault(context_key, []).append((watch_key, dict(record)))
+
+            for context_key, batch in batches.items():
+                context = contexts.get(context_key)
+                store = context.get("store") if context is not None else None
+                records = [record for _watch_key, record in batch]
+                try:
+                    persist_structural_stop_checkpoint_batch(store, records)
+                except Exception:
+                    self._logger.exception(
+                        "[PAPER-STRUCTURAL-STOP-COMPARISON] checkpoint batch failed context=%s positions=%d",
+                        context_key,
+                        len(batch),
+                    )
+                    # Keep the latest in-memory progress. The prior durable
+                    # cursor is replayed from closed candles after a restart.
+                else:
+                    with self._lock:
+                        for watch_key, record in batch:
+                            active = self._active.get(watch_key)
+                            if active is not None and active[1] == record:
+                                self._pending_checkpoint_keys.discard(watch_key)
+                    changed_count += len(batch)
 
         return changed_count
 
@@ -704,6 +756,8 @@ class PaperStructuralStopComparisonCoordinator:
                 for context in contexts
             },
             "active_positions": len(active),
+            "pending_checkpoints": len(self._pending_checkpoint_keys),
+            "checkpoint_interval_seconds": self._checkpoint_interval_seconds,
             "shadow_paths_complete_waiting_for_actual_close": sum(complete_waiting.values()),
             "trading_logic_changed": False,
         }

@@ -58,6 +58,9 @@ _REQUIRED_HISTORY = {"5m": 20, "15m": 100, "1h": 30, "4h": 30}
 _SUPPORTED_VENUES = ("BINANCE", "BYBIT", "OKX")
 _CPU_GUARD_BUDGET_CORES = 0.10
 _RENDER_FREE_CPU_LIMIT_CORES = 0.15
+# Persist live research snapshots in a shared UTC slot. Material Paper
+# transitions still force an immediate durable write.
+_PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS = 900.0
 
 
 class _DisabledEvidenceStore:
@@ -245,7 +248,10 @@ class _VenueLab:
         self._warmup_stop = threading.Event()
         self._warmup_cancelled = False
         self._warmup_thread: threading.Thread | None = None
-        self._last_state_save_at = 0.0
+        self._last_state_save_attempt_slot = int(
+            time.time() // _PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS
+        )
+        self._last_state_save_attempt_at = 0.0
         self._reported_closed_ids: set[str] = set()
         self._lock = threading.RLock()
 
@@ -1358,13 +1364,25 @@ class _VenueLab:
             return True
         self._compact_order_history()
         now = time.time()
-        if not force and now - self._last_state_save_at < 60.0:
-            return self.persistence_error is None
+        slot = int(now // _PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS)
+        if not force:
+            if self.persistence_error is not None:
+                # A failed durable state write is a safety condition, not a
+                # routine checkpoint. Retry it at the old 60-second cadence
+                # so an open/closed Paper position cannot remain stale for
+                # an entire 15-minute checkpoint window.
+                if now - self._last_state_save_attempt_at < 60.0:
+                    return False
+            elif slot <= self._last_state_save_attempt_slot:
+                return True
+        # Mark attempts before I/O. Forced material Paper transitions still
+        # bypass the scheduled cadence and commit immediately.
+        self._last_state_save_attempt_slot = max(self._last_state_save_attempt_slot, slot)
+        self._last_state_save_attempt_at = now
         try:
             # A False return means the content hash was unchanged, not a
             # persistence error. A successful no-op is still durable.
             self.state.save(self.adapter, self.repository)
-            self._last_state_save_at = now
             self.persistence_error = None
             return True
         except Exception as exc:
