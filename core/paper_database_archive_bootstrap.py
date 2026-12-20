@@ -242,6 +242,111 @@ def _copy_main_runtime_state(
     return runtime_rows, history_rows
 
 
+def _verify_bootstrap_content(
+    archive: Any,
+    local: Any,
+    venue: str,
+    state_key: str,
+) -> None:
+    """Verify copied row counts and the durable account snapshot before startup."""
+    predicate, params = _venue_filter(venue)
+    with archive.cursor() as cursor:
+        cursor.execute(
+            f"SELECT COUNT(*) FROM paper_evidence WHERE {predicate}",
+            params,
+        )
+        source_evidence_count = int(cursor.fetchone()[0])
+    with local.cursor() as cursor:
+        cursor.execute(
+            f"SELECT COUNT(*) FROM paper_evidence WHERE {predicate}",
+            params,
+        )
+        local_evidence_count = int(cursor.fetchone()[0])
+    if local_evidence_count != source_evidence_count:
+        raise RuntimeError("BOOTSTRAP_EVIDENCE_COUNT_MISMATCH")
+
+    if venue in {"OKX", "BYBIT"}:
+        state_type = f"PAPER_LAB_STATE_{venue}"
+        with archive.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT COUNT(*)
+                FROM paper_evidence
+                WHERE evidence_type = %s
+                  AND identity_key = 'paper_venue_lab_runtime_v1'
+                """,
+                (state_type,),
+            )
+            source_state_count = int(cursor.fetchone()[0])
+        with local.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT COUNT(*)
+                FROM paper_evidence
+                WHERE evidence_type = %s
+                  AND identity_key = 'paper_venue_lab_runtime_v1'
+                """,
+                (state_type,),
+            )
+            local_state_count = int(cursor.fetchone()[0])
+        if source_state_count != 1 or local_state_count != 1:
+            raise RuntimeError("VENUE_PAPER_STATE_BOOTSTRAP_MISSING")
+        return
+
+    with archive.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM paper_runtime_state WHERE state_key = %s",
+            (state_key,),
+        )
+        source_runtime_count = int(cursor.fetchone()[0])
+        cursor.execute(
+            """
+            SELECT complete, record_count
+            FROM paper_position_history_meta
+            WHERE state_key = %s
+            """,
+            (state_key,),
+        )
+        source_manifest = cursor.fetchone()
+        cursor.execute(
+            "SELECT COUNT(*) FROM paper_position_history WHERE state_key = %s",
+            (state_key,),
+        )
+        source_history_count = int(cursor.fetchone()[0])
+    with local.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM paper_runtime_state WHERE state_key = %s",
+            (state_key,),
+        )
+        local_runtime_count = int(cursor.fetchone()[0])
+        cursor.execute(
+            """
+            SELECT complete, record_count
+            FROM paper_position_history_meta
+            WHERE state_key = %s
+            """,
+            (state_key,),
+        )
+        local_manifest = cursor.fetchone()
+        cursor.execute(
+            "SELECT COUNT(*) FROM paper_position_history WHERE state_key = %s",
+            (state_key,),
+        )
+        local_history_count = int(cursor.fetchone()[0])
+    if source_runtime_count != 1 or local_runtime_count != 1:
+        raise RuntimeError("MAIN_PAPER_RUNTIME_STATE_BOOTSTRAP_MISSING")
+    if (
+        not source_manifest
+        or not bool(source_manifest[0])
+        or not local_manifest
+        or not bool(local_manifest[0])
+        or int(source_manifest[1]) != source_history_count
+        or int(local_manifest[1]) != local_history_count
+        or source_history_count != local_history_count
+    ):
+        raise RuntimeError("MAIN_POSITION_HISTORY_BOOTSTRAP_INCOMPLETE")
+
+
 def bootstrap_render_database_from_archive(
     archive_url: str,
     local_url: str,
@@ -323,6 +428,9 @@ def bootstrap_render_database_from_archive(
             runtime_rows, history_rows = _copy_main_runtime_state(
                 archive, local, normalized_state_key, limit
             )
+        _verify_bootstrap_content(
+            archive, local, normalized_venue, normalized_state_key
+        )
         # End the read-only Neon snapshot before writing its archive cursors.
         archive.commit()
         # Seed the destination-side watermarks with the rows just bootstrapped.
