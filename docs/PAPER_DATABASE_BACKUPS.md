@@ -41,7 +41,7 @@ Optional controls:
 
 | Variable | Default | Meaning |
 |---|---:|---|
-| \`PAPER_R2_BACKUP_INTERVAL_SECONDS\` | 86400 | Daily backup interval; bounded to 6 hours–7 days |
+| \`PAPER_R2_BACKUP_INTERVAL_SECONDS\` | 43200 | 12-hour backup interval; bounded to 6 hours–7 days |
 | \`PAPER_R2_KEEP_SNAPSHOTS\` | 2 | Retain the newest 2–4 verified snapshots per service |
 | \`PAPER_R2_MAX_STORED_BYTES\` | 8589934592 | Stop before the project prefix exceeds 8 GiB |
 
