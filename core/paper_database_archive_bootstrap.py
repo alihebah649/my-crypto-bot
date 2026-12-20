@@ -5,7 +5,7 @@ import os
 import threading
 from typing import Any, Callable
 
-from core.paper_database_archive_sync import _connect, _same_database, _target_schema
+from core.paper_database_archive_sync import _connect, _same_database, _json_text, _target_schema
 from core.postgres_evidence_store import safe_database_error
 
 
@@ -124,13 +124,16 @@ def _copy_evidence(
                     """
                     INSERT INTO paper_evidence
                         (evidence_type, identity_key, recorded_at, payload)
-                    VALUES (%s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s::jsonb)
                     ON CONFLICT (evidence_type, identity_key) DO UPDATE SET
                         recorded_at = EXCLUDED.recorded_at,
                         payload = EXCLUDED.payload
                     WHERE EXCLUDED.recorded_at > paper_evidence.recorded_at
                     """,
-                    rows,
+                    [
+                        (row[0], row[1], row[2], _json_text(row[3]))
+                        for row in rows
+                    ],
                 )
             local.commit()
             total += len(rows)
@@ -161,14 +164,17 @@ def _copy_main_runtime_state(
                 """
                 INSERT INTO paper_runtime_state
                     (state_key, schema_version, payload, updated_at)
-                VALUES (%s, %s, %s, %s)
+                VALUES (%s, %s, %s::jsonb, %s)
                 ON CONFLICT (state_key) DO UPDATE SET
                     schema_version = EXCLUDED.schema_version,
                     payload = EXCLUDED.payload,
                     updated_at = EXCLUDED.updated_at
                 WHERE EXCLUDED.updated_at > paper_runtime_state.updated_at
                 """,
-                states,
+                [
+                    (row[0], row[1], _json_text(row[2]), row[3])
+                    for row in states
+                ],
             )
         local.commit()
         runtime_rows = len(states)
@@ -193,13 +199,16 @@ def _copy_main_runtime_state(
                     """
                     INSERT INTO paper_position_history
                         (state_key, position_id, payload, updated_at)
-                    VALUES (%s, %s, %s, %s)
+                    VALUES (%s, %s, %s::jsonb, %s)
                     ON CONFLICT (state_key, position_id) DO UPDATE SET
                         payload = EXCLUDED.payload,
                         updated_at = EXCLUDED.updated_at
                     WHERE EXCLUDED.updated_at > paper_position_history.updated_at
                     """,
-                    rows,
+                    [
+                        (row[0], row[1], _json_text(row[2]), row[3])
+                        for row in rows
+                    ],
                 )
             local.commit()
             history_rows += len(rows)
