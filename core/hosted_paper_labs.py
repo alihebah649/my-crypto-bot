@@ -251,6 +251,7 @@ class _VenueLab:
         self._last_state_save_attempt_slot = int(
             time.time() // _PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS
         )
+        self._last_state_save_attempt_at = 0.0
         self._reported_closed_ids: set[str] = set()
         self._lock = threading.RLock()
 
@@ -1362,13 +1363,22 @@ class _VenueLab:
         if self.monitor_only:
             return True
         self._compact_order_history()
-        slot = int(time.time() // _PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS)
-        if not force and slot <= self._last_state_save_attempt_slot:
-            return self.persistence_error is None
-        # Mark the slot before I/O so a transient failure does not trigger a
-        # database retry on every 30-second market cycle. Forced trade-state
-        # commits still bypass the cadence immediately.
-        self._last_state_save_attempt_slot = slot
+        now = time.time()
+        slot = int(now // _PAPER_LAB_STATE_CHECKPOINT_INTERVAL_SECONDS)
+        if not force:
+            if self.persistence_error is not None:
+                # A failed durable state write is a safety condition, not a
+                # routine checkpoint. Retry it at the old 60-second cadence
+                # so an open/closed Paper position cannot remain stale for
+                # an entire 15-minute checkpoint window.
+                if now - self._last_state_save_attempt_at < 60.0:
+                    return False
+            elif slot <= self._last_state_save_attempt_slot:
+                return True
+        # Mark attempts before I/O. Forced material Paper transitions still
+        # bypass the scheduled cadence and commit immediately.
+        self._last_state_save_attempt_slot = max(self._last_state_save_attempt_slot, slot)
+        self._last_state_save_attempt_at = now
         try:
             # A False return means the content hash was unchanged, not a
             # persistence error. A successful no-op is still durable.
