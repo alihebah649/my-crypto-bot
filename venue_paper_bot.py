@@ -17,6 +17,11 @@ from flask import Flask, jsonify
 from core.postgres_evidence_store import database_url_from_env
 from core.paper_database_archive_bootstrap import bootstrap_from_environment
 from core.paper_database_archive_sync import start_paper_archive_sync_worker
+from core.paper_database_rotation import (
+    RotationDeployTriggered,
+    prepare_database_rotation_before_bootstrap,
+    start_paper_database_rotation_worker,
+)
 from core.paper_venue_forensic_report import build_venue_shadow_experiment_report
 from core.paper_structural_stop_comparison import build_structural_stop_comparison_report
 from core.paper_price_action_pattern_reporting import build_price_action_pattern_report
@@ -625,6 +630,14 @@ def main() -> None:
         raise RuntimeError("PAPER_EVIDENCE_DATABASE_URL (or DATABASE_URL) is required")
     try:
         if not monitor_only:
+            try:
+                prepare_database_rotation_before_bootstrap(_venue)
+            except RotationDeployTriggered:
+                logger.warning(
+                    "[PAPER-DB-ROTATION] replacement database configured; waiting for Render deploy venue=%s",
+                    _venue,
+                )
+                return
             # Import the existing venue account/history before the new local
             # database is allowed to initialize an empty Paper account.
             bootstrap_from_environment(_venue, logger=logger)
@@ -639,6 +652,10 @@ def main() -> None:
             _paper_archive_sync_worker = start_paper_archive_sync_worker(
                 source_url=database_url,
                 source_id=os.getenv("RENDER_SERVICE_ID", ""),
+                logger=logger,
+            )
+            _paper_database_rotation_worker = start_paper_database_rotation_worker(
+                _venue,
                 logger=logger,
             )
             _send_startup_telegram_notification(_venue)
