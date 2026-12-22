@@ -459,9 +459,8 @@ def _load_fresh_receipt(
         return (
             receipt_expiry == expires_at
             and verified_at >= expires_at - timedelta(seconds=max_age_seconds)
-            and verified_at <= expires_at + timedelta(seconds=max_age_seconds)
+            and verified_at <= expires_at
             and now_utc >= expires_at
-            and now_utc - verified_at <= timedelta(seconds=max_age_seconds)
         )
     finally:
         if archive is not None:
