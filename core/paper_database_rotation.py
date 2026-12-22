@@ -583,10 +583,19 @@ def run_rotation_cycle(
     service_id = str(os.getenv("RENDER_SERVICE_ID") or "").strip()
     postgres_id = str(os.getenv("PAPER_RENDER_POSTGRES_ID") or "").strip()
     source_url = str(database_url_from_env() or "").strip()
+    evidence_env_url = str(os.getenv("PAPER_EVIDENCE_DATABASE_URL") or "").strip()
+    database_env_url = str(os.getenv("DATABASE_URL") or "").strip()
     archive_url = str(archive_database_url_from_env() or "").strip()
     api_key = str(os.getenv("RENDER_API_KEY") or "").strip()
-    if not all((service_id, postgres_id, source_url, archive_url, api_key)):
+    if not all((
+        service_id, postgres_id, source_url, evidence_env_url,
+        database_env_url, archive_url, api_key,
+    )):
         raise RotationError("ROTATION_REQUIRED_ENVIRONMENT_MISSING")
+    if not _same_database(evidence_env_url, database_env_url):
+        raise RotationError("ROTATION_RUNTIME_DSN_MISMATCH")
+    if not _same_database(source_url, evidence_env_url):
+        raise RotationError("ROTATION_RUNTIME_DSN_MISMATCH")
     source_host = (urlsplit(source_url).hostname or "").lower()
     if "neon.tech" in source_host or _same_database(source_url, archive_url):
         raise RotationError("RUNTIME_DATABASE_MUST_BE_RENDER_POSTGRES")
@@ -702,15 +711,11 @@ def run_rotation_cycle(
 
     _direct_env_keys(render, service_id)
     old_values = {
-        "PAPER_EVIDENCE_DATABASE_URL": str(os.getenv("PAPER_EVIDENCE_DATABASE_URL") or ""),
-        "DATABASE_URL": str(os.getenv("DATABASE_URL") or ""),
+        "PAPER_EVIDENCE_DATABASE_URL": evidence_env_url,
+        "DATABASE_URL": database_env_url,
         "PAPER_RENDER_POSTGRES_ID": postgres_id,
         "PAPER_ARCHIVE_BOOTSTRAP_ON_START": str(os.getenv("PAPER_ARCHIVE_BOOTSTRAP_ON_START") or "0"),
     }
-    if not old_values["PAPER_EVIDENCE_DATABASE_URL"] or not old_values["DATABASE_URL"]:
-        raise RotationError("ROTATION_OLD_DATABASE_URLS_MISSING")
-    if not _same_database(old_values["PAPER_EVIDENCE_DATABASE_URL"], old_values["DATABASE_URL"]):
-        raise RotationError("ROTATION_RUNTIME_DSN_MISMATCH")
 
     _write_rotation_state(
         archive_url,
