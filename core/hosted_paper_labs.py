@@ -47,6 +47,7 @@ from engine.entry_target_rr import calculate_target_rr
 from trade_manager.models import PositionStatus
 from trade_manager.repository import PositionRepository
 from trade_manager.risk_manager import PositionExitDecision, PositionExitReason
+from trade_manager.correlation_provider import KlineCorrelationProvider
 from trade_manager.shadow_integration import ShadowTradeManagerRuntime
 
 logger = logging.getLogger("ShadowMain.HostedPaperLabs")
@@ -319,6 +320,25 @@ class _VenueLab:
             # Do not attach it to MAIN's RENDER_SERVICE_ID runtime-state key.
             paper_state_store_enabled=False,
         )
+        # Each hosted lab must evaluate correlation from its own venue's
+        # closed 5m candles. Never borrow MAIN, Binance, or another venue's
+        # market history for this gate.
+        self.correlation_provider = KlineCorrelationProvider(
+            repository=self.repository,
+            candle_loader=self._load_correlation_candles,
+            lookback_candles=self.runtime.risk_config.correlation.lookback_candles,
+        )
+        self.runtime.correlation_provider = self.correlation_provider
+        self.runtime.risk_gateway.correlation_provider = self.correlation_provider
+        logger.info(
+            "[HOSTED-PAPER-CORRELATION] venue=%s enabled=%s threshold=%.2f lookback=%d provider=%s",
+            self.venue,
+            self.runtime.risk_config.options.enable_correlation_control
+            and self.runtime.risk_config.correlation.enabled,
+            self.runtime.risk_config.correlation.maximum_correlation,
+            self.runtime.risk_config.correlation.lookback_candles,
+            type(self.correlation_provider).__name__,
+        )
         # The MAIN runtime installs this lane-aware account view so Part-6
         # enforces the separate 15-SCALP / 10-SWING ceilings correctly.
         # Mirror that composition independently for each venue portfolio.
@@ -556,6 +576,14 @@ class _VenueLab:
             ",".join(self.unsupported_symbols) or "NONE",
             ",".join(self.warmup_incomplete_symbols) or "NONE",
         )
+
+    def _load_correlation_candles(self, symbol: str) -> list[dict[str, Any]]:
+        """Load correlation history only from this lab's own venue stream."""
+        if self.stream is None:
+            return []
+        lookback = int(self.runtime.risk_config.correlation.lookback_candles)
+        limit = max(_HISTORY_LIMITS["5m"], lookback + 2)
+        return self.stream.get_kline_history(str(symbol).upper(), "5m", limit)
 
     def _frames(self, symbol: str) -> dict[str, list[dict[str, Any]]]:
         return {

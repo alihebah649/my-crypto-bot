@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from core.hosted_paper_labs import HostedPaperLabRunner
+from trade_manager.correlation_provider import KlineCorrelationProvider
+from trade_manager.integration_contracts import RiskSizingRequest
 from trade_manager.models import Position, PositionSide, PositionStatus
 from trade_manager.risk_manager import PositionExitDecision, PositionExitReason
 
@@ -85,6 +87,7 @@ class FakeStream:
         self.venue = venue
         self.symbols = tuple(symbols)
         self.started = False
+        self.histories = {}
         self.prices = {
             symbol: 100.0 + (10.0 if venue == "OKX" else 5.0 if venue == "BYBIT" else 0.0)
             for symbol in symbols
@@ -122,7 +125,8 @@ class FakeStream:
         }
 
     def get_kline_history(self, symbol, interval, limit):
-        return []
+        rows = self.histories.get((str(symbol).upper(), str(interval)), [])
+        return list(rows)[-int(limit):]
 
     def seed_kline_history(self, symbol, interval, rows):
         return len(list(rows))
@@ -182,6 +186,99 @@ def _runner(database, telegram_notifier=None):
     )
 
 
+
+
+def _correlation_rows(values):
+    now_ms = int(time.time() * 1000)
+    latest_close = (now_ms // 300_000) * 300_000 - 1
+    rows = []
+    for index, value in enumerate(values):
+        close_time = latest_close - (len(values) - index - 1) * 300_000
+        open_time = close_time - 299_999
+        rows.append({
+            "open_time": open_time,
+            "close_time": close_time,
+            "open": value,
+            "high": value * 1.001,
+            "low": value * 0.999,
+            "close": value,
+            "volume": 1000.0,
+            "is_closed": True,
+        })
+    return rows
+
+
+def test_each_hosted_venue_wires_its_own_correlation_provider():
+    runner = _runner(FakeDatabase())
+    try:
+        for venue in ("BYBIT", "OKX"):
+            lab = runner.labs[venue]
+            provider = lab.runtime.risk_gateway.correlation_provider
+
+            assert isinstance(provider, KlineCorrelationProvider)
+            assert provider is lab.correlation_provider
+            assert lab.runtime.correlation_provider is provider
+            assert provider.repository is lab.repository
+            assert provider.candle_loader.__self__ is lab
+            assert lab.runtime.risk_config.options.enable_correlation_control is True
+            assert lab.runtime.risk_config.correlation.enabled is True
+            assert lab.runtime.risk_config.correlation.maximum_correlation == 0.80
+
+        bybit_rows = [{"venue_marker": "BYBIT"}]
+        okx_rows = [{"venue_marker": "OKX"}]
+        runner.labs["BYBIT"].stream.histories[("BTCUSDT", "5m")] = bybit_rows
+        runner.labs["OKX"].stream.histories[("BTCUSDT", "5m")] = okx_rows
+
+        assert runner.labs["BYBIT"].correlation_provider.candle_loader("BTCUSDT") == bybit_rows
+        assert runner.labs["OKX"].correlation_provider.candle_loader("BTCUSDT") == okx_rows
+    finally:
+        runner.close()
+
+
+def test_hosted_venue_risk_gate_rejects_highly_correlated_open_assets():
+    runner = _runner(FakeDatabase())
+    try:
+        lab = runner.labs["BYBIT"]
+        lab.repository.add(Position(
+            position_id="POS-BTC-CORRELATION",
+            symbol="BTCUSDT",
+            side=PositionSide.LONG,
+            status=PositionStatus.OPEN,
+            quantity=1.0,
+            entry_price=100.0,
+            current_price=100.0,
+            stop_loss=90.0,
+            take_profit=None,
+        ))
+        base = [100.0 + index + (index % 5) * 0.25 for index in range(70)]
+        lab.stream.histories[("ETHUSDT", "5m")] = _correlation_rows(base)
+        lab.stream.histories[("BTCUSDT", "5m")] = _correlation_rows([value * 1.7 for value in base])
+        lab.runtime.update_market(
+            "ETHUSDT",
+            price=100.0,
+            bid=99.95,
+            ask=100.05,
+            spread_percent=0.10,
+            atr=1.0,
+            volume_usdt=1_000_000.0,
+            volatility=0.01,
+            ema100=100.0,
+        )
+        account = lab.runtime.portfolio_provider.snapshot()
+        approval = lab.runtime.risk_gateway.approve(RiskSizingRequest(
+            symbol="ETHUSDT",
+            entry_price=100.0,
+            stop_loss=90.0,
+            account_equity=account.account_equity,
+            free_balance=account.free_margin,
+            trade_mode="SCALP",
+        ))
+
+        assert approval.approved is False
+        assert approval.reason == "CORRELATION_LIMIT"
+        assert approval.metadata["correlation_score"] > 0.80
+    finally:
+        runner.close()
 
 
 def test_state_snapshots_use_aligned_fifteen_minute_slots_but_force_is_immediate(monkeypatch):
