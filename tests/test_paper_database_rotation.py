@@ -10,6 +10,7 @@ from core.paper_database_rotation import (
     RotationError,
     _parse_datetime,
     _venue,
+    prepare_database_rotation_before_bootstrap,
     run_rotation_cycle,
 )
 
@@ -46,13 +47,17 @@ class _FakeRenderApi:
 
     def get_postgres(self, postgres_id):
         if postgres_id == "dpg-replacement":
+            status = "available"
+            if self.provisioning_reads_remaining > 0:
+                self.provisioning_reads_remaining -= 1
+                status = "creating"
             return {
                 "id": postgres_id,
                 "name": self.created_payload["name"],
                 "plan": "free",
                 "region": "frankfurt",
                 "version": "16",
-                "status": "creating" if self.provisioning_reads_remaining > 0 else "available",
+                "status": status,
                 "environmentId": "env-example",
                 "owner": {"id": "tea-example"},
             }
