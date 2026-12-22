@@ -158,7 +158,11 @@ class RenderApi:
         return payload if isinstance(payload, dict) else {}
 
     def service_env_keys(self, service_id: str) -> set[str]:
-        payload = self._request("GET", f"/services/{service_id}/env-vars")
+        payload = self._request(
+            "GET",
+            f"/services/{service_id}/env-vars",
+            params={"limit": 100},
+        )
         if not isinstance(payload, list):
             raise RotationError("RENDER_SERVICE_ENV_LIST_INVALID")
         keys: set[str] = set()
