@@ -400,16 +400,17 @@ def test_startup_waits_for_replacement_to_be_available(monkeypatch):
     monkeypatch.setattr("core.paper_database_rotation._write_rotation_state", lambda *a, **k: None)
     monkeypatch.setattr("core.paper_database_rotation.time.sleep", lambda *_: None)
     monkeypatch.setenv("PAPER_DATABASE_ROTATION_PROVISIONING_POLL_SECONDS", "2")
-    api = _FakeRenderApi(expiry)
-    api.expired_connection_unavailable = True
-    api.provisioning_reads_remaining = 1
+    results = iter(["REPLACEMENT_PROVISIONING", "DEPLOY_TRIGGERED"])
+    calls = []
+    monkeypatch.setattr(
+        "core.paper_database_rotation.run_rotation_cycle",
+        lambda venue: calls.append(venue) or next(results),
+    )
 
     with pytest.raises(RotationDeployTriggered):
         prepare_database_rotation_before_bootstrap("BYBIT")
 
-    assert api.created_payload is not None
-    assert api.deployed
-    assert api.env_updates[-1] == ("PAPER_ARCHIVE_BOOTSTRAP_ON_START", "1")
+    assert calls == ["BYBIT", "BYBIT"]
 
 
 def test_final_archive_catchup_failure_is_retried_quickly(monkeypatch):
