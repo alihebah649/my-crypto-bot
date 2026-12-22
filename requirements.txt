@@ -7,4 +7,3 @@ websockets>=12.0
 python-binance
 psycopg[binary]
 aiohttp>=3.9,<4
-boto3>=1.34,<2
