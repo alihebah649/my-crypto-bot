@@ -53,7 +53,7 @@ class FakeBinanceClient:
 
     def create_order(self, **params):
         self.orders.append(params)
-        return {"symbol": params["symbol"], "orderId": 123, "status": "FILLED", "executedQty": params.get("quantity", "0"), "cummulativeQuoteQty": "0", "fills": []}
+        return {"symbol": params["symbol"], "orderId": 123, "status": "FILLED", "executedQty": params.get("quantity", "0"), "price": "100.00", "cummulativeQuoteQty": "0.1", "fills": []}
 
 
 def _adapter_with_client(client):
@@ -112,11 +112,8 @@ def test_binance_adapter_caches_validated_symbol_filters():
             quantity=0.001,
             client_order_id=client_id,
         )
-        with pytest.raises(Exception):
-            # The mocked response intentionally omits some fill accounting
-            # fields required by the production adapter; reaching create_order
-            # still proves that exchange filters passed validation.
-            adapter.execute(request)
+        result = adapter.execute(request)
+        assert result.is_success is True
 
     assert client.info_calls == 1
     assert len(client.orders) == 2
