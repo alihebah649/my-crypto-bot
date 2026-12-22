@@ -4,6 +4,7 @@ State mutation is deliberately downstream of execution. A rejected/failed
 execution never marks a Position CLOSED.
 """
 from __future__ import annotations
+import hashlib
 import math
 import threading
 import time
@@ -155,10 +156,31 @@ class PositionController:
             ):
                 return None
 
+            # Reuse one close-intent client id after an ambiguous timeout or
+            # network failure. It is distinct from the entry id and changes only
+            # after a completed tranche, preventing duplicate close submissions
+            # from being treated as a new order by an exchange.
+            close_client_order_id = str(
+                prior_exit_metadata.get("pending_close_client_order_id") or ""
+            ).strip()
+            if not close_client_order_id:
+                close_identity = "|".join((
+                    str(position.position_id),
+                    format(original_total_qty, ".16g"),
+                    format(cumulative_closed_qty, ".16g"),
+                    format(current_quantity, ".16g"),
+                ))
+                close_client_order_id = "TM-CLOSE-" + hashlib.sha256(
+                    close_identity.encode("utf-8")
+                ).hexdigest()[:24]
+                prior_exit_metadata["pending_close_client_order_id"] = close_client_order_id
+                position.exit_metadata = dict(prior_exit_metadata)
+                self.repository.update(position)
+
             outcome=self.execution_gateway.close_spot(
                 symbol=position.symbol,
                 quantity=position.quantity,
-                client_order_id=position.client_order_id,
+                client_order_id=close_client_order_id,
                 execution_price=requested_exit_price if protected_exit else None,
             )
             if not outcome.success:
@@ -182,6 +204,10 @@ class PositionController:
             quantity_tolerance = max(1e-12, current_quantity * 1e-9)
             if executed_quantity > current_quantity + quantity_tolerance:
                 return None
+            # Do not clear the persisted id until the successful fill has been
+            # validated. If post-fill accounting fails, the next reconciliation
+            # attempt must still address the same exchange order idempotently.
+            prior_exit_metadata.pop("pending_close_client_order_id", None)
             executed_qty = (
                 current_quantity
                 if current_quantity - executed_quantity <= quantity_tolerance

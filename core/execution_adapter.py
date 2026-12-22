@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import math
+import time
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from binance.client import Client
@@ -124,6 +126,8 @@ class BinanceExecutionAdapter(ExecutionAdapter):
         self.live_orders_enabled = bool(live_orders_enabled)
 
         self._client: Client | None = None
+        self._symbol_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._symbol_info_cache_ttl_seconds = 900.0
 
     # ======================================================
     # Connection
@@ -203,6 +207,169 @@ class BinanceExecutionAdapter(ExecutionAdapter):
             OverflowError,
         ):
             return 0.0
+
+    def _get_symbol_info(self, client: Client, symbol: str) -> dict[str, Any]:
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
+            raise ExchangeError("Binance symbol is required for exchange-filter validation")
+        now = time.monotonic()
+        cached = self._symbol_info_cache.get(normalized_symbol)
+        if cached is not None and now - cached[0] < self._symbol_info_cache_ttl_seconds:
+            return cached[1]
+        try:
+            info = client.get_symbol_info(normalized_symbol)
+        except Exception as exc:
+            raise ExchangeError(
+                f"Unable to load Binance trading filters for {normalized_symbol}; order rejected."
+            ) from exc
+        if not isinstance(info, dict) or info.get("status") != "TRADING":
+            raise ExchangeError(
+                f"Binance symbol {normalized_symbol} is missing or not in TRADING status."
+            )
+        raw_filters = info.get("filters")
+        if not isinstance(raw_filters, list) or not raw_filters:
+            raise ExchangeError(
+                f"Binance symbol {normalized_symbol} has no usable exchange filters."
+            )
+        self._symbol_info_cache[normalized_symbol] = (now, info)
+        return info
+
+    @staticmethod
+    def _filter_decimal(raw_value: Any, *, label: str) -> Decimal:
+        try:
+            value = Decimal(str(raw_value))
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ExchangeError(f"Invalid Binance {label} filter value.") from exc
+        if not value.is_finite() or value < 0:
+            raise ExchangeError(f"Invalid Binance {label} filter value.")
+        return value
+
+    @staticmethod
+    def _require_step_multiple(value: Decimal, step: Decimal, *, label: str) -> None:
+        if step > 0 and value % step != 0:
+            raise ExchangeError(
+                f"{label} does not match Binance step/tick size ({step})."
+            )
+
+    def _validate_binance_symbol_filters(
+        self,
+        client: Client,
+        request: ExecutionRequest,
+        *,
+        quantity: Decimal,
+        quote_quantity: Decimal | None,
+        price: Decimal | None,
+    ) -> None:
+        info = self._get_symbol_info(client, request.symbol)
+        filters = {
+            item.get("filterType"): item
+            for item in info["filters"]
+            if isinstance(item, dict) and item.get("filterType")
+        }
+
+        if quantity > 0:
+            lot_filter_names = ["LOT_SIZE"]
+            if request.order_type is OrderType.MARKET and "MARKET_LOT_SIZE" in filters:
+                lot_filter_names.append("MARKET_LOT_SIZE")
+            for filter_name in lot_filter_names:
+                rule = filters.get(filter_name)
+                if rule is None:
+                    raise ExchangeError(
+                        f"Binance {request.symbol} is missing required {filter_name} filter."
+                    )
+                minimum = self._filter_decimal(rule.get("minQty", "0"), label=f"{filter_name}.minQty")
+                maximum = self._filter_decimal(rule.get("maxQty", "0"), label=f"{filter_name}.maxQty")
+                step = self._filter_decimal(rule.get("stepSize", "0"), label=f"{filter_name}.stepSize")
+                if minimum > 0 and quantity < minimum:
+                    raise ExchangeError(f"Quantity is below Binance {filter_name} minimum ({minimum}).")
+                if maximum > 0 and quantity > maximum:
+                    raise ExchangeError(f"Quantity exceeds Binance {filter_name} maximum ({maximum}).")
+                self._require_step_multiple(quantity, step, label="Quantity")
+
+        if request.order_type is OrderType.LIMIT:
+            rule = filters.get("PRICE_FILTER")
+            if rule is None or price is None:
+                raise ExchangeError(f"Binance {request.symbol} is missing a usable PRICE_FILTER.")
+            minimum = self._filter_decimal(rule.get("minPrice", "0"), label="PRICE_FILTER.minPrice")
+            maximum = self._filter_decimal(rule.get("maxPrice", "0"), label="PRICE_FILTER.maxPrice")
+            tick = self._filter_decimal(rule.get("tickSize", "0"), label="PRICE_FILTER.tickSize")
+            if minimum > 0 and price < minimum:
+                raise ExchangeError(f"Price is below Binance minimum ({minimum}).")
+            if maximum > 0 and price > maximum:
+                raise ExchangeError(f"Price exceeds Binance maximum ({maximum}).")
+            self._require_step_multiple(price, tick, label="Price")
+
+        notional_filters = [
+            (name, filters[name])
+            for name in ("MIN_NOTIONAL", "NOTIONAL")
+            if name in filters
+        ]
+        needs_market_price = any(
+            (
+                bool(rule.get("applyToMarket", False))
+                if name == "MIN_NOTIONAL"
+                else bool(rule.get("applyMinToMarket", False)) or bool(rule.get("applyMaxToMarket", False))
+            )
+            for name, rule in notional_filters
+        ) and request.order_type is OrderType.MARKET and quantity > 0 and quote_quantity is None
+        market_reference_price = None
+        if needs_market_price:
+            try:
+                average = client.get_avg_price(symbol=request.symbol)
+                market_reference_price = self._filter_decimal(
+                    average.get("price") if isinstance(average, dict) else None,
+                    label="average market price",
+                )
+            except Exception as exc:
+                if isinstance(exc, ExchangeError):
+                    raise
+                raise ExchangeError(
+                    f"Unable to verify Binance market notional for {request.symbol}; order rejected."
+                ) from exc
+            if market_reference_price <= 0:
+                raise ExchangeError("Binance average market price must be positive.")
+
+        if quote_quantity is not None:
+            notional = quote_quantity
+        elif price is not None:
+            notional = quantity * price
+        elif market_reference_price is not None:
+            notional = quantity * market_reference_price
+        else:
+            notional = None
+
+        for name, rule in notional_filters:
+            if request.order_type is OrderType.MARKET:
+                applies_min = (
+                    bool(rule.get("applyToMarket", False))
+                    if name == "MIN_NOTIONAL"
+                    else bool(rule.get("applyMinToMarket", False))
+                )
+                applies_max = (
+                    False if name == "MIN_NOTIONAL"
+                    else bool(rule.get("applyMaxToMarket", False))
+                )
+                if not applies_min and not applies_max:
+                    continue
+            else:
+                applies_min = True
+                applies_max = name == "NOTIONAL"
+            if notional is None:
+                raise ExchangeError(
+                    f"Cannot verify Binance {name} for {request.symbol}; order rejected."
+                )
+            if applies_min:
+                minimum_raw = rule.get("minNotional")
+                if minimum_raw not in (None, ""):
+                    minimum = self._filter_decimal(minimum_raw, label=f"{name}.minNotional")
+                    if minimum > 0 and notional < minimum:
+                        raise ExchangeError(f"Order notional is below Binance {name} minimum ({minimum}).")
+            if applies_max:
+                maximum_raw = rule.get("maxNotional")
+                if maximum_raw not in (None, ""):
+                    maximum = self._filter_decimal(maximum_raw, label=f"{name}.maxNotional")
+                    if maximum > 0 and notional > maximum:
+                        raise ExchangeError(f"Order notional exceeds Binance {name} maximum ({maximum}).")
 
     def _convert_order_type(
         self,
@@ -305,20 +472,46 @@ class BinanceExecutionAdapter(ExecutionAdapter):
                 raise ExchangeError("Binance stop price must be finite and positive")
 
         client = self._require_client()
+        # Resolve unsupported order types before any exchange metadata request.
+        normalized_order_type = self._convert_order_type(request.order_type)
+        try:
+            quantity_decimal = Decimal(str(request.quantity))
+            quote_decimal = (
+                Decimal(str(quote_quantity)) if quote_quantity is not None else None
+            )
+            price_decimal = (
+                Decimal(str(request.price)) if request.price is not None else None
+            )
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ExchangeError("Binance order values must be valid decimals") from exc
+        if (
+            not quantity_decimal.is_finite()
+            or (quote_decimal is not None and not quote_decimal.is_finite())
+            or (price_decimal is not None and not price_decimal.is_finite())
+        ):
+            raise ExchangeError("Binance order values must be finite decimals")
+
+        self._validate_binance_symbol_filters(
+            client,
+            request,
+            quantity=quantity_decimal,
+            quote_quantity=quote_decimal,
+            price=price_decimal,
+        )
 
         params: dict[str, Any] = {
             "symbol": request.symbol,
             "side": self._convert_side(request.side),
-            "type": self._convert_order_type(request.order_type),
+            "type": normalized_order_type,
         }
         if quantity > 0:
-            params["quantity"] = quantity
+            params["quantity"] = format(quantity_decimal, "f")
         else:
-            params["quoteOrderQty"] = quote_quantity
+            params["quoteOrderQty"] = format(quote_decimal, "f")
 
         if request.order_type == OrderType.LIMIT:
 
-            params["price"] = request.price
+            params["price"] = format(price_decimal, "f")
 
             params["timeInForce"] = (
                 request.time_in_force.value

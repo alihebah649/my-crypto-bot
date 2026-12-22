@@ -589,6 +589,26 @@ def test_binance_adapter_keeps_quote_sized_market_buy_and_reports_base_quantity(
         def __init__(self):
             self.params = None
 
+        def get_symbol_info(self, symbol):
+            return {
+                "symbol": symbol,
+                "status": "TRADING",
+                "filters": [
+                    {
+                        "filterType": "LOT_SIZE",
+                        "minQty": "0.001",
+                        "maxQty": "1000.000",
+                        "stepSize": "0.001",
+                    },
+                    {
+                        "filterType": "MIN_NOTIONAL",
+                        "minNotional": "10.0",
+                        "applyToMarket": True,
+                        "avgPriceMins": 5,
+                    },
+                ],
+            }
+
         def create_order(self, **kwargs):
             self.params = kwargs
             return {
@@ -613,7 +633,7 @@ def test_binance_adapter_keeps_quote_sized_market_buy_and_reports_base_quantity(
     )
     assert ExecutionValidator().validate(request).valid is True
     result = adapter.execute(request)
-    assert client.params["quoteOrderQty"] == pytest.approx(25.0)
+    assert float(client.params["quoteOrderQty"]) == pytest.approx(25.0)
     assert "quantity" not in client.params
     assert result.status is OrderStatus.FILLED
     assert result.requested_quantity == pytest.approx(0.25)
