@@ -10,6 +10,7 @@ from core.paper_database_rotation import (
     RotationError,
     _parse_datetime,
     _venue,
+    _final_sync_poll_delay,
     prepare_database_rotation_before_bootstrap,
     run_rotation_cycle,
 )
@@ -144,6 +145,22 @@ def test_datetime_parser_normalizes_utc():
     assert parsed.hour == 12
 
 
+@pytest.mark.parametrize(
+    ("remaining_seconds", "expected_delay"),
+    [
+        (1_200, 300),
+        (600, 300),
+        (240, 60),
+        (180, 1),
+        (60, 1),
+    ],
+)
+def test_final_sync_poll_wakes_before_fingerprint_window(
+    remaining_seconds, expected_delay
+):
+    assert _final_sync_poll_delay(remaining_seconds) == expected_delay
+
+
 def test_rotation_refuses_neon_as_runtime_database(monkeypatch):
     expiry = datetime.now(timezone.utc) + timedelta(days=2)
     _configure(monkeypatch, expiry)
@@ -177,6 +194,25 @@ def test_final_window_runs_archive_verification(monkeypatch):
     assert run_rotation_cycle("OKX", now=expiry - timedelta(minutes=2), api=api) == "ARCHIVE_VERIFIED"
     assert len(calls) == 1
     assert api.created_payload is None
+
+
+def test_final_sync_returns_remaining_time_for_safe_worker_wakeup(monkeypatch):
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=20)
+    _configure(monkeypatch, expiry)
+    api = _FakeRenderApi(expiry)
+    monkeypatch.setattr(
+        "core.paper_database_rotation.sync_render_database_to_archive",
+        lambda *args, **kwargs: None,
+    )
+
+    result = run_rotation_cycle(
+        "MAIN",
+        now=expiry - timedelta(minutes=4),
+        api=api,
+    )
+
+    assert result == "FINAL_SYNC:240"
+    assert _final_sync_poll_delay(int(result.partition(":")[2])) == 60
 
 
 def test_expired_database_rotates_only_with_fresh_archive_receipt(monkeypatch):

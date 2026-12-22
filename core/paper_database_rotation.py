@@ -66,6 +66,12 @@ def _bounded_int(name: str, default: int, low: int, high: int) -> int:
     return max(low, min(high, value))
 
 
+def _final_sync_poll_delay(remaining_seconds: int) -> int:
+    """Schedule the next archive pass at or before the final fingerprint window."""
+    seconds_until_verification = int(remaining_seconds) - FINAL_VERIFY_WINDOW_SECONDS
+    return max(1, min(FINAL_SYNC_POLL_SECONDS, seconds_until_verification))
+
+
 def _parse_datetime(value: Any) -> datetime:
     raw = str(value or "").strip()
     if not raw:
@@ -661,7 +667,9 @@ def run_rotation_cycle(
                     type(exc).__name__,
                 )
                 return "FINAL_SYNC_FAILED"
-            return "FINAL_SYNC"
+            # Carry the remaining time to the worker so a five-minute archive
+            # cadence cannot sleep past the final fingerprint-verification window.
+            return f"FINAL_SYNC:{max(0, int(remaining.total_seconds()))}"
         try:
             result = verify_and_record_final_archive(
                 source_url,
@@ -879,8 +887,13 @@ def start_paper_database_rotation_worker(
                     return
                 if result in {"ARCHIVE_VERIFIED", "REPLACEMENT_PROVISIONING"}:
                     delay = FINAL_POLL_SECONDS
-                elif result == "FINAL_SYNC":
-                    delay = FINAL_SYNC_POLL_SECONDS
+                elif result.startswith("FINAL_SYNC:"):
+                    try:
+                        remaining_seconds = int(result.partition(":")[2])
+                    except (TypeError, ValueError):
+                        delay = FINAL_SYNC_POLL_SECONDS
+                    else:
+                        delay = _final_sync_poll_delay(remaining_seconds)
                 elif result in {"FINAL_SYNC_FAILED", "FINAL_VERIFY_FAILED"}:
                     delay = FINAL_POLL_SECONDS
             except RotationDeployTriggered:
