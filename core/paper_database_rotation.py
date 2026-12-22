@@ -735,9 +735,21 @@ def run_rotation_cycle(
             updated[key] = old_values[key]
         render.trigger_deploy(service_id)
     except Exception as exc:
+        error_code = str(exc)
+        if (
+            error_code == "RENDER_API_CONNECTION_FAILED"
+            or error_code == "RENDER_API_RESPONSE_INVALID"
+            or error_code.startswith("RENDER_API_HTTP_5")
+        ):
+            # The remote operation may have succeeded before the response was
+            # lost. Keep the target values so a queued deploy cannot boot back
+            # onto an expired database; require operator inspection/retry.
+            raise RotationError(
+                "ROTATION_API_OUTCOME_UNCERTAIN_CONFIGURATION_RETAINED"
+            ) from exc
         if updated:
             try:
-                _restore_env_values(render, service_id, updated)
+                _restore_env_values(render, service_id, old_values)
             except Exception as rollback_exc:
                 raise RotationError("ROTATION_ENV_ROLLBACK_INCOMPLETE") from rollback_exc
         _write_rotation_state(
@@ -803,6 +815,12 @@ def start_paper_database_rotation_worker(
             except RotationDeployTriggered:
                 return
             except Exception as exc:
+                if str(exc) == "ROTATION_API_OUTCOME_UNCERTAIN_CONFIGURATION_RETAINED":
+                    log.error(
+                        "[PAPER-DB-ROTATION] API result uncertain; stopping monitor for manual Render inspection venue=%s",
+                        venue,
+                    )
+                    return
                 delay = FINAL_SYNC_POLL_SECONDS
                 log.warning(
                     "[PAPER-DB-ROTATION] cycle deferred venue=%s reason=%s",
