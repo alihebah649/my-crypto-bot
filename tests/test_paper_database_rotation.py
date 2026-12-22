@@ -10,6 +10,7 @@ from core.paper_database_rotation import (
     RotationError,
     _parse_datetime,
     _venue,
+    _final_sync_poll_delay,
     prepare_database_rotation_before_bootstrap,
     run_rotation_cycle,
 )
@@ -142,6 +143,22 @@ def test_datetime_parser_normalizes_utc():
     parsed = _parse_datetime("2026-12-31T12:30:00Z")
     assert parsed.tzinfo == timezone.utc
     assert parsed.hour == 12
+
+
+@pytest.mark.parametrize(
+    ("remaining_seconds", "expected_delay"),
+    [
+        (1_200, 300),
+        (600, 300),
+        (240, 60),
+        (180, 1),
+        (60, 1),
+    ],
+)
+def test_final_sync_poll_wakes_before_fingerprint_window(
+    remaining_seconds, expected_delay
+):
+    assert _final_sync_poll_delay(remaining_seconds) == expected_delay
 
 
 def test_rotation_refuses_neon_as_runtime_database(monkeypatch):
