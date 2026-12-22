@@ -410,3 +410,38 @@ def test_startup_waits_for_replacement_to_be_available(monkeypatch):
     assert api.created_payload is not None
     assert api.deployed
     assert api.env_updates[-1] == ("PAPER_ARCHIVE_BOOTSTRAP_ON_START", "1")
+
+
+def test_final_archive_catchup_failure_is_retried_quickly(monkeypatch):
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=20)
+    _configure(monkeypatch, expiry)
+    api = _FakeRenderApi(expiry)
+
+    def fail_sync(*args, **kwargs):
+        raise RuntimeError("temporary Neon outage")
+
+    monkeypatch.setattr("core.paper_database_rotation.sync_render_database_to_archive", fail_sync)
+    assert run_rotation_cycle(
+        "MAIN",
+        now=expiry - timedelta(minutes=20),
+        api=api,
+    ) == "FINAL_SYNC_FAILED"
+
+
+def test_final_fingerprint_failure_is_retried_quickly(monkeypatch):
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=2)
+    _configure(monkeypatch, expiry)
+    api = _FakeRenderApi(expiry)
+
+    def fail_verification(*args, **kwargs):
+        raise RuntimeError("temporary database mismatch")
+
+    monkeypatch.setattr(
+        "core.paper_database_rotation.verify_and_record_final_archive",
+        fail_verification,
+    )
+    assert run_rotation_cycle(
+        "MAIN",
+        now=expiry - timedelta(minutes=2),
+        api=api,
+    ) == "FINAL_VERIFY_FAILED"
