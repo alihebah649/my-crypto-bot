@@ -1254,6 +1254,25 @@ def test_hosted_lab_does_not_repost_already_persisted_outcomes(monkeypatch):
         runner.close()
 
 
+
+
+def test_hosted_bybit_and_okx_labs_wire_venue_local_correlation_providers():
+    from trade_manager.correlation_provider import KlineCorrelationProvider
+
+    runner = _runner(FakeDatabase())
+    try:
+        for venue in ("BYBIT", "OKX"):
+            lab = runner.labs[venue]
+            provider = lab.runtime.risk_gateway.correlation_provider
+            assert isinstance(provider, KlineCorrelationProvider)
+            assert provider is lab.runtime.correlation_provider
+            assert provider.repository is lab.repository
+            assert provider.lookback_candles == lab.runtime.risk_config.correlation.lookback_candles
+            assert provider.get_score("ETHUSDT") == 0.0
+    finally:
+        runner.close()
+
+
 def test_hosted_lab_entry_capture_retention_is_bounded_per_venue():
     runner = _runner(FakeDatabase())
     try:
@@ -1266,7 +1285,7 @@ def test_hosted_lab_entry_capture_retention_is_bounded_per_venue():
 
 
 
-def test_hosted_scalp_freshness_guard_matches_main_five_minute_audit():
+def test_hosted_freshness_guard_blocks_stale_5m_data_for_both_lanes():
     from core.entry_freshness_audit import (
         audit_5m_entry_freshness,
         entry_execution_freshness_allowed,
@@ -1289,7 +1308,7 @@ def test_hosted_scalp_freshness_guard_matches_main_five_minute_audit():
     assert audit["state"] == "STALE"
     assert audit["decision_candle_age_seconds"] == pytest.approx(400.0, abs=0.002)
     assert entry_execution_freshness_allowed(audit, "SCALP") is False
-    assert entry_execution_freshness_allowed(audit, "SWING") is True
+    assert entry_execution_freshness_allowed(audit, "SWING") is False
 
 
 def test_hosted_swing_candidate_obeys_symbol_loss_cooldown():
