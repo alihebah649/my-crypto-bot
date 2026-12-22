@@ -606,12 +606,6 @@ def run_rotation_cycle(
     current_db = render.get_postgres(postgres_id)
     if str(current_db.get("id") or postgres_id) != postgres_id:
         raise RotationError("ROTATION_CURRENT_DATABASE_ID_MISMATCH")
-    current_connection_info = render.get_connection_info(postgres_id)
-    current_internal_dsn = str(
-        current_connection_info.get("internalConnectionString") or ""
-    ).strip()
-    if not current_internal_dsn or not _same_database(source_url, current_internal_dsn):
-        raise RotationError("ROTATION_RUNTIME_DSN_DOES_NOT_MATCH_POSTGRES_RESOURCE")
     owner = current_db.get("owner") if isinstance(current_db.get("owner"), dict) else {}
     owner_id = str(owner.get("id") or "").strip()
     if not owner_id:
@@ -635,6 +629,15 @@ def run_rotation_cycle(
     )
 
     if now_utc < expiry:
+        # Before expiry, bind the configured runtime DSN to the exact Render
+        # resource. Once expired, Render may stop returning connection info;
+        # the immutable final Neon receipt is the authorization to rotate.
+        current_connection_info = render.get_connection_info(postgres_id)
+        current_internal_dsn = str(
+            current_connection_info.get("internalConnectionString") or ""
+        ).strip()
+        if not current_internal_dsn or not _same_database(source_url, current_internal_dsn):
+            raise RotationError("ROTATION_RUNTIME_DSN_DOES_NOT_MATCH_POSTGRES_RESOURCE")
         remaining = expiry - now_utc
         if remaining > timedelta(seconds=final_window):
             return "NOT_DUE"
