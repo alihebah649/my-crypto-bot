@@ -82,7 +82,7 @@ def test_main_entry_gate_blocks_stale_15m_setup_candle(monkeypatch, mode):
     result = base._score_symbol_with_mtf(
         "BTCUSDT",
         {"market_data_source": "BINANCE"},
-        _candles(now, 900, 600.0),
+        _candles(now, 900, 1200.0),
         _candles(now, 300, 60.0),
     )
 
