@@ -45,9 +45,9 @@ The archive worker does not run if either the Render runtime DSN or `PAPER_ARCHI
 
 ## Render Free database lifecycle limitation
 
-A Free Render Postgres database expires 30 days after creation. Render permits only one active Free Postgres instance per workspace. The current code does **not** automatically create a replacement database, update the service connection URL, or trigger the required redeploy.
+A Free Render Postgres database expires 30 days after creation. Render permits only one active Free Postgres instance per workspace. An expired database becomes inaccessible and can be upgraded during Render's 14-day grace period before deletion.
 
-Until a separately tested rotation controller is added, the operator must schedule the archive/rotation procedure before the expiry date. Never delete or allow the old database to expire until the archive is current and the service-specific restore has been verified. Free database replacement may require downtime because the workspace's one-Free-Postgres limit prevents relying on two active Free databases at once.
+Because the workspace allows only one active Free Postgres instance, a replacement is created after the source database expires; this is not a zero-downtime process. The opt-in controller described below archives and verifies the service-specific data before expiry, then creates and restores the replacement. Keep the expired source resource through its grace period; the controller does not delete it.
 
 ## Opt-in automated Free database rotation
 
@@ -76,7 +76,7 @@ Each service discovers its workspace, database region, PostgreSQL version, and R
 3. The replacement is bootstrapped from the Neon slice for that venue. The normal bootstrap verification must succeed before the rotation state is marked `COMPLETE`.
 4. The old database is **not deleted** by this controller. Render's Free Postgres policy makes an expired database inaccessible and provides a 14-day upgrade grace period before deletion. Keeping deletion out of this automation avoids an irreversible action.
 
-The normal monitor interval is 15 minutes; it checks every five minutes during the final catch-up window, then every 60 seconds for the final fingerprint checks and while waiting for replacement provisioning. On a service startup after expiry, preflight waits up to two minutes for an already-created replacement to become available before allowing bootstrap to continue. If provisioning still has not completed, startup fails closed. These are control-plane checks, not market-data polling.
+The normal monitor interval is 15 minutes. During the final catch-up window it syncs every five minutes, but schedules the next pass no later than the start of the final three-minute fingerprint window; fingerprint failures and replacement provisioning are retried every 60 seconds. On a service startup after expiry, preflight waits up to two minutes for an already-created replacement to become available before allowing bootstrap to continue. If provisioning still has not completed, startup fails closed. These are control-plane checks, not market-data polling.
 
 ### Failure behavior
 
