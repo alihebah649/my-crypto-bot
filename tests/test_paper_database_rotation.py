@@ -67,7 +67,8 @@ class _FakeRenderApi:
         }
 
     def get_connection_info(self, postgres_id):
-        return {"internalConnectionString": "postgresql://paper:secret@dpg-new.frankfurt-postgres.render.com/paper"}
+        host = "dpg-old.render.com" if postgres_id == "dpg-old" else "dpg-new.frankfurt-postgres.render.com"
+        return {"internalConnectionString": f"postgresql://paper:secret@{host}/paper"}
 
     def service_env_keys(self, service_id):
         return {
