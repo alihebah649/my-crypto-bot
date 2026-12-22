@@ -6,6 +6,7 @@ import pytest
 
 from core.paper_database_rotation import (
     RenderApi,
+    RotationDeployTriggered,
     RotationError,
     _parse_datetime,
     _venue,
@@ -41,6 +42,7 @@ class _FakeRenderApi:
         self.deployed = False
         self.created_payload = None
         self.expired_connection_unavailable = False
+        self.provisioning_reads_remaining = 0
 
     def get_postgres(self, postgres_id):
         if postgres_id == "dpg-replacement":
@@ -50,7 +52,7 @@ class _FakeRenderApi:
                 "plan": "free",
                 "region": "frankfurt",
                 "version": "16",
-                "status": "available",
+                "status": "creating" if self.provisioning_reads_remaining > 0 else "available",
                 "environmentId": "env-example",
                 "owner": {"id": "tea-example"},
             }
@@ -66,6 +68,8 @@ class _FakeRenderApi:
         }
 
     def list_postgres(self, *, owner_id, name):
+        if self.created_payload:
+            return [{"id": "dpg-replacement", "name": name}]
         return []
 
     def create_postgres(self, payload):
@@ -382,3 +386,22 @@ def test_missing_direct_environment_variable_blocks_cutover(monkeypatch):
     with pytest.raises(RotationError, match="DIRECT_SERVICE_ENV_MISSING"):
         run_rotation_cycle("MAIN", now=datetime.now(timezone.utc), api=api)
     assert api.created_payload is None
+
+
+def test_startup_waits_for_replacement_to_be_available(monkeypatch):
+    expiry = datetime.now(timezone.utc) - timedelta(minutes=2)
+    _configure(monkeypatch, expiry)
+    monkeypatch.setattr("core.paper_database_rotation._load_fresh_receipt", lambda *a, **k: True)
+    monkeypatch.setattr("core.paper_database_rotation._write_rotation_state", lambda *a, **k: None)
+    monkeypatch.setattr("core.paper_database_rotation.time.sleep", lambda *_: None)
+    monkeypatch.setenv("PAPER_DATABASE_ROTATION_PROVISIONING_POLL_SECONDS", "2")
+    api = _FakeRenderApi(expiry)
+    api.expired_connection_unavailable = True
+    api.provisioning_reads_remaining = 1
+
+    with pytest.raises(RotationDeployTriggered):
+        prepare_database_rotation_before_bootstrap("BYBIT")
+
+    assert api.created_payload is not None
+    assert api.deployed
+    assert api.env_updates[-1] == ("PAPER_ARCHIVE_BOOTSTRAP_ON_START", "1")
