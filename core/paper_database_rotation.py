@@ -675,6 +675,10 @@ def run_rotation_cycle(
     ):
         raise RotationError("ROTATION_FRESH_ARCHIVE_RECEIPT_REQUIRED")
 
+    # Fail before creating a database if direct service variables cannot be
+    # inspected; environment groups are intentionally not mutated here.
+    _direct_env_keys(render, service_id)
+
     region = str(current_db.get("region") or "").strip().lower()
     version = str(current_db.get("version") or "").strip()
     if not region or not version:
@@ -703,10 +707,17 @@ def run_rotation_cycle(
     target_id = str(replacement.get("id") or "").strip()
     if not target_id:
         raise RotationError("ROTATION_REPLACEMENT_ID_MISSING")
+    replacement = render.get_postgres(target_id)
+    replacement_owner = replacement.get("owner") if isinstance(replacement.get("owner"), dict) else {}
+    replacement_environment = str(replacement.get("environmentId") or "").strip()
     if (
-        str((replacement.get("owner") or {}).get("id") or owner_id) != owner_id
-        or str(replacement.get("plan") or "free").lower() != "free"
-        or str(replacement.get("region") or region).lower() != region
+        str(replacement.get("id") or "") != target_id
+        or str(replacement.get("name") or "") != replacement_name
+        or str(replacement_owner.get("id") or "") != owner_id
+        or str(replacement.get("plan") or "").lower() != "free"
+        or str(replacement.get("region") or "").lower() != region
+        or str(replacement.get("version") or "") != version
+        or (environment_id and replacement_environment != environment_id)
     ):
         raise RotationError("ROTATION_REPLACEMENT_METADATA_MISMATCH")
     target_state = str(replacement.get("status") or "").lower()
@@ -715,10 +726,13 @@ def run_rotation_cycle(
 
     connection_info = render.get_connection_info(target_id)
     new_dsn = str(connection_info.get("internalConnectionString") or "").strip()
-    if not new_dsn or "neon.tech" in (urlsplit(new_dsn).hostname or "").lower():
+    if (
+        not new_dsn
+        or "neon.tech" in (urlsplit(new_dsn).hostname or "").lower()
+        or _same_database(source_url, new_dsn)
+    ):
         raise RotationError("ROTATION_REPLACEMENT_CONNECTION_INVALID")
 
-    _direct_env_keys(render, service_id)
     old_values = {
         "PAPER_EVIDENCE_DATABASE_URL": evidence_env_url,
         "DATABASE_URL": database_env_url,
