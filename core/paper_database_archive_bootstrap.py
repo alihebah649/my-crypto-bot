@@ -531,24 +531,15 @@ def bootstrap_from_environment(venue: str, *, logger=None) -> dict[str, Any] | N
             venue=venue,
             state_key=state_key,
         )
-    except Exception as neon_error:
-        # Neon may be over its monthly compute allowance. The latest verified
-        # R2 snapshot is the independent recovery source in that case.
-        from core.paper_database_r2_backup import restore_latest_r2_backup
-        try:
-            result = restore_latest_r2_backup(
-                local_url,
-                source_id=source_id,
-                venue=venue,
-            )
-            result["recovery_source"] = "CLOUDFLARE_R2"
-            log.warning(
-                "[PAPER-ARCHIVE-BOOTSTRAP] Neon restore unavailable; recovered from R2"
-            )
-        except Exception as r2_error:
-            raise RuntimeError(
-                "PAPER_DATABASE_BOOTSTRAP_FAILED: Neon and R2 restore are unavailable"
-            ) from None
+    except Exception as archive_error:
+        log.error(
+            "[PAPER-ARCHIVE-BOOTSTRAP] Neon restore failed venue=%s error=%s",
+            str(venue or "").strip().upper(),
+            type(archive_error).__name__,
+        )
+        raise RuntimeError(
+            "PAPER_DATABASE_BOOTSTRAP_FAILED: Neon archive restore unavailable"
+        ) from None
     else:
         result["recovery_source"] = "NEON"
     log.info("[PAPER-ARCHIVE-BOOTSTRAP] %s", result)

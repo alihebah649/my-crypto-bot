@@ -94,14 +94,18 @@ def test_bootstrap_venue_filter_keeps_each_exchange_in_its_own_database():
     bybit_sql, bybit_params = _venue_filter("BYBIT")
     main_sql, main_params = _venue_filter("MAIN")
 
-    assert "evidence_type ~*" in okx_sql
-    assert okx_params == (r"(^|_)OKX(_|$)",)
-    assert bybit_params == (r"(^|_)BYBIT(_|$)",)
+    okx_pattern = r"(^|_)OKX(_|$)"
+    bybit_pattern = r"(^|_)BYBIT(_|$)"
+
+    # OKX receives only OKX-tagged evidence; BYBIT receives only BYBIT-tagged
+    # evidence. MAIN keeps its legacy/main rows while excluding both hosted
+    # exchange namespaces. No platform imports another platform's evidence.
+    assert okx_sql == "evidence_type ~* %s"
+    assert okx_params == (okx_pattern,)
+    assert bybit_sql == "evidence_type ~* %s"
+    assert bybit_params == (bybit_pattern,)
     assert "NOT (" in main_sql
-    assert main_params == (
-        r"(^|_)OKX(_|$)",
-        r"(^|_)BYBIT(_|$)",
-    )
+    assert main_params == (okx_pattern, bybit_pattern)
 
 
 def test_bootstrap_rejects_unknown_venue():
