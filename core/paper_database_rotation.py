@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -31,6 +32,8 @@ DEFAULT_POLL_SECONDS = 15 * 60
 FINAL_SYNC_POLL_SECONDS = 5 * 60
 FINAL_VERIFY_WINDOW_SECONDS = 3 * 60
 FINAL_POLL_SECONDS = 60
+DEFAULT_PROVISIONING_TIMEOUT_SECONDS = 120
+DEFAULT_PROVISIONING_POLL_SECONDS = 5
 REQUIRED_DIRECT_ENV_KEYS = (
     "PAPER_EVIDENCE_DATABASE_URL",
     "DATABASE_URL",
@@ -806,8 +809,27 @@ def run_rotation_cycle(
 
 
 def prepare_database_rotation_before_bootstrap(venue: str) -> str:
-    """Preflight before bootstrap; stop old-DB startup after a successful cutover."""
+    """Preflight before bootstrap; never seed from the expired source database."""
     result = run_rotation_cycle(venue)
+    if result == "REPLACEMENT_PROVISIONING":
+        timeout_seconds = _bounded_int(
+            "PAPER_DATABASE_ROTATION_PROVISIONING_TIMEOUT_SECONDS",
+            DEFAULT_PROVISIONING_TIMEOUT_SECONDS,
+            10,
+            5 * 60,
+        )
+        poll_seconds = _bounded_int(
+            "PAPER_DATABASE_ROTATION_PROVISIONING_POLL_SECONDS",
+            DEFAULT_PROVISIONING_POLL_SECONDS,
+            2,
+            30,
+        )
+        deadline = time.monotonic() + timeout_seconds
+        while result == "REPLACEMENT_PROVISIONING" and time.monotonic() < deadline:
+            time.sleep(poll_seconds)
+            result = run_rotation_cycle(venue)
+        if result == "REPLACEMENT_PROVISIONING":
+            raise RotationError("ROTATION_REPLACEMENT_PROVISIONING_TIMEOUT")
     if result == "DEPLOY_TRIGGERED":
         raise RotationDeployTriggered("PAPER_DATABASE_ROTATION_DEPLOY_TRIGGERED")
     return result
