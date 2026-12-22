@@ -196,6 +196,25 @@ def test_final_window_runs_archive_verification(monkeypatch):
     assert api.created_payload is None
 
 
+def test_final_sync_returns_remaining_time_for_safe_worker_wakeup(monkeypatch):
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=20)
+    _configure(monkeypatch, expiry)
+    api = _FakeRenderApi(expiry)
+    monkeypatch.setattr(
+        "core.paper_database_rotation.sync_render_database_to_archive",
+        lambda *args, **kwargs: None,
+    )
+
+    result = run_rotation_cycle(
+        "MAIN",
+        now=expiry - timedelta(minutes=4),
+        api=api,
+    )
+
+    assert result == "FINAL_SYNC:240"
+    assert _final_sync_poll_delay(int(result.partition(":")[2])) == 60
+
+
 def test_expired_database_rotates_only_with_fresh_archive_receipt(monkeypatch):
     expiry = datetime.now(timezone.utc) - timedelta(minutes=2)
     _configure(monkeypatch, expiry)
