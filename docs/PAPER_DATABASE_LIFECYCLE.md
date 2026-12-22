@@ -75,7 +75,7 @@ Each service discovers its workspace, database region, PostgreSQL version, and R
 3. The replacement is bootstrapped from the Neon slice for that venue. The normal bootstrap verification must succeed before the rotation state is marked \`COMPLETE\`.
 4. The old database is **not deleted** by this controller. Render's Free Postgres policy makes an expired database inaccessible and provides a 14-day upgrade grace period before deletion. Keeping deletion out of this automation avoids an irreversible action.
 
-The normal monitor interval is 15 minutes; it checks every 60 seconds while completing the final archive or waiting for replacement provisioning. These are control-plane checks, not market-data polling.
+The normal monitor interval is 15 minutes; it checks every five minutes during the final catch-up window, then every 60 seconds for the final fingerprint checks and while waiting for replacement provisioning. These are control-plane checks, not market-data polling.
 
 ### Failure behavior
 
