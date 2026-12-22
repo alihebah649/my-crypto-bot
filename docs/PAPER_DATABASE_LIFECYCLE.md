@@ -53,7 +53,7 @@ Until a separately tested rotation controller is added, the operator must schedu
 
 The repository now includes a per-service rotation controller. It is disabled by default and does nothing unless `PAPER_DATABASE_ROTATION_ENABLED=1`.
 
-Configure the following directly on each MAIN, OKX, and BYBIT Render service; never share one workspace's API key with another service:
+Configure the following per MAIN, OKX, and BYBIT Render service. The Render API key must be unique to its workspace. The four runtime/cutover variables identified below must be direct service variables; the archive URL, API key, and opt-in switch may be stored in a service-specific linked environment group:
 
 | Variable | Required value |
 |---|---|
@@ -76,7 +76,7 @@ Each service discovers its workspace, database region, PostgreSQL version, and R
 3. The replacement is bootstrapped from the Neon slice for that venue. The normal bootstrap verification must succeed before the rotation state is marked `COMPLETE`.
 4. The old database is **not deleted** by this controller. Render's Free Postgres policy makes an expired database inaccessible and provides a 14-day upgrade grace period before deletion. Keeping deletion out of this automation avoids an irreversible action.
 
-The normal monitor interval is 15 minutes; it checks every five minutes during the final catch-up window, then every 60 seconds for the final fingerprint checks and while waiting for replacement provisioning. These are control-plane checks, not market-data polling.
+The normal monitor interval is 15 minutes; it checks every five minutes during the final catch-up window, then every 60 seconds for the final fingerprint checks and while waiting for replacement provisioning. On a service startup after expiry, preflight waits up to two minutes for an already-created replacement to become available before allowing bootstrap to continue. If provisioning still has not completed, startup fails closed. These are control-plane checks, not market-data polling.
 
 ### Failure behavior
 
