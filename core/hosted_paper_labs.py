@@ -46,6 +46,7 @@ from engine.entry_v2_capture import capture_entry_v2
 from engine.entry_target_rr import calculate_target_rr
 from trade_manager.models import PositionStatus
 from trade_manager.repository import PositionRepository
+from trade_manager.correlation_provider import KlineCorrelationProvider
 from trade_manager.risk_manager import PositionExitDecision, PositionExitReason
 from trade_manager.shadow_integration import ShadowTradeManagerRuntime
 
@@ -318,6 +319,37 @@ class _VenueLab:
             # This lab already owns a venue-specific PostgresPaperLabState.
             # Do not attach it to MAIN's RENDER_SERVICE_ID runtime-state key.
             paper_state_store_enabled=False,
+        )
+        # Each hosted venue lab must calculate correlation from its own
+        # exchange's closed 5m candles. Never borrow MAIN/Binance or another
+        # venue's series for this risk decision.
+        correlation_lookback = int(
+            self.runtime.risk_config.correlation.lookback_candles
+        )
+        self.correlation_provider = KlineCorrelationProvider(
+            repository=self.repository,
+            candle_loader=lambda symbol: (
+                self.stream.get_kline_history(
+                    str(symbol).upper(),
+                    "5m",
+                    correlation_lookback + 1,
+                )
+                if self.stream is not None
+                else []
+            ),
+            lookback_candles=correlation_lookback,
+        )
+        self.runtime.correlation_provider = self.correlation_provider
+        self.runtime.risk_gateway.correlation_provider = self.correlation_provider
+        logger.info(
+            "[HOSTED-PAPER-CORRELATION] venue=%s enabled=%s threshold=%.2f "
+            "lookback=%d provider=%s",
+            self.venue,
+            self.runtime.risk_config.options.enable_correlation_control
+            and self.runtime.risk_config.correlation.enabled,
+            self.runtime.risk_config.correlation.maximum_correlation,
+            correlation_lookback,
+            type(self.correlation_provider).__name__,
         )
         # The MAIN runtime installs this lane-aware account view so Part-6
         # enforces the separate 15-SCALP / 10-SWING ceilings correctly.
