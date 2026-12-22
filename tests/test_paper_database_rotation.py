@@ -40,6 +40,7 @@ class _FakeRenderApi:
         self.env_updates = []
         self.deployed = False
         self.created_payload = None
+        self.expired_connection_unavailable = False
 
     def get_postgres(self, postgres_id):
         if postgres_id == "dpg-replacement":
@@ -81,6 +82,8 @@ class _FakeRenderApi:
         }
 
     def get_connection_info(self, postgres_id):
+        if self.expired_connection_unavailable and postgres_id == "dpg-old":
+            raise AssertionError("expired Postgres connection info must not be requested")
         host = "dpg-old.render.com" if postgres_id == "dpg-old" else "dpg-new.frankfurt-postgres.render.com"
         return {"internalConnectionString": f"postgresql://paper:secret@{host}/paper"}
 
@@ -177,6 +180,7 @@ def test_expired_database_rotates_only_with_fresh_archive_receipt(monkeypatch):
         lambda *a, **kwargs: state_changes.append(kwargs["phase"]),
     )
     api = _FakeRenderApi(expiry)
+    api.expired_connection_unavailable = True
     now = datetime.now(timezone.utc)
 
     result = run_rotation_cycle("BYBIT", now=now, api=api)
@@ -204,6 +208,7 @@ def test_expired_database_fails_closed_without_fresh_archive_receipt(monkeypatch
     _configure(monkeypatch, expiry)
     monkeypatch.setattr("core.paper_database_rotation._load_fresh_receipt", lambda *a, **k: False)
     api = _FakeRenderApi(expiry)
+    api.expired_connection_unavailable = True
     with pytest.raises(RotationError, match="FRESH_ARCHIVE_RECEIPT_REQUIRED"):
         run_rotation_cycle("MAIN", now=datetime.now(timezone.utc), api=api)
     assert api.created_payload is None
@@ -220,6 +225,7 @@ def test_failed_deploy_rolls_environment_back(monkeypatch):
         lambda *a, **kwargs: phases.append(kwargs["phase"]),
     )
     api = _FakeRenderApi(expiry, deploy_error=True)
+    api.expired_connection_unavailable = True
     with pytest.raises(RotationError, match="DEPLOY_REQUEST_FAILED"):
         run_rotation_cycle("MAIN", now=datetime.now(timezone.utc), api=api)
     assert api.deployed
@@ -371,6 +377,7 @@ def test_missing_direct_environment_variable_blocks_cutover(monkeypatch):
     _configure(monkeypatch, expiry)
     monkeypatch.setattr("core.paper_database_rotation._load_fresh_receipt", lambda *a, **k: True)
     api = _FakeRenderApi(expiry)
+    api.expired_connection_unavailable = True
     api.service_env_keys = lambda service_id: {"PAPER_EVIDENCE_DATABASE_URL"}
     with pytest.raises(RotationError, match="DIRECT_SERVICE_ENV_MISSING"):
         run_rotation_cycle("MAIN", now=datetime.now(timezone.utc), api=api)
