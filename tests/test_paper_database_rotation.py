@@ -223,3 +223,114 @@ def test_render_api_does_not_expose_response_text_in_errors():
         api.get_postgres("dpg-id")
     assert str(exc.value) == "RENDER_API_HTTP_403"
     assert "never show this" not in str(exc.value)
+
+
+class _ReceiptCursor:
+    def __init__(self, receipt):
+        self.receipt = receipt
+        self.row = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def execute(self, sql, params=None):
+        if "SELECT verified_at, expires_at, venue" in sql:
+            self.row = self.receipt
+
+    def fetchone(self):
+        return self.row
+
+
+class _ReceiptConnection:
+    def __init__(self, receipt):
+        self.receipt = receipt
+
+    def cursor(self):
+        return _ReceiptCursor(self.receipt)
+
+    def commit(self):
+        return None
+
+    def close(self):
+        return None
+
+
+def test_verified_final_receipt_remains_valid_after_expiry(monkeypatch):
+    from core.paper_database_rotation import _load_fresh_receipt
+
+    expiry = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+    verified = expiry - timedelta(minutes=10)
+    receipt = (verified, expiry, "MAIN")
+    connection = _ReceiptConnection(receipt)
+    monkeypatch.setattr(
+        "core.paper_database_rotation._connect",
+        lambda *args, **kwargs: connection,
+    )
+
+    # Once the Free Postgres has expired it is inaccessible, so a successful
+    # receipt made in the final pre-expiry window remains authoritative.
+    assert _load_fresh_receipt(
+        "postgresql://archive/db",
+        source_id="srv-main",
+        venue="MAIN",
+        postgres_id="dpg-old",
+        expires_at=expiry,
+        max_age_seconds=20 * 60,
+        now=expiry + timedelta(days=3),
+    )
+
+
+def test_final_receipt_must_be_inside_pre_expiry_window():
+    from core.paper_database_rotation import _load_fresh_receipt
+
+    expiry = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+    connection = _ReceiptConnection(
+        (expiry - timedelta(minutes=45), expiry, "OKX")
+    )
+
+    assert not _load_fresh_receipt(
+        "postgresql://archive/db",
+        source_id="srv-okx",
+        venue="OKX",
+        postgres_id="dpg-old",
+        expires_at=expiry,
+        max_age_seconds=20 * 60,
+        now=expiry + timedelta(minutes=2),
+        connect_factory=lambda *_: connection,
+    )
+
+
+def test_final_receipt_rejects_future_timestamp_and_wrong_venue():
+    from core.paper_database_rotation import _load_fresh_receipt
+
+    expiry = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+    now = expiry + timedelta(minutes=1)
+    future_receipt = _ReceiptConnection(
+        (expiry + timedelta(seconds=1), expiry, "BYBIT")
+    )
+    assert not _load_fresh_receipt(
+        "postgresql://archive/db",
+        source_id="srv-bybit",
+        venue="BYBIT",
+        postgres_id="dpg-old",
+        expires_at=expiry,
+        max_age_seconds=20 * 60,
+        now=now,
+        connect_factory=lambda *_: future_receipt,
+    )
+    wrong_venue_receipt = _ReceiptConnection(
+        (expiry - timedelta(minutes=5), expiry, "OKX")
+    )
+    assert not _load_fresh_receipt(
+        "postgresql://archive/db",
+        source_id="srv-bybit",
+        venue="BYBIT",
+        postgres_id="dpg-old",
+        expires_at=expiry,
+        max_age_seconds=20 * 60,
+        now=now,
+        connect_factory=lambda *_: wrong_venue_receipt,
+    )
