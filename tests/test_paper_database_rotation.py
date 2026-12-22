@@ -136,7 +136,9 @@ def test_datetime_parser_normalizes_utc():
 def test_rotation_refuses_neon_as_runtime_database(monkeypatch):
     expiry = datetime.now(timezone.utc) + timedelta(days=2)
     _configure(monkeypatch, expiry)
-    monkeypatch.setenv("PAPER_EVIDENCE_DATABASE_URL", "postgresql://x:y@ep-neon.neon.tech/db")
+    neon_dsn = "postgresql://x:y@ep-neon.neon.tech/db"
+    monkeypatch.setenv("PAPER_EVIDENCE_DATABASE_URL", neon_dsn)
+    monkeypatch.setenv("DATABASE_URL", neon_dsn)
     api = _FakeRenderApi(expiry)
     with pytest.raises(RotationError, match="RUNTIME_DATABASE_MUST_BE_RENDER_POSTGRES"):
         run_rotation_cycle("MAIN", now=datetime.now(timezone.utc), api=api)
@@ -350,3 +352,27 @@ def test_final_receipt_rejects_future_timestamp_and_wrong_venue():
         now=now,
         connect_factory=lambda *_: wrong_venue_receipt,
     )
+
+
+def test_rotation_refuses_runtime_dsn_for_different_render_database(monkeypatch):
+    expiry = datetime.now(timezone.utc) + timedelta(days=2)
+    _configure(monkeypatch, expiry)
+    monkeypatch.setenv(
+        "PAPER_EVIDENCE_DATABASE_URL",
+        "postgresql://paper:old@dpg-another.render.com/paper",
+    )
+    api = _FakeRenderApi(expiry)
+    with pytest.raises(RotationError, match="RUNTIME_DSN_MISMATCH"):
+        run_rotation_cycle("MAIN", now=datetime.now(timezone.utc), api=api)
+    assert api.created_payload is None
+
+
+def test_missing_direct_environment_variable_blocks_cutover(monkeypatch):
+    expiry = datetime.now(timezone.utc) - timedelta(minutes=2)
+    _configure(monkeypatch, expiry)
+    monkeypatch.setattr("core.paper_database_rotation._load_fresh_receipt", lambda *a, **k: True)
+    api = _FakeRenderApi(expiry)
+    api.service_env_keys = lambda service_id: {"PAPER_EVIDENCE_DATABASE_URL"}
+    with pytest.raises(RotationError, match="DIRECT_SERVICE_ENV_MISSING"):
+        run_rotation_cycle("MAIN", now=datetime.now(timezone.utc), api=api)
+    assert api.created_payload is None
