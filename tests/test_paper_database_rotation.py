@@ -42,8 +42,20 @@ class _FakeRenderApi:
         self.created_payload = None
 
     def get_postgres(self, postgres_id):
+        if postgres_id == "dpg-replacement":
+            return {
+                "id": postgres_id,
+                "name": "paper-bybit-service01-20261231",
+                "plan": "free",
+                "region": "frankfurt",
+                "version": "16",
+                "status": "available",
+                "environmentId": "env-example",
+                "owner": {"id": "tea-example"},
+            }
         return {
             "id": postgres_id,
+            "name": "paper-current",
             "plan": "free",
             "region": "frankfurt",
             "version": "16",
@@ -60,8 +72,11 @@ class _FakeRenderApi:
         return {
             "id": "dpg-replacement",
             "name": payload["name"],
+            "name": payload["name"],
             "plan": "free",
             "region": payload["region"],
+            "version": payload["version"],
+            "environmentId": payload.get("environmentId"),
             "status": "available",
             "owner": {"id": payload["ownerId"]},
         }
