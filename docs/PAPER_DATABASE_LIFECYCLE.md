@@ -83,6 +83,7 @@ The normal monitor interval is 15 minutes; it checks every five minutes during t
 - Neon unavailable, stale/incomplete archive receipt, a venue mismatch, an unknown DB state, a missing direct env var, or insufficient Render API permissions all block rotation.
 - Environment updates are applied individually, never by replacing the service's entire environment-variable list. If a later update or deploy trigger fails, completed updates are rolled back to their previous values.
 - A failed bootstrap stops service startup rather than creating an empty Paper account.
+- The monitor runs inside its own Render service. If that service is suspended or out of Free instance hours during the final archive window, it cannot create a fresh receipt; a later startup will fail closed rather than rotate from stale Neon data.
 - The existing database is retained; the controller never deletes it or any archive records.
 - This controller is not zero-downtime on the Free plan. The source DB becomes inaccessible at expiry, and the replacement is created afterwards.
 
