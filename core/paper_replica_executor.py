@@ -12,6 +12,7 @@ from typing import Mapping
 from core.execution_models import (
     ExecutionContext,
     ExecutionRequest,
+    OrderSide,
     ExecutionResult,
     ExecutionSource,
     OrderType,
@@ -158,7 +159,9 @@ class PaperReplicaExecutor:
 
         request = ExecutionRequest(
             symbol=position.symbol,
-            side=instruction.side,
+            # A close is always a spot SELL; never trust a mutable or
+            # externally reconstructed side value at the final execution boundary.
+            side=OrderSide.SELL,
             order_type=OrderType.MARKET,
             price=price,
             quantity=quantity,

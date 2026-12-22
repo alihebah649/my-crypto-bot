@@ -103,7 +103,9 @@ class QuantBacktestEngine:
                     raise ValueError("Backtest entry and target prices overflowed")
                 
                 exit_idx = n - 1
-                exit_price = close[-1]
+                # End-of-data exits are SELL fills too; apply adverse sell-side
+                # slippage consistently with stop-loss and take-profit exits.
+                exit_price = close[-1] * (1.0 - self.slippage_rate)
                 exit_reason = "End of Data"
                 
                 # البحث عن أول شمعة تضرب الهدف أو الوقف
@@ -122,8 +124,15 @@ class QuantBacktestEngine:
                 
                 # حساب العائد الإجمالي والصافي بعد خصم الرسوم (دخول وخروج)
                 gross_return = (exit_price - entry_price) / entry_price
-                net_return = gross_return - (self.fee_rate * 2.0)
-                if not math.isfinite(gross_return) or not math.isfinite(net_return):
+                # Fees are charged on the actual quote notional of each fill.
+                # Express both amounts relative to entry notional so they can be
+                # subtracted from the trade return without assuming equal notionals.
+                entry_fee_return = self.fee_rate
+                exit_fee_return = (exit_price * self.fee_rate) / entry_price
+                net_return = gross_return - entry_fee_return - exit_fee_return
+                if not all(math.isfinite(value) for value in (
+                    gross_return, entry_fee_return, exit_fee_return, net_return,
+                )):
                     raise ValueError("Backtest return calculation overflowed")
                 
                 duration = exit_idx - entry_idx
@@ -133,6 +142,9 @@ class QuantBacktestEngine:
                     "exit_time": timestamps[exit_idx],
                     "entry_price": entry_price,
                     "exit_price": exit_price,
+                    "gross_return": gross_return,
+                    "entry_fee_return": entry_fee_return,
+                    "exit_fee_return": exit_fee_return,
                     "return": net_return,
                     "reason": exit_reason,
                     "duration": duration

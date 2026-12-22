@@ -29,6 +29,7 @@ from core.postgres_evidence_store import PostgresEvidenceStore, database_url_fro
 from core.brain_market_regime import derive_market_breadth
 from core.brain_shadow_binding import attach_brain_shadow_entry
 from core.mtf_context_cache import MTFContextCache
+from core.entry_freshness_audit import audit_5m_entry_freshness
 from core.market_data_manager import MarketDataManager, PersistentMarketDataCache
 from core.market_data_source_policy import (
     market_data_policy_label,
@@ -1116,6 +1117,54 @@ def _score_symbol_with_mtf(symbol, ticker, candles_15m, candles_5m):
         scored["market_data_source"] = str(
             ticker.get("market_data_source", "UNKNOWN")
         ).upper()
+
+        # MAIN must not turn stale cache fallback into an entry decision. 5m is
+        # the trigger/confirmation candle; 15m is the setup candle. The gate is
+        # applied after scoring so the audit retains the would-be score while
+        # only preventing a BUY from reaching Trade Manager.
+        captured_at = time.time()
+        audit_5m = audit_5m_entry_freshness(
+            candles_5m=candles_5m if isinstance(candles_5m, list) else [],
+            captured_at=captured_at,
+        )
+        audit_15m = audit_5m_entry_freshness(
+            candles_5m=candles_15m if isinstance(candles_15m, list) else [],
+            captured_at=captured_at,
+        )
+        setup_age = audit_15m.get("decision_candle_age_seconds")
+        setup_close_ms = audit_15m.get("decision_candle_close_time_ms")
+        setup_fresh = False
+        try:
+            setup_age = float(setup_age)
+            setup_close_ms = float(setup_close_ms)
+            setup_fresh = (
+                math.isfinite(setup_age)
+                and 0.0 <= setup_age <= 930.0
+                and math.isfinite(setup_close_ms)
+                and setup_close_ms <= captured_at * 1000.0
+            )
+        except (TypeError, ValueError, OverflowError):
+            setup_fresh = False
+
+        trigger_fresh = audit_5m.get("state") in {"FRESH", "RECENT"}
+        setup_available = audit_15m.get("decision_candle_close_time_ms") is not None
+        scored["main_entry_freshness"] = {
+            "allowed": bool(trigger_fresh and setup_available and setup_fresh),
+            "trigger_state": audit_5m.get("state", "UNKNOWN"),
+            "trigger_age_seconds": audit_5m.get("decision_candle_age_seconds"),
+            "setup_age_seconds": setup_age if isinstance(setup_age, (int, float)) else audit_15m.get("decision_candle_age_seconds"),
+            "reason": (
+                "PASS" if trigger_fresh and setup_available and setup_fresh
+                else "MAIN_5M_TRIGGER_STALE_OR_UNKNOWN" if not trigger_fresh
+                else "MAIN_15M_SETUP_STALE_OR_UNKNOWN"
+            ),
+        }
+        if scored.get("signal") == "BUY" and not scored["main_entry_freshness"]["allowed"]:
+            scored["signal"] = "HOLD"
+            reasons = scored.get("reasons")
+            if not isinstance(reasons, list):
+                reasons = []
+            scored["reasons"] = [*reasons, scored["main_entry_freshness"]["reason"]]
     return scored
 
 

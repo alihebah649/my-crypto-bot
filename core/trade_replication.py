@@ -50,6 +50,8 @@ class MasterTradeIntent:
             raise ValueError("side must be a supported OrderSide")
         if not isinstance(self.action, ReplicationAction):
             raise ValueError("action must be a supported ReplicationAction")
+        if self.action is ReplicationAction.CLOSE and self.side is not OrderSide.SELL:
+            raise ValueError("CLOSE intent must use SELL side")
 
         numeric_fields = {
             "reference_capital": self.reference_capital,
@@ -204,6 +206,8 @@ class ReplicaInstruction:
             raise ValueError("replica instruction identity fields must not be empty")
         if not isinstance(self.side, OrderSide) or not isinstance(self.action, ReplicationAction):
             raise ValueError("replica instruction side and action must be supported enums")
+        if self.action is ReplicationAction.CLOSE and self.side is not OrderSide.SELL:
+            raise ValueError("CLOSE replica instruction must use SELL side")
         numeric_fields = {
             "target_quote_value": self.target_quote_value,
             "close_fraction": self.close_fraction,
