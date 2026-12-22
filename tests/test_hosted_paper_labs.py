@@ -1261,6 +1261,18 @@ def test_hosted_bybit_and_okx_labs_wire_venue_local_correlation_providers():
 
     runner = _runner(FakeDatabase())
     try:
+        anchor_ms = int(time.time() * 1000)
+        expected_rows = []
+        interval_ms = 5 * 60 * 1000
+        for index in range(35):
+            open_time = anchor_ms - (37 - index) * interval_ms
+            expected_rows.append({
+                "open_time": open_time,
+                "close_time": open_time + interval_ms - 1,
+                "close": 100.0 + index * 0.7 + (index % 4) * 0.02,
+                "is_closed": True,
+            })
+
         for venue in ("BYBIT", "OKX"):
             lab = runner.labs[venue]
             provider = lab.runtime.risk_gateway.correlation_provider
@@ -1268,7 +1280,31 @@ def test_hosted_bybit_and_okx_labs_wire_venue_local_correlation_providers():
             assert provider is lab.runtime.correlation_provider
             assert provider.repository is lab.repository
             assert provider.lookback_candles == lab.runtime.risk_config.correlation.lookback_candles
-            assert provider.get_score("ETHUSDT") == 0.0
+
+            lab.repository.add(Position(
+                position_id=f"{venue.lower()}-correlation-existing",
+                symbol="BTCUSDT",
+                side=PositionSide.LONG,
+                status=PositionStatus.OPEN,
+                quantity=0.1,
+                entry_price=100.0,
+                current_price=100.0,
+                stop_loss=95.0,
+                take_profit=110.0,
+            ))
+            requested = []
+
+            def load_venue_candles(symbol, interval, limit, *, _venue=venue):
+                requested.append((_venue, symbol, interval, limit))
+                return expected_rows[-limit:]
+
+            lab.stream.get_kline_history = load_venue_candles
+            score = provider.get_score("ETHUSDT")
+
+            assert score == pytest.approx(1.0, abs=1e-9)
+            assert {item[0] for item in requested} == {venue}
+            assert {item[1] for item in requested} == {"BTCUSDT", "ETHUSDT"}
+            assert all(item[2] == "5m" for item in requested)
     finally:
         runner.close()
 
