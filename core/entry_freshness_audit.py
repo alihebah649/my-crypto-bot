@@ -116,13 +116,13 @@ def audit_5m_entry_freshness(
 
 
 def entry_execution_freshness_allowed(audit: dict[str, Any] | None, trade_mode: str) -> bool:
-    """Allow execution unless a SCALP entry explicitly uses stale 5m data.
+    """Block a stale 5m decision candle for either strategy lane.
 
-    This is a data-integrity guard, not a strategy threshold: it only blocks a
-    SCALP execution when the existing freshness audit classifies the 5m
-    decision candle as ``STALE``. SWING behavior and unknown/missing audit
-    states remain unchanged.
+    SCALP uses 5m as its trigger; SWING uses 5m as its confirmation. This is a
+    data-integrity guard, not a strategy threshold, and does not change either
+    lane's scoring or entry rules. Unknown/missing audit states retain their
+    existing behavior until their separate fail-closed policy is reviewed.
     """
     mode = str(trade_mode or "").upper()
     state = str((audit or {}).get("state") or "").upper()
-    return not (mode == "SCALP" and state == "STALE")
+    return not (mode in {"SCALP", "SWING"} and state == "STALE")

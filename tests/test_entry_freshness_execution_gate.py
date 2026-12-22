@@ -6,9 +6,9 @@ def test_fresh_and_recent_data_allow_scalp():
     assert entry_execution_freshness_allowed({"state": "RECENT"}, "SCALP") is True
 
 
-def test_stale_data_blocks_only_scalp():
+def test_stale_5m_decision_data_blocks_both_strategy_lanes():
     assert entry_execution_freshness_allowed({"state": "STALE"}, "SCALP") is False
-    assert entry_execution_freshness_allowed({"state": "STALE"}, "SWING") is True
+    assert entry_execution_freshness_allowed({"state": "STALE"}, "SWING") is False
 
 
 def test_missing_or_unknown_freshness_preserves_existing_behavior():

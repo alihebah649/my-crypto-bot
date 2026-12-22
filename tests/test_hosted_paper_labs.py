@@ -1254,6 +1254,121 @@ def test_hosted_lab_does_not_repost_already_persisted_outcomes(monkeypatch):
         runner.close()
 
 
+
+
+def test_hosted_bybit_and_okx_labs_wire_venue_local_correlation_providers():
+    from trade_manager.correlation_provider import KlineCorrelationProvider
+
+    runner = _runner(FakeDatabase())
+    try:
+        anchor_ms = int(time.time() * 1000)
+        expected_rows = []
+        interval_ms = 5 * 60 * 1000
+        for index in range(35):
+            open_time = anchor_ms - (37 - index) * interval_ms
+            expected_rows.append({
+                "open_time": open_time,
+                "close_time": open_time + interval_ms - 1,
+                "close": 100.0 + index * 0.7 + (index % 4) * 0.02,
+                "is_closed": True,
+            })
+
+        for venue in ("BYBIT", "OKX"):
+            lab = runner.labs[venue]
+            provider = lab.runtime.risk_gateway.correlation_provider
+            assert isinstance(provider, KlineCorrelationProvider)
+            assert provider is lab.runtime.correlation_provider
+            assert provider.repository is lab.repository
+            assert provider.lookback_candles == lab.runtime.risk_config.correlation.lookback_candles
+
+            lab.repository.add(Position(
+                position_id=f"{venue.lower()}-correlation-existing",
+                symbol="BTCUSDT",
+                side=PositionSide.LONG,
+                status=PositionStatus.OPEN,
+                quantity=0.1,
+                entry_price=100.0,
+                current_price=100.0,
+                stop_loss=95.0,
+                take_profit=110.0,
+            ))
+            requested = []
+
+            def load_venue_candles(symbol, interval, limit, *, _venue=venue):
+                requested.append((_venue, symbol, interval, limit))
+                return expected_rows[-limit:]
+
+            lab.stream.get_kline_history = load_venue_candles
+            score = provider.get_score("ETHUSDT")
+
+            assert score == pytest.approx(1.0, abs=1e-9)
+            assert {item[0] for item in requested} == {venue}
+            assert {item[1] for item in requested} == {"BTCUSDT", "ETHUSDT"}
+            assert all(item[2] == "5m" for item in requested)
+    finally:
+        runner.close()
+
+
+
+
+def test_hosted_correlation_risk_gate_keeps_existing_080_limit():
+    from trade_manager.integration_contracts import RiskSizingRequest
+
+    runner = _runner(FakeDatabase())
+    try:
+        anchor_ms = int(time.time() * 1000)
+        interval_ms = 5 * 60 * 1000
+        rows = [
+            {
+                "open_time": anchor_ms - (37 - index) * interval_ms,
+                "close_time": anchor_ms - (37 - index) * interval_ms + interval_ms - 1,
+                "close": 100.0 + index * 0.75 + (index % 4) * 0.03,
+                "is_closed": True,
+            }
+            for index in range(35)
+        ]
+
+        for venue in ("BYBIT", "OKX"):
+            lab = runner.labs[venue]
+            assert lab.runtime.risk_config.correlation.maximum_correlation == pytest.approx(0.80)
+            lab.repository.add(Position(
+                position_id=f"{venue.lower()}-correlation-risk-position",
+                symbol="BTCUSDT",
+                side=PositionSide.LONG,
+                status=PositionStatus.OPEN,
+                quantity=0.1,
+                entry_price=100.0,
+                current_price=100.0,
+                stop_loss=95.0,
+                take_profit=110.0,
+            ))
+            lab.stream.get_kline_history = lambda _symbol, _interval, limit: rows[-limit:]
+            lab.runtime.update_market(
+                "ETHUSDT",
+                price=100.0,
+                bid=99.95,
+                ask=100.05,
+                spread_percent=0.10,
+                atr=1.0,
+                volume_usdt=1_000_000.0,
+                ema100=99.0,
+            )
+
+            approval = lab.runtime.risk_gateway.approve(RiskSizingRequest(
+                symbol="ETHUSDT",
+                entry_price=100.0,
+                stop_loss=98.0,
+                account_equity=1_000.0,
+                free_balance=1_000.0,
+                leverage=1.0,
+                trade_mode="SCALP",
+            ))
+
+            assert approval.approved is False
+            assert approval.reason == "CORRELATION_LIMIT"
+    finally:
+        runner.close()
+
 def test_hosted_lab_entry_capture_retention_is_bounded_per_venue():
     runner = _runner(FakeDatabase())
     try:
@@ -1266,7 +1381,7 @@ def test_hosted_lab_entry_capture_retention_is_bounded_per_venue():
 
 
 
-def test_hosted_scalp_freshness_guard_matches_main_five_minute_audit():
+def test_hosted_freshness_guard_blocks_stale_5m_data_for_both_lanes():
     from core.entry_freshness_audit import (
         audit_5m_entry_freshness,
         entry_execution_freshness_allowed,
@@ -1289,7 +1404,7 @@ def test_hosted_scalp_freshness_guard_matches_main_five_minute_audit():
     assert audit["state"] == "STALE"
     assert audit["decision_candle_age_seconds"] == pytest.approx(400.0, abs=0.002)
     assert entry_execution_freshness_allowed(audit, "SCALP") is False
-    assert entry_execution_freshness_allowed(audit, "SWING") is True
+    assert entry_execution_freshness_allowed(audit, "SWING") is False
 
 
 def test_hosted_swing_candidate_obeys_symbol_loss_cooldown():

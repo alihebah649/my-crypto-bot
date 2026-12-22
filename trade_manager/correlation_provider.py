@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 from typing import Any, Callable, Iterable
 
 import pandas as pd
@@ -74,12 +75,32 @@ class KlineCorrelationProvider:
             return None
 
         points: dict[int, float] = {}
+        now_ms = time.time() * 1000.0
         for row in rows:
             try:
                 open_time = int(row.get("open_time"))
                 close = float(row.get("close"))
-            except (AttributeError, TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError, OverflowError):
                 continue
+
+            # WebSocket history contains the forming candle as well as closed
+            # candles. Explicitly reject it; for REST rows without is_closed,
+            # require a close_time that proves the bar has ended.
+            closed_flag = row.get("is_closed")
+            if closed_flag is False:
+                continue
+            close_time_raw = row.get("close_time")
+            if close_time_raw is None:
+                if closed_flag is not True:
+                    continue
+            else:
+                try:
+                    close_time = float(close_time_raw)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(close_time) or close_time > now_ms:
+                    continue
+
             if open_time <= 0 or not math.isfinite(close) or close <= 0:
                 continue
             points[open_time] = close
