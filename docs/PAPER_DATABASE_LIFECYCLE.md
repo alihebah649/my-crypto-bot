@@ -49,6 +49,46 @@ A Free Render Postgres database expires 30 days after creation. Render permits o
 
 Until a separately tested rotation controller is added, the operator must schedule the archive/rotation procedure before the expiry date. Never delete or allow the old database to expire until the archive is current and the service-specific restore has been verified. Free database replacement may require downtime because the workspace's one-Free-Postgres limit prevents relying on two active Free databases at once.
 
+## Opt-in automated Free database rotation
+
+The repository now includes a per-service rotation controller. It is disabled by default and does nothing unless \`PAPER_DATABASE_ROTATION_ENABLED=1\`.
+
+Configure the following directly on each MAIN, OKX, and BYBIT Render service; never share one workspace's API key with another service:
+
+| Variable | Required value |
+|---|---|
+| \`RENDER_API_KEY\` | Render API key scoped only to that service's workspace, with the minimum permissions to read/create Postgres, read the service's direct environment variables, update its environment variables, and trigger its deploy |
+| \`PAPER_RENDER_POSTGRES_ID\` | Current Render Postgres ID owned by that service |
+| \`PAPER_DATABASE_ROTATION_ENABLED\` | Leave \`0\` until the service's Render DB DSN and archive are correctly wired; set to \`1\` only after a successful rehearsal |
+| \`PAPER_EVIDENCE_DATABASE_URL\` | The service's current Render internal Postgres URL |
+| \`DATABASE_URL\` | Same current Render internal Postgres URL |
+| \`PAPER_ARCHIVE_DATABASE_URL\` | Neon archive URL |
+
+The four service variables \`PAPER_EVIDENCE_DATABASE_URL\`, \`DATABASE_URL\`, \`PAPER_RENDER_POSTGRES_ID\`, and \`PAPER_ARCHIVE_BOOTSTRAP_ON_START\` must exist as direct service variables. Render's service-level environment-variable API does not update variables inherited only from a linked environment group. The controller refuses the cutover when any required direct key is missing.
+
+Each service discovers its workspace, database region, PostgreSQL version, and Render environment from its current Postgres resource. It creates a uniquely named Free replacement only after the current Free database has expired, reuses that replacement on retries, waits until its status is \`available\`, then updates only the four required direct service variables and triggers a deploy. The replacement inherits the current database's region, PostgreSQL version, workspace, and environment.
+
+### Cutover gates
+
+1. During the last 30 minutes before expiry, the controller runs a final Render-to-Neon sync and compares row counts plus deterministic content fingerprints. MAIN also verifies its runtime snapshot, position history, and complete history manifest. OKX and BYBIT each verify their own lab-state record. The receipt is written to Neon only after every check matches.
+2. After expiry, the controller requires a receipt for the exact service, venue, and source Postgres ID, no older than the configured freshness window (default 20 minutes). No receipt means no replacement cutover.
+3. The replacement is bootstrapped from the Neon slice for that venue. The normal bootstrap verification must succeed before the rotation state is marked \`COMPLETE\`.
+4. The old database is **not deleted** by this controller. Render's Free Postgres policy makes an expired database inaccessible and provides a 14-day upgrade grace period before deletion. Keeping deletion out of this automation avoids an irreversible action.
+
+The normal monitor interval is 15 minutes; it checks every 60 seconds while completing the final archive or waiting for replacement provisioning. These are control-plane checks, not market-data polling.
+
+### Failure behavior
+
+- Neon unavailable, stale/incomplete archive receipt, a venue mismatch, an unknown DB state, a missing direct env var, or insufficient Render API permissions all block rotation.
+- Environment updates are applied individually, never by replacing the service's entire environment-variable list. If a later update or deploy trigger fails, completed updates are rolled back to their previous values.
+- A failed bootstrap stops service startup rather than creating an empty Paper account.
+- The existing database is retained; the controller never deletes it or any archive records.
+- This controller is not zero-downtime on the Free plan. The source DB becomes inaccessible at expiry, and the replacement is created afterwards.
+
+Render references: [Free Postgres limits and expiry](https://render.com/docs/free), [Create Postgres API](https://api-docs.render.com/reference/create-postgres), [Retrieve connection info](https://api-docs.render.com/reference/retrieve-postgres-connection-info), [Update one service environment variable](https://api-docs.render.com/reference/update-env-var), and [Trigger deploy](https://api-docs.render.com/reference/create-deploy).
+
+This code change does not provision API keys, alter any Render environment, create databases, or trigger deployments. The controller remains disabled until each service is deliberately configured.
+
 ## Safety boundaries
 
 - PAPER_ONLY remains mandatory.
