@@ -116,13 +116,24 @@ def audit_5m_entry_freshness(
 
 
 def entry_execution_freshness_allowed(audit: dict[str, Any] | None, trade_mode: str) -> bool:
-    """Allow execution unless a SCALP entry explicitly uses stale 5m data.
-
-    This is a data-integrity guard, not a strategy threshold: it only blocks a
-    SCALP execution when the existing freshness audit classifies the 5m
-    decision candle as ``STALE``. SWING behavior and unknown/missing audit
-    states remain unchanged.
-    """
+    """Legacy/main entry gate; retain its established SCALP-only stale veto."""
     mode = str(trade_mode or "").upper()
     state = str((audit or {}).get("state") or "").upper()
     return not (mode == "SCALP" and state == "STALE")
+
+
+def hosted_paper_entry_freshness_allowed(
+    audit: dict[str, Any] | None,
+    trade_mode: str,
+) -> bool:
+    """Require known, non-stale 5m decision data for both hosted Paper lanes.
+
+    5m is the SCALP trigger and the SWING confirmation. This stricter rule is
+    scoped to the independent hosted Paper labs and does not alter MAIN's
+    existing entry-gate contract.
+    """
+    mode = str(trade_mode or "").upper()
+    state = str((audit or {}).get("state") or "").upper()
+    if mode not in {"SCALP", "SWING"}:
+        return False
+    return state in {"FRESH", "RECENT"}
