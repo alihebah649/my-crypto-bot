@@ -163,7 +163,7 @@ def test_final_window_runs_archive_verification(monkeypatch):
         "core.paper_database_rotation.verify_and_record_final_archive",
         lambda *args, **kwargs: calls.append((args, kwargs)) or {"status": "VERIFIED", "evidence_rows": 4},
     )
-    assert run_rotation_cycle("OKX", now=expiry - timedelta(minutes=20), api=api) == "ARCHIVE_VERIFIED"
+    assert run_rotation_cycle("OKX", now=expiry - timedelta(minutes=2), api=api) == "ARCHIVE_VERIFIED"
     assert len(calls) == 1
     assert api.created_payload is None
 
