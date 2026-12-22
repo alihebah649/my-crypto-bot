@@ -17,8 +17,8 @@ class _Repository:
         return list(self._positions)
 
 
-def _closed_rows(*, count: int = 35, base: float = 100.0):
-    now_ms = int(time.time() * 1000)
+def _closed_rows(*, count: int = 35, base: float = 100.0, now_ms: int | None = None):
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     interval_ms = 5 * 60 * 1000
     rows = []
     for index in range(count):
@@ -36,12 +36,13 @@ def _closed_rows(*, count: int = 35, base: float = 100.0):
 
 
 def test_correlation_uses_only_closed_5m_candles():
+    anchor_ms = int(time.time() * 1000)
     history = {
-        "ETHUSDT": _closed_rows(base=100.0),
-        "BTCUSDT": _closed_rows(base=250.0),
+        "ETHUSDT": _closed_rows(base=100.0, now_ms=anchor_ms),
+        "BTCUSDT": _closed_rows(base=100.0, now_ms=anchor_ms),
     }
     # A forming candle with an extreme price must not affect the correlation.
-    future_open = int(time.time() * 1000) - 30_000
+    future_open = anchor_ms - 30_000
     interval_ms = 5 * 60 * 1000
     history["ETHUSDT"].append(
         {
