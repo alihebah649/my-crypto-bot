@@ -53,10 +53,13 @@ def archive_sync_interval_seconds() -> int:
 
 def _database_identity(dsn: str) -> tuple[str, str, str, str]:
     parsed = urlsplit(str(dsn or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme in {"postgres", "postgresql"}:
+        scheme = "postgresql"
     return (
-        (parsed.scheme or "").lower(),
+        scheme,
         (parsed.hostname or "").lower(),
-        str(parsed.port or ""),
+        str(parsed.port or 5432),
         (parsed.path or "").rstrip("/"),
     )
 
