@@ -71,7 +71,7 @@ Each service discovers its workspace, database region, PostgreSQL version, and R
 ### Cutover gates
 
 1. During the last 30 minutes before expiry, the controller runs a final Render-to-Neon sync and compares row counts plus deterministic content fingerprints. MAIN also verifies its runtime snapshot, position history, and complete history manifest. OKX and BYBIT each verify their own lab-state record. The receipt is written to Neon only after every check matches.
-2. After expiry, the controller requires a receipt for the exact service, venue, and source Postgres ID, no older than the configured freshness window (default 20 minutes). No receipt means no replacement cutover.
+2. After expiry, the controller requires a receipt for the exact service, venue, source Postgres ID, and expiry time. It must have been verified during the final 20 minutes before expiry. That receipt remains usable after expiry because Render makes the expired source database inaccessible, so it cannot accept further writes. No receipt means no replacement cutover.
 3. The replacement is bootstrapped from the Neon slice for that venue. The normal bootstrap verification must succeed before the rotation state is marked \`COMPLETE\`.
 4. The old database is **not deleted** by this controller. Render's Free Postgres policy makes an expired database inaccessible and provides a 14-day upgrade grace period before deletion. Keeping deletion out of this automation avoids an irreversible action.
 
