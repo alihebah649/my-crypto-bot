@@ -125,3 +125,9 @@ def test_jsonb_payloads_are_serialized_explicitly():
 def test_jsonb_payload_serializer_rejects_non_finite_values():
     with pytest.raises(ValueError):
         _json_text({"cash": float("nan")})
+
+
+def test_same_postgres_database_normalizes_default_port_and_scheme():
+    left = "postgres://user:secret@db.example.com/archive"
+    right = "postgresql://other:password@db.example.com:5432/archive?sslmode=require"
+    assert _same_database(left, right)

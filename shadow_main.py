@@ -16,11 +16,25 @@ from core.paper_database_archive_bootstrap import (
     bootstrap_from_environment as _bootstrap_paper_archive_database,
 )
 from core.paper_database_archive_sync import start_paper_archive_sync_worker
+from core.paper_database_rotation import (
+    RotationDeployTriggered as _PaperRotationDeployTriggered,
+    prepare_database_rotation_before_bootstrap as _prepare_paper_database_rotation,
+    start_paper_database_rotation_worker,
+)
 
 # An opt-in, resumable first-start migration copies the existing Neon account,
 # open positions and venue-scoped evidence into the new local Render database.
 # It runs before the legacy runtime is imported so no empty-account bootstrap
 # can occur ahead of the migration.
+try:
+    _prepare_paper_database_rotation("MAIN")
+except _PaperRotationDeployTriggered:
+    print(
+        "[PAPER-DB-ROTATION] replacement database configured; waiting for Render deploy",
+        flush=True,
+    )
+    raise SystemExit(0)
+
 try:
     _bootstrap_paper_archive_database("MAIN")
 except Exception as exc:
@@ -4560,6 +4574,10 @@ if __name__ == "__main__":
     _paper_archive_sync_thread = start_paper_archive_sync_worker(
         source_url=database_url_from_env(),
         source_id=os.getenv("RENDER_SERVICE_ID", ""),
+        logger=_legacy.logger,
+    )
+    _paper_database_rotation_thread = start_paper_database_rotation_worker(
+        "MAIN",
         logger=_legacy.logger,
     )
     _start_linked_entry_outcome_forensics()
