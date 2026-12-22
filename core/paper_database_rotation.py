@@ -647,22 +647,38 @@ def run_rotation_cycle(
         if remaining > timedelta(seconds=FINAL_VERIFY_WINDOW_SECONDS):
             # Keep the incremental Neon cursor current during the final window.
             # Reserve the full fingerprint pass for the last three minutes.
-            sync_render_database_to_archive(
+            try:
+                sync_render_database_to_archive(
+                    source_url,
+                    archive_url,
+                    source_id=service_id,
+                    connect_factory=connect_factory,
+                )
+            except Exception as exc:
+                LOGGER.warning(
+                    "[PAPER-DB-ROTATION] final catch-up deferred venue=%s reason=%s",
+                    normalized_venue,
+                    type(exc).__name__,
+                )
+                return "FINAL_SYNC_FAILED"
+            return "FINAL_SYNC"
+        try:
+            result = verify_and_record_final_archive(
                 source_url,
                 archive_url,
                 source_id=service_id,
+                venue=normalized_venue,
+                source_postgres_id=postgres_id,
+                expires_at=expiry,
                 connect_factory=connect_factory,
             )
-            return "FINAL_SYNC"
-        result = verify_and_record_final_archive(
-            source_url,
-            archive_url,
-            source_id=service_id,
-            venue=normalized_venue,
-            source_postgres_id=postgres_id,
-            expires_at=expiry,
-            connect_factory=connect_factory,
-        )
+        except Exception as exc:
+            LOGGER.warning(
+                "[PAPER-DB-ROTATION] final verification deferred venue=%s reason=%s",
+                normalized_venue,
+                type(exc).__name__,
+            )
+            return "FINAL_VERIFY_FAILED"
         LOGGER.info(
             "[PAPER-DB-ROTATION] final archive verified venue=%s evidence_rows=%s",
             normalized_venue,
@@ -865,6 +881,8 @@ def start_paper_database_rotation_worker(
                     delay = FINAL_POLL_SECONDS
                 elif result == "FINAL_SYNC":
                     delay = FINAL_SYNC_POLL_SECONDS
+                elif result in {"FINAL_SYNC_FAILED", "FINAL_VERIFY_FAILED"}:
+                    delay = FINAL_POLL_SECONDS
             except RotationDeployTriggered:
                 return
             except Exception as exc:
