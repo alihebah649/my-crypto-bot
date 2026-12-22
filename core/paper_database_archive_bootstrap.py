@@ -542,6 +542,30 @@ def bootstrap_from_environment(venue: str, *, logger=None) -> dict[str, Any] | N
         ) from None
     else:
         result["recovery_source"] = "NEON"
+        target_postgres_id = str(os.getenv("PAPER_RENDER_POSTGRES_ID") or "").strip()
+        if target_postgres_id:
+            try:
+                from core.paper_database_rotation import mark_rotation_bootstrap_complete
+
+                completed = mark_rotation_bootstrap_complete(
+                    archive_url=archive_url,
+                    source_id=source_id,
+                    venue=venue,
+                    target_postgres_id=target_postgres_id,
+                )
+                if completed:
+                    log.info(
+                        "[PAPER-DB-ROTATION] new Render database bootstrap verified venue=%s",
+                        str(venue or "").strip().upper(),
+                    )
+            except Exception as rotation_error:
+                # Bootstrap itself has already verified the new local account.
+                # A missing lifecycle acknowledgement must not bypass that check.
+                log.warning(
+                    "[PAPER-DB-ROTATION] completion acknowledgement deferred venue=%s reason=%s",
+                    str(venue or "").strip().upper(),
+                    type(rotation_error).__name__,
+                )
     log.info("[PAPER-ARCHIVE-BOOTSTRAP] %s", result)
     return result
 
