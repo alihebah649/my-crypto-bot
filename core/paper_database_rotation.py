@@ -28,6 +28,8 @@ RENDER_API_BASE = "https://api.render.com/v1"
 DEFAULT_FINAL_WINDOW_SECONDS = 30 * 60
 DEFAULT_RECEIPT_MAX_AGE_SECONDS = 20 * 60
 DEFAULT_POLL_SECONDS = 15 * 60
+FINAL_SYNC_POLL_SECONDS = 5 * 60
+FINAL_VERIFY_WINDOW_SECONDS = 3 * 60
 FINAL_POLL_SECONDS = 60
 REQUIRED_DIRECT_ENV_KEYS = (
     "PAPER_EVIDENCE_DATABASE_URL",
@@ -615,8 +617,19 @@ def run_rotation_cycle(
     )
 
     if now_utc < expiry:
-        if expiry - now_utc > timedelta(seconds=final_window):
+        remaining = expiry - now_utc
+        if remaining > timedelta(seconds=final_window):
             return "NOT_DUE"
+        if remaining > timedelta(seconds=FINAL_VERIFY_WINDOW_SECONDS):
+            # Keep the incremental Neon cursor current during the final window.
+            # Reserve the full fingerprint pass for the last three minutes.
+            sync_render_database_to_archive(
+                source_url,
+                archive_url,
+                source_id=service_id,
+                connect_factory=connect_factory,
+            )
+            return "FINAL_SYNC"
         result = verify_and_record_final_archive(
             source_url,
             archive_url,
@@ -632,7 +645,6 @@ def run_rotation_cycle(
             result["evidence_rows"],
         )
         return "ARCHIVE_VERIFIED"
-
     if not _load_fresh_receipt(
         archive_url,
         source_id=service_id,
@@ -786,9 +798,12 @@ def start_paper_database_rotation_worker(
                     return
                 if result in {"ARCHIVE_VERIFIED", "REPLACEMENT_PROVISIONING"}:
                     delay = FINAL_POLL_SECONDS
+                elif result == "FINAL_SYNC":
+                    delay = FINAL_SYNC_POLL_SECONDS
             except RotationDeployTriggered:
                 return
             except Exception as exc:
+                delay = FINAL_SYNC_POLL_SECONDS
                 log.warning(
                     "[PAPER-DB-ROTATION] cycle deferred venue=%s reason=%s",
                     venue,
