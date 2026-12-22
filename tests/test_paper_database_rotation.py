@@ -45,7 +45,7 @@ class _FakeRenderApi:
         if postgres_id == "dpg-replacement":
             return {
                 "id": postgres_id,
-                "name": f"paper-bybit-service01-{self.expiry.strftime('%Y%m%d')}",
+                "name": self.created_payload["name"],
                 "plan": "free",
                 "region": "frankfurt",
                 "version": "16",
@@ -71,7 +71,6 @@ class _FakeRenderApi:
         self.created_payload = payload
         return {
             "id": "dpg-replacement",
-            "name": payload["name"],
             "name": payload["name"],
             "plan": "free",
             "region": payload["region"],
