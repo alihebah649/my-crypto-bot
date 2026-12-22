@@ -45,7 +45,7 @@ class _FakeRenderApi:
         if postgres_id == "dpg-replacement":
             return {
                 "id": postgres_id,
-                "name": "paper-bybit-service01-20261231",
+                "name": f"paper-bybit-service01-{self.expiry.strftime('%Y%m%d')}",
                 "plan": "free",
                 "region": "frankfurt",
                 "version": "16",
