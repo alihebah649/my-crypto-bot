@@ -116,12 +116,21 @@ def audit_5m_entry_freshness(
 
 
 def entry_execution_freshness_allowed(audit: dict[str, Any] | None, trade_mode: str) -> bool:
-    """Allow either entry lane only with a known, non-stale 5m decision candle.
+    """Legacy/main entry gate; retain its established SCALP-only stale veto."""
+    mode = str(trade_mode or "").upper()
+    state = str((audit or {}).get("state") or "").upper()
+    return not (mode == "SCALP" and state == "STALE")
 
-    The 5m candle is the trigger for SCALP and the confirmation for SWING, so
-    stale, unknown, or missing decision-candle data is unsafe for both lanes.
-    This is a data-integrity gate; it does not change score thresholds or
-    strategy rules.
+
+def hosted_paper_entry_freshness_allowed(
+    audit: dict[str, Any] | None,
+    trade_mode: str,
+) -> bool:
+    """Require known, non-stale 5m decision data for both hosted Paper lanes.
+
+    5m is the SCALP trigger and the SWING confirmation. This stricter rule is
+    scoped to the independent hosted Paper labs and does not alter MAIN's
+    existing entry-gate contract.
     """
     mode = str(trade_mode or "").upper()
     state = str((audit or {}).get("state") or "").upper()

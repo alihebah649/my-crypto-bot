@@ -22,7 +22,7 @@ from core.brain_authority import GuardedBrainAuthority
 from core.brain_market_regime import derive_market_breadth
 from core.entry_freshness_audit import (
     audit_5m_entry_freshness,
-    entry_execution_freshness_allowed,
+    hosted_paper_entry_freshness_allowed,
 )
 from core.paper_execution_adapter import PaperExecutionAdapter
 from core.paper_lab_state import PostgresPaperLabState
@@ -892,7 +892,7 @@ class _VenueLab:
             candles_5m=list(frames.get("5m") or []),
             captured_at=time.time(),
         )
-        if not entry_execution_freshness_allowed(freshness, mode):
+        if not hosted_paper_entry_freshness_allowed(freshness, mode):
             self._record_block("STALE_ENTRY_DATA")
             logger.info(
                 "[HOSTED-PAPER-LAB] entry blocked venue=%s symbol=%s mode=%s "

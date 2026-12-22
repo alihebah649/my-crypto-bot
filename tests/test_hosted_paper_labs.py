@@ -1363,10 +1363,10 @@ def test_hosted_lab_entry_capture_retention_is_bounded_per_venue():
 
 
 
-def test_hosted_scalp_freshness_guard_matches_main_five_minute_audit():
+def test_hosted_freshness_guard_requires_recent_five_minute_data_for_both_lanes():
     from core.entry_freshness_audit import (
         audit_5m_entry_freshness,
-        entry_execution_freshness_allowed,
+        hosted_paper_entry_freshness_allowed,
     )
 
     now = 2_000_000.0
@@ -1385,8 +1385,22 @@ def test_hosted_scalp_freshness_guard_matches_main_five_minute_audit():
 
     assert audit["state"] == "STALE"
     assert audit["decision_candle_age_seconds"] == pytest.approx(400.0, abs=0.002)
-    assert entry_execution_freshness_allowed(audit, "SCALP") is False
-    assert entry_execution_freshness_allowed(audit, "SWING") is True
+    assert hosted_paper_entry_freshness_allowed(audit, "SCALP") is False
+    assert hosted_paper_entry_freshness_allowed(audit, "SWING") is False
+
+    fresh_decision = {
+        "open_time": int((now - 330.0) * 1000),
+        "close_time": int((now - 30.0) * 1000),
+    }
+    fresh_current = {
+        "open_time": int((now - 30.0) * 1000),
+        "close_time": int((now + 270.0) * 1000),
+    }
+    fresh_audit = audit_5m_entry_freshness(
+        candles_5m=[fresh_decision, fresh_current],
+        captured_at=now,
+    )
+    assert hosted_paper_entry_freshness_allowed(fresh_audit, "SWING") is True
 
 
 def test_hosted_swing_candidate_obeys_symbol_loss_cooldown():
@@ -1429,7 +1443,18 @@ def test_hosted_swing_candidate_obeys_symbol_loss_cooldown():
             "quoteVolume": 1_000_000.0,
             "received_at": time.time(),
         }
-        frames = {"5m": [], "15m": [], "1h": [], "4h": []}
+        now = time.time()
+        fresh_five_minute = {
+            "open_time": int((now - 330.0) * 1000),
+            "close_time": int((now - 30.0) * 1000),
+            "open": 99.0,
+            "high": 101.0,
+            "low": 98.0,
+            "close": 100.0,
+            "volume": 1000.0,
+            "is_closed": True,
+        }
+        frames = {"5m": [fresh_five_minute], "15m": [], "1h": [], "4h": []}
 
         lab._try_entry("ETHUSDT", ticker, frames, candidate, "BULLISH")
 
