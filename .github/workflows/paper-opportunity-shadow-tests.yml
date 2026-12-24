@@ -1,0 +1,30 @@
+name: Paper Opportunity Shadow Tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "core/paper_opportunity_shadow.py"
+      - "tests/test_paper_opportunity_shadow.py"
+      - "schemas/paper_opportunity_shadow.v1.schema.json"
+      - "docs/PAPER_OPPORTUNITY_SHADOW_AR.md"
+      - ".github/workflows/paper-opportunity-shadow-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  offline-opportunity-markout-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest jsonschema
+      - name: Run opportunity shadow tests
+        run: python -m pytest -q tests/test_paper_opportunity_shadow.py
