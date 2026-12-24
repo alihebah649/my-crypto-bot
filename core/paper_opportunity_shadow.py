@@ -621,6 +621,116 @@ def build_opportunity_markout_comparison(markouts: Iterable[Mapping[str, Any]]) 
 
 
 @dataclass(frozen=True)
+class OpportunityShadowSamplingPolicy:
+    """Deterministic time-stratified sampling for near-threshold observations.
+
+    One target 5m candle is selected per venue/symbol/lane/score-band stratum
+    inside each UTC bucket. The target slot is a stable hash, so repeated
+    processes agree on the same candle without shared sampler state.
+    """
+
+    bucket_hours: int = 4
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.bucket_hours, bool)
+            or not isinstance(self.bucket_hours, int)
+            or self.bucket_hours <= 0
+            or 24 % self.bucket_hours != 0
+        ):
+            raise ValueError("bucket_hours must be a positive divisor of 24")
+        if (self.bucket_hours * 60 * 60 * 1000) % INTERVAL_MS:
+            raise ValueError("sampling bucket must contain complete 5m candles")
+
+    def target_open_time_ms(
+        self,
+        *,
+        venue: str,
+        symbol: str,
+        trade_mode: str,
+        score_band: str,
+        utc_day: str,
+        bucket_index: int,
+    ) -> int:
+        normalized_venue = str(venue or "").strip().upper()
+        normalized_symbol = str(symbol or "").strip().upper()
+        mode = str(trade_mode or "").strip().upper()
+        band = str(score_band or "").strip().upper()
+        if normalized_venue not in VALID_VENUES:
+            raise ValueError("unsupported opportunity shadow venue")
+        if not normalized_symbol or mode not in HORIZONS_BY_MODE:
+            raise ValueError("symbol and trade mode are required")
+        if band not in {
+            "LEGACY_BUY_CANDIDATE",
+            "WITHIN_NEAR_MISS_MARGIN",
+            "AT_OR_ABOVE_THRESHOLD_NON_BUY",
+        }:
+            raise ValueError("unsupported opportunity score band")
+        try:
+            day_start = int(
+                datetime.fromisoformat(str(utc_day)).replace(tzinfo=timezone.utc).timestamp()
+                * 1000.0
+            )
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("utc_day must be an ISO date such as 2026-12-24") from None
+        bucket_count = 24 // self.bucket_hours
+        if isinstance(bucket_index, bool) or not isinstance(bucket_index, int):
+            raise ValueError("bucket_index must be an integer")
+        if not 0 <= bucket_index < bucket_count:
+            raise ValueError("bucket_index is outside the UTC day")
+        bucket_ms = self.bucket_hours * 60 * 60 * 1000
+        bucket_start = day_start + bucket_index * bucket_ms
+        slot_count = bucket_ms // INTERVAL_MS
+        slot_hash = _hash_id(
+            POLICY_VERSION,
+            "TIME_STRATIFIED_SLOT_V1",
+            normalized_venue,
+            normalized_symbol,
+            mode,
+            band,
+            str(utc_day),
+            bucket_index,
+        )
+        slot_index = int(slot_hash[:8], 16) % slot_count
+        return bucket_start + slot_index * INTERVAL_MS
+
+    def evaluate(self, record: Mapping[str, Any], *, venue: str) -> dict[str, Any]:
+        """Return a stable accept/reject decision for one valid observation."""
+        normalized_venue = str(venue or "").strip().upper()
+        if not isinstance(record, Mapping) or not PaperOpportunityShadowLedger._valid_observation(
+            record, normalized_venue
+        ):
+            return {"selected": False, "reason": "INVALID_OBSERVATION"}
+
+        decision_open = _timestamp_ms(record.get("decision_5m_open_time_ms"))
+        if decision_open is None:
+            return {"selected": False, "reason": "INVALID_DECISION_TIME"}
+        day_start = (decision_open // 86_400_000) * 86_400_000
+        utc_day = datetime.fromtimestamp(
+            day_start / 1000.0, tz=timezone.utc
+        ).date().isoformat()
+        bucket_ms = self.bucket_hours * 60 * 60 * 1000
+        bucket_index = (decision_open - day_start) // bucket_ms
+        target = self.target_open_time_ms(
+            venue=normalized_venue,
+            symbol=str(record.get("symbol") or ""),
+            trade_mode=str(record.get("trade_mode") or ""),
+            score_band=str(record.get("score_band") or ""),
+            utc_day=utc_day,
+            bucket_index=int(bucket_index),
+        )
+        return {
+            "selected": decision_open == target,
+            "reason": "SELECTED_TARGET_CANDLE" if decision_open == target else "OUTSIDE_TARGET_CANDLE",
+            "utc_day": utc_day,
+            "bucket_index": int(bucket_index),
+            "target_decision_5m_open_time_ms": target,
+            "bucket_hours": self.bucket_hours,
+            "maximum_samples_per_stratum_bucket": 1,
+        }
+
+
+@dataclass(frozen=True)
 class OpportunityShadowLimits:
     """Explicit per-venue daily quotas and retention ceilings.
 
@@ -709,6 +819,7 @@ class PaperOpportunityShadowLedger:
         observation_store: Any,
         markout_store: Any,
         limits: OpportunityShadowLimits,
+        sampling_policy: OpportunityShadowSamplingPolicy | None = None,
     ) -> None:
         normalized_venue = str(venue or "").strip().upper()
         if normalized_venue not in VALID_VENUES:
@@ -721,6 +832,11 @@ class PaperOpportunityShadowLedger:
         self.observation_store = observation_store
         self.markout_store = markout_store
         self.limits = limits
+        if sampling_policy is not None and not isinstance(
+            sampling_policy, OpportunityShadowSamplingPolicy
+        ):
+            raise TypeError("sampling_policy must be OpportunityShadowSamplingPolicy")
+        self.sampling_policy = sampling_policy
         self._observations: list[dict[str, Any]] | None = None
         self._markouts: list[dict[str, Any]] | None = None
 
@@ -932,6 +1048,15 @@ class PaperOpportunityShadowLedger:
         if not self._valid_observation(prepared, self.venue):
             return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_PAYLOAD_INVALID"}
 
+        if self.sampling_policy is not None:
+            sample_decision = self.sampling_policy.evaluate(prepared, venue=self.venue)
+            if not sample_decision.get("selected"):
+                return {
+                    "status": "NOT_IN_SAMPLE_SLOT",
+                    "capture_id": identity,
+                    "sampling": sample_decision,
+                }
+
         observed_day = self._utc_day(prepared.get("observed_at_ms"))
         if observed_day is None:
             return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_TIME_INVALID"}
@@ -1100,6 +1225,7 @@ __all__ = [
     "INTERVAL_MS",
     "NEAR_MISS_MARGIN_POINTS",
     "OpportunityShadowLimits",
+    "OpportunityShadowSamplingPolicy",
     "PaperOpportunityShadowLedger",
     "POLICY_VERSION",
     "SCALP_THRESHOLD",
