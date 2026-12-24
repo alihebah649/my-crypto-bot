@@ -526,43 +526,120 @@ class PaperBtcRecoveryEventLedger:
             ) from exc
 
         if not appended:
-            if getattr(self.store, "last_error", None):
-                # PostgresEvidenceStore can return False after exhausting its
-                # retry budget. The transaction may still have committed before
-                # a connection loss, so force a full read before the next write.
-                self._invalidate_cache()
-                raise RuntimeError("BTC recovery event append failed; ledger history must be reloaded")
+            append_error = str(getattr(self.store, "last_error", "") or "")
+            if append_error:
+                sequence_index = "idx_paper_btc_recovery_event_sequence_unique"
+                if sequence_index not in append_error:
+                    # Unknown storage failures remain fail-closed. We do not
+                    # infer the commit outcome from an unrelated error.
+                    self._invalidate_cache()
+                    raise RuntimeError(
+                        "BTC recovery event append failed; ledger history must be reloaded"
+                    )
 
-            # A duplicate identity can mean the prior commit succeeded but its
-            # acknowledgement was lost. Reconcile against durable history.
-            try:
-                refreshed = self.store.read_all()
-            except Exception as exc:
+                # Another Ledger committed a different event using the same
+                # sequence from a stale snapshot. Reload the durable winner
+                # immediately, then revalidate this transition against the
+                # current position phase before considering one safe retry.
                 self._invalidate_cache()
-                raise RuntimeError(
-                    "BTC recovery event history could not be re-read; outcome remains ambiguous"
-                ) from exc
-            if getattr(self.store, "last_error", None):
-                self._invalidate_cache()
-                raise RuntimeError(
-                    "BTC recovery event history could not be re-read; outcome remains ambiguous"
-                )
-            matches = [
-                row for row in (refreshed or [])
-                if isinstance(row, Mapping) and row.get("event_id") == event["event_id"]
-            ]
-            if len(matches) != 1:
-                self._invalidate_cache()
-                raise RuntimeError("BTC recovery event append outcome is ambiguous; ledger history must be reloaded")
-            try:
-                stored = self._validate_stored_event(matches[0])
-            except Exception:
-                self._invalidate_cache()
-                raise
-            if stored.get("event_sequence") != event["event_sequence"]:
-                self._invalidate_cache()
-                raise RuntimeError("BTC recovery event sequence changed during append")
-            event = stored
+                try:
+                    self._load()
+                except Exception as exc:
+                    self._invalidate_cache()
+                    raise RuntimeError(
+                        "BTC recovery event history could not be reloaded after a concurrent sequence conflict"
+                    ) from exc
+
+                committed = self._by_id.get(event["event_id"])
+                if committed is not None:
+                    return {"status": "DUPLICATE", "event": self._copy_event(committed)}
+
+                if (
+                    self._events
+                    and int(event["event_at_ms"]) < int(self._events[-1]["event_at_ms"])
+                ):
+                    raise ValueError(
+                        "BTC recovery event timestamp precedes the latest event after concurrent state change"
+                    )
+
+                refreshed_phases = dict(self._phase_by_position)
+                try:
+                    self._set_phase(event, phases=refreshed_phases)
+                except ValueError as exc:
+                    current_phase = self._phase_by_position.get(str(position_id or "").strip())
+                    raise ValueError(
+                        "BTC recovery transition rejected after concurrent state change "
+                        f"(current phase: {current_phase or 'UNTRACKED'})"
+                    ) from exc
+
+                # If this transition remains valid (for example, another
+                # position won the sequence race), allocate from the refreshed
+                # history and retry exactly once.
+                event["event_sequence"] = self._last_sequence + 1
+                try:
+                    retried = self.store.append(event)
+                except Exception as exc:
+                    self._invalidate_cache()
+                    raise RuntimeError(
+                        "BTC recovery event append raised after concurrent sequence reload"
+                    ) from exc
+
+                if not retried:
+                    retry_error = str(getattr(self.store, "last_error", "") or "")
+                    if retry_error:
+                        self._invalidate_cache()
+                        raise RuntimeError(
+                            "BTC recovery event append failed after one concurrent sequence retry"
+                        )
+                    self._invalidate_cache()
+                    try:
+                        self._load()
+                    except Exception as exc:
+                        self._invalidate_cache()
+                        raise RuntimeError(
+                            "BTC recovery history could not be reloaded after duplicate retry"
+                        ) from exc
+                    committed = self._by_id.get(event["event_id"])
+                    if committed is not None:
+                        return {"status": "DUPLICATE", "event": self._copy_event(committed)}
+                    raise RuntimeError(
+                        "BTC recovery event append outcome remained ambiguous after concurrent retry"
+                    )
+
+                prospective_phases = refreshed_phases
+            else:
+                # A duplicate identity can mean the prior commit succeeded but
+                # its acknowledgement was lost. Reconcile against durable history.
+                try:
+                    refreshed = self.store.read_all()
+                except Exception as exc:
+                    self._invalidate_cache()
+                    raise RuntimeError(
+                        "BTC recovery event history could not be re-read; outcome remains ambiguous"
+                    ) from exc
+                if getattr(self.store, "last_error", None):
+                    self._invalidate_cache()
+                    raise RuntimeError(
+                        "BTC recovery event history could not be re-read; outcome remains ambiguous"
+                    )
+                matches = [
+                    row for row in (refreshed or [])
+                    if isinstance(row, Mapping) and row.get("event_id") == event["event_id"]
+                ]
+                if len(matches) != 1:
+                    self._invalidate_cache()
+                    raise RuntimeError(
+                        "BTC recovery event append outcome is ambiguous; ledger history must be reloaded"
+                    )
+                try:
+                    stored = self._validate_stored_event(matches[0])
+                except Exception:
+                    self._invalidate_cache()
+                    raise
+                if stored.get("event_sequence") != event["event_sequence"]:
+                    self._invalidate_cache()
+                    raise RuntimeError("BTC recovery event sequence changed during append")
+                event = stored
 
         self._events.append(event)
         self._by_id[event["event_id"]] = event
