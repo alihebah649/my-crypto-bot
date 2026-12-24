@@ -278,3 +278,79 @@ def test_activation_observer_preserves_all_supported_pre_hold_statuses():
             },
         )
         assert event["event_type"] == "OVERLAY_ACTIVATED"
+
+
+def test_non_btc_position_is_skipped_before_btc_snapshot_validation():
+    store = MemoryEvidenceStore()
+    observer = PaperBtcRecoveryRuntimeObserver(
+        PaperBtcRecoveryEventLedger(store),
+        enabled=True,
+    )
+
+    class MalformedUnrelatedPosition:
+        symbol = "ETHUSDT"
+        # Deliberately omit every BTC-specific position field.
+
+    class Repository:
+        def get_all(self):
+            return [MalformedUnrelatedPosition()]
+
+    result = observer.observe_cycle(
+        repository=Repository(),
+        score_by_symbol={},
+        btc_crashing=False,
+        observed_at="2026-12-24T09:06:00+00:00",
+    )
+
+    assert result == {
+        "status": "OK",
+        "observed_positions": 0,
+        "events_recorded": 0,
+        "results": [],
+    }
+    assert store.read_calls == 0
+    assert store.append_calls == 0
+
+
+@pytest.mark.parametrize("inconsistency", ["emergency_stop", "hold_reason"])
+def test_inconsistent_recovery_hold_marker_is_a_state_conflict(
+    tmp_path,
+    inconsistency,
+):
+    runtime = _runtime(tmp_path / "paper")
+    runtime.update_market("BTCUSDT", **_market(100.0))
+    opened = runtime.open_position("BTCUSDT", 100.0, 99.5, "SWING")
+    assert opened is not None
+    position = runtime.repository.get(opened.position_id)
+    assert position is not None
+
+    position.status = PositionStatus.HOLD
+    position.hold_reason = "BTC_RECOVERY_OVERLAY"
+    position.metadata["paper_risk_overlay"] = "BTC_RECOVERY"
+    position.metadata["btc_recovery_emergency_stop"] = 98.8
+    position.stop_loss = 98.8
+    if inconsistency == "emergency_stop":
+        position.metadata["btc_recovery_emergency_stop"] = 98.7
+    else:
+        position.hold_reason = "OTHER_HOLD_REASON"
+    runtime.repository.update(position)
+
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+    observer = PaperBtcRecoveryRuntimeObserver(ledger, enabled=True)
+    result = observer.observe_cycle(
+        repository=runtime.repository,
+        score_by_symbol={},
+        btc_crashing=False,
+        observed_at="2026-12-24T09:07:00+00:00",
+    )
+
+    assert result["events_recorded"] == 0
+    assert result["results"] == [{
+        "status": "STATE_CONFLICT",
+        "position_id": position.position_id,
+        "phase": None,
+        "reason": "RECOVERY_HOLD_MARKER_INCONSISTENT",
+    }]
+    assert ledger.timeline(position_id=position.position_id) == []
+    assert store.append_calls == 0
