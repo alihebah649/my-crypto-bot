@@ -850,7 +850,6 @@ def test_four_hour_sampling_slot_is_stable_and_stratified_by_venue_symbol_lane_a
     different_band = policy.target_open_time_ms(
         **{**kwargs, "score_band": "AT_OR_ABOVE_THRESHOLD_NON_BUY"}
     )
-    bucket_start = (BASE // (4 * 60 * 60 * 1000)) * (4 * 60 * 60 * 1000)
     bucket_end = bucket_start + 4 * 60 * 60 * 1000
     assert all(
         bucket_start <= value < bucket_end and value % INTERVAL_MS == 0
