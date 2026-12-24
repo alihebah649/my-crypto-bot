@@ -68,12 +68,54 @@ class PaperBtcRecoveryCycleBinding:
 
         # The observer has a second independent enable switch. Its disabled
         # path returns before calling repository.get_all() or touching storage.
-        return self.observer.observe_cycle(
+        try:
+            return self.observer.observe_cycle(
+                repository=repository,
+                score_by_symbol=score_by_symbol,
+                btc_crashing=btc_crashing,
+                observed_at=observed_at,
+            )
+        except Exception as exc:
+            # Evidence is advisory only: storage/observer failures must never
+            # interrupt the caller's original Paper exit-watchdog path.
+            return {
+                "status": "OBSERVER_ERROR",
+                "reason": "BTC_RECOVERY_OBSERVATION_FAILED",
+                "error_type": type(exc).__name__,
+                "observed_positions": 0,
+                "events_recorded": 0,
+                "results": [],
+            }
+
+    def observe_then_continue_exit_watchdog(
+        self,
+        *,
+        exit_watchdog: Any,
+        repository: Any,
+        score_by_symbol: Mapping[str, Any],
+        btc_crashing: bool,
+        observed_at: Any,
+    ) -> dict[str, Any]:
+        """Run optional observation, then always call the original watchdog.
+
+        The caller must invoke this only after MAIN's existing
+        _apply_paper_exit_protection() has completed. Observer errors are
+        converted to an advisory result; exceptions raised by the original
+        exit watchdog itself are intentionally not swallowed.
+        """
+        if not callable(exit_watchdog):
+            raise ValueError("original exit watchdog callback must be callable")
+        observation = self.observe_after_exit_protection(
             repository=repository,
             score_by_symbol=score_by_symbol,
             btc_crashing=btc_crashing,
             observed_at=observed_at,
         )
+        watchdog_result = exit_watchdog()
+        return {
+            "observation": observation,
+            "exit_watchdog_result": watchdog_result,
+        }
 
 
 __all__ = ["PaperBtcRecoveryCycleBinding"]
