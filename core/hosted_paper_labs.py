@@ -792,14 +792,18 @@ class _VenueLab:
                 "quoteVolume": self._event_float(ticker.get("quoteVolume")),
                 "received_at": self._event_float(ticker.get("received_at")),
             }
+        event_id = (
+            f"{self.venue}:{position_id}:{self.cycles}:"
+            f"{self._scan_event_sequence}:{int(float(now) * 1000)}"
+        )
         return {
             "schema_version": 1,
             "evidence_type": "PAPER_LAB_SCAN_EVENT",
             "event_kind": "BTC_RECOVERY_SCAN",
-            "record_id": (
-                f"{self.venue}:{position_id}:{self.cycles}:"
-                f"{self._scan_event_sequence}:{int(float(now) * 1000)}"
-            ),
+            # capture_id takes precedence over position_id in the generic
+            # evidence store identity selector, so every scan cycle is kept.
+            "capture_id": event_id,
+            "record_id": event_id,
             "venue": self.venue,
             "venue_mode": f"{self.venue}_HOSTED_PAPER_LAB",
             "market_data_policy": f"ISOLATED_{self.venue}_WEBSOCKET",
