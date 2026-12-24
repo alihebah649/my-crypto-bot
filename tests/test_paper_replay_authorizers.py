@@ -511,6 +511,8 @@ def test_main_authorizer_mirrors_production_brain_incomplete_context_bypass(monk
     assert result["reason"] == "MAIN_AUTHORIZED"
     assert result["market_regime_source"] == "BRAIN_CONTEXT_BYPASS"
     assert result["market_breadth_evidence"]["available"] is False
+    assert result["brain_bypassed_incomplete_context"] is True
+    assert result["market_regime"] == "UNKNOWN"
     assert result["brain"]["decision_state"] == "BYPASS_INCOMPLETE_CONTEXT"
     assert result["brain"]["allowed"] is True
 
