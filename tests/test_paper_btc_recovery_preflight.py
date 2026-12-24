@@ -51,6 +51,8 @@ def test_gap_blocks_index_and_is_reported():
         Store([event(1, "p1"), event(3, "p2")]))
     assert result["status"] == BLOCKED_HISTORY_INTEGRITY
     assert result["sequence_gaps"] == [2]
+    assert result["sequence_gap_count"] == 1
+    assert result["sequence_gaps_truncated"] is False
 
 
 def test_missing_and_non_integer_sequences_block_index():
