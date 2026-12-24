@@ -79,7 +79,7 @@ def test_default_binding_does_not_read_repository_or_evidence():
         PaperBtcRecoveryEventLedger(store),
         enabled=True,
     )
-    binding = PaperBtcRecoveryCycleBinding()
+    binding = PaperBtcRecoveryCycleBinding(observer)
 
     result = binding.observe_after_exit_protection(
         repository=ForbiddenRepository(),
