@@ -727,9 +727,7 @@ def _prospective_7c_holdout_diagnostic(
             for period_name, bucket in buckets.items():
                 present = bucket["present"]
                 absent = bucket["absent"]
-                if period_name == "PROSPECTIVE_HOLDOUT" and present or (
-                    period_name == "PROSPECTIVE_HOLDOUT" and absent
-                ):
+                if period_name == "PROSPECTIVE_HOLDOUT" and (present or absent):
                     any_holdout_samples = True
                 stats = _cohort_comparison_statistics(present, absent)
                 eligible = (
