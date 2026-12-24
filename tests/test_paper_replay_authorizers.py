@@ -77,6 +77,18 @@ def _book_and_candidate(*, venue="BINANCE", score=70.0, mode="SCALP"):
         }
     }
     book = HistoricalCandleBook(data)
+    expected_symbols = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+    breadth_strategies = {}
+    for breadth_symbol in expected_symbols:
+        record = _scored()
+        record["market_data_source"] = venue
+        breadth_strategies[breadth_symbol] = record
+    market_breadth_snapshot = {
+        "captured_at_ms": decision - 500,
+        "expected_symbols": list(expected_symbols),
+        "strategies": breadth_strategies,
+        "btc_crashing": False,
+    }
     candidate = ReplayAuthorizationCandidate(
         decision_time_ms=decision,
         symbol="BTCUSDT",
@@ -99,7 +111,10 @@ def _book_and_candidate(*, venue="BINANCE", score=70.0, mode="SCALP"):
             "15m": decision - 1_000,
             "1h": decision - 1_000,
             "4h": decision - 1_000,
+            "btc_ticker": decision - 1_000,
+            "btc_1h": decision - 1_000,
         },
+        market_breadth_snapshot=market_breadth_snapshot,
         active_positions=(),
         closed_positions=(),
     )
@@ -271,6 +286,7 @@ def test_authorizer_applies_historical_loss_cooldown_and_same_lane_position(monk
         snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
         strategy_snapshot=candidate.strategy_snapshot,
         decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
+        market_breadth_snapshot=candidate.market_breadth_snapshot,
         closed_positions=({
             "symbol": "BTCUSDT",
             "realized_pnl": -1.0,
@@ -298,17 +314,39 @@ def test_brain_remains_an_authoritative_pre_risk_gate(monkeypatch):
     assert result["brain"]["brain_reason"] == "FIXTURE_BRAIN_BLOCK"
 
 
-def test_replay_authorizers_require_a_time_aligned_market_breadth_provider():
-    with pytest.raises(ValueError, match="market_regime_provider is required"):
-        MainPaperReplayAuthorizer(
-            btc_guard_provider=lambda *_: {"ready": True, "crashing": False}
-        )
+def test_authorizer_fails_closed_without_timestamped_full_universe_market_breadth(monkeypatch):
+    _book, candidate, view = _book_and_candidate(venue="BINANCE")
+    candidate = ReplayAuthorizationCandidate(
+        decision_time_ms=candidate.decision_time_ms,
+        symbol=candidate.symbol,
+        trade_mode=candidate.trade_mode,
+        score=candidate.score,
+        stop_loss=candidate.stop_loss,
+        snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
+        strategy_snapshot=candidate.strategy_snapshot,
+        decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
+        market_breadth_snapshot=None,
+    )
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    authorizer = MainPaperReplayAuthorizer(brain=_AllowBrain())
 
-    with pytest.raises(ValueError, match="market_regime_provider is required"):
-        HostedPaperReplayAuthorizer(
-            "OKX",
-            btc_guard_provider=lambda *_: {"ready": True, "crashing": False},
-        )
+    result = authorizer(candidate, view)
+
+    assert result["allowed"] is False
+    assert result["reason"] == "MARKET_BREADTH_UNAVAILABLE"
+    assert result["reason_detail"] == "TIMESTAMPED_MARKET_BREADTH_SNAPSHOT_REQUIRED"
+
+
+def test_default_authorizer_derives_market_breadth_from_timestamped_full_universe(monkeypatch):
+    _book, candidate, view = _book_and_candidate(venue="BINANCE")
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    authorizer = MainPaperReplayAuthorizer(brain=_AllowBrain())
+
+    result = authorizer(candidate, view)
+
+    assert result["allowed"] is True
+    assert result["market_regime_source"] == "DERIVED_TIMESTAMPED_FULL_UNIVERSE"
+    assert result["market_breadth_evidence"]["symbols"] == 3
 
 
 def test_hosted_authorizer_rejects_unavailable_btc_guard_context(monkeypatch):
