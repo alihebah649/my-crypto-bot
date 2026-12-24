@@ -1220,6 +1220,72 @@ class PaperOpportunityShadowLedger:
         return summary
 
 
+class PaperOpportunityShadowRouter:
+    """Fail-closed, opt-in router for already-isolated venue ledgers.
+
+    This is an integration boundary for tests and a future explicitly approved
+    runtime wrapper. It does not create ledgers, read environment variables,
+    construct database connections, inspect Paper accounts, or create positions.
+    Disabled mode returns before inspecting a ledger or invoking a provider.
+    """
+
+    def __init__(
+        self,
+        *,
+        ledgers: Mapping[str, PaperOpportunityShadowLedger] | None = None,
+        enabled: bool = False,
+    ) -> None:
+        if not isinstance(enabled, bool):
+            raise TypeError("enabled must be a boolean")
+        normalized: dict[str, PaperOpportunityShadowLedger] = {}
+        for raw_venue, ledger in (ledgers or {}).items():
+            venue = str(raw_venue or "").strip().upper()
+            if venue not in VALID_VENUES:
+                raise ValueError("router contains an unsupported venue")
+            if not isinstance(ledger, PaperOpportunityShadowLedger):
+                raise TypeError("router values must be PaperOpportunityShadowLedger instances")
+            if ledger.venue != venue:
+                raise ValueError("router key does not match the ledger venue")
+            if venue in normalized:
+                raise ValueError("router contains duplicate normalized venue keys")
+            normalized[venue] = ledger
+        if enabled and not normalized:
+            raise ValueError("enabled router requires at least one isolated venue ledger")
+        self.ledgers = normalized
+        self.enabled = enabled
+
+    def capture_opportunity(self, record: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Route a single observation without ever falling back to another venue."""
+        if not self.enabled:
+            return {"status": "DISABLED"}
+        if not isinstance(record, Mapping):
+            return {"status": "REJECTED_INVALID", "reason": "RECORD_NOT_OBJECT"}
+        venue = str(record.get("venue") or "").strip().upper()
+        ledger = self.ledgers.get(venue)
+        if ledger is None:
+            return {"status": "VENUE_NOT_CONFIGURED", "venue": venue or None}
+        return ledger.capture_opportunity(record)
+
+    def resume_due_markouts(
+        self,
+        venue: str,
+        candle_provider: Any,
+        *,
+        as_of_ms: Any,
+    ) -> dict[str, Any]:
+        """Resume only the explicitly named venue; disabled mode is side-effect free."""
+        if not self.enabled:
+            return {"status": "DISABLED"}
+        normalized_venue = str(venue or "").strip().upper()
+        ledger = self.ledgers.get(normalized_venue)
+        if ledger is None:
+            return {
+                "status": "VENUE_NOT_CONFIGURED",
+                "venue": normalized_venue or None,
+            }
+        return ledger.resume_due_markouts(candle_provider, as_of_ms=as_of_ms)
+
+
 __all__ = [
     "DEFAULT_FINALIZATION_GRACE_MS",
     "DEFAULT_FEE_RATE_PER_SIDE",
@@ -1229,6 +1295,7 @@ __all__ = [
     "OpportunityShadowLimits",
     "OpportunityShadowSamplingPolicy",
     "PaperOpportunityShadowLedger",
+    "PaperOpportunityShadowRouter",
     "POLICY_VERSION",
     "SCALP_THRESHOLD",
     "SWING_THRESHOLD",
