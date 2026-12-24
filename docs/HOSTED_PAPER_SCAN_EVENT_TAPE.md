@@ -36,13 +36,14 @@ Each record captures:
 - the relevant BTC swing-score fields and the time the cached score was last recomputed, so score age is visible rather than assumed fresh;
 - the profit-protection snapshot and whether it short-circuited BTC Recovery;
 - BTC Recovery eligibility, the existing-stop condition, whether the overlay actually applied, and the resulting emergency stop;
-- the order in which profit protection, BTC Recovery and the Part-8 exit watchdog are evaluated.
+- the order in which profit protection, BTC Recovery and the Part-8 exit watchdog are evaluated;
+- the actual post-watchdog result for that BTC position, including final status, close reason/price/time, stop-fill attribution and any latest partial-exit fill.
 
 A scan skipped because the venue cannot provide fresh prices is explicitly recorded as `SKIPPED_STALE_VENUE_MARK`. If venue prices are fresh but the venue-local BTC crash context is not ready, the event is recorded as `SKIPPED_BTC_CONTEXT_UNAVAILABLE`. Neither status is represented as a valid Recovery evaluation.
 
 ## Ordering and execution safety
 
-The scan record is assembled from the pre-overlay position and feed snapshots. The existing overlay and Trade Manager watchdog run in their original order. Evidence is appended after exit handling so a diagnostic database write does not delay a stop or exit decision. A failed evidence write is logged but never blocks or changes Paper lifecycle behavior.
+The scan record begins with the pre-overlay position and feed snapshots. The existing overlay and Trade Manager watchdog run in their original order. After the watchdog finishes, the event is enriched from the same `position_id` with its actual post-watchdog result; a position already closed by profit protection is explicitly marked as not evaluated by Part-8. Evidence is appended only after exit handling so a diagnostic database write does not delay a stop or exit decision. A failed evidence write is logged but never blocks or changes Paper lifecycle behavior.
 
 The per-position BTC score age is evidence, not an additional freshness gate. The current cached score behavior is unchanged in this work.
 
