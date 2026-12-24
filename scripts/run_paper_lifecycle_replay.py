@@ -143,7 +143,7 @@ def _build_bar_market_conditions(
     payload: Mapping[str, Any],
 ) -> dict[tuple[str, int], ReplayMarketConditions]:
     """Load exact market context for each closed-bar lifecycle evaluation."""
-    rows = payload.get("bar_market_conditions")
+    rows = payload.get("bar_market_conditions", [])
     if not isinstance(rows, list):
         raise ReplayDataError("bar_market_conditions must be a JSON array")
     result: dict[tuple[str, int], ReplayMarketConditions] = {}
@@ -232,6 +232,16 @@ def run_bundle(input_path: Path) -> dict[str, Any]:
             report,
             actual_outcomes,
         )
+    data_warnings: list[str] = []
+    if report.get("market_context_carry_forward_count", 0):
+        data_warnings.append("BAR_MARKET_CONTEXT_CARRIED_FORWARD")
+    if report.get("intrabar_ambiguous_exits", 0):
+        data_warnings.append("OHLC_INTRABAR_EXIT_AMBIGUITY")
+    if report.get("open_positions", 0):
+        data_warnings.append("OPEN_POSITIONS_AT_END_OF_WINDOW")
+    if actual_outcomes is None:
+        data_warnings.append("NO_ACTUAL_PAPER_OUTCOMES_SUPPLIED")
+    report["replay_data_warnings"] = data_warnings
     report["input_bundle"] = {
         "schema_version": 1,
         "venue": venue,
