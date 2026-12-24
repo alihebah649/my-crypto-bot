@@ -80,8 +80,8 @@ class ReplayCandle:
         low = _finite(row.get("low"), "low")
         close = _finite(row.get("close"), "close")
         volume = _finite(row.get("volume"), "volume")
-        if close_time < open_time:
-            raise ReplayDataError("close_time must be greater than or equal to open_time")
+        if close_time <= open_time:
+            raise ReplayDataError("close_time must be greater than open_time")
         if min(opening, high, low, close) <= 0:
             raise ReplayDataError("OHLC prices must be positive")
         if volume < 0:
@@ -308,6 +308,10 @@ class ReplayClock:
         if self._seconds <= 0:
             raise ValueError("epoch_seconds must be positive")
         self._active = False
+
+    @property
+    def active(self) -> bool:
+        return self._active
 
     def now(self) -> float:
         return self._seconds
