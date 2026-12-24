@@ -87,13 +87,21 @@ def analyze_btc_recovery_sequence_preflight(store: Any) -> dict[str, Any]:
 
     unique = sorted(set(valid_sequences))
     gaps: list[int] = []
+    gap_count = 0
     if unique:
         if unique[0] > 1:
-            gaps.extend(range(1, unique[0]))
+            gap_count += unique[0] - 1
+            gaps.extend(range(1, min(unique[0], 1001)))
         for left, right in zip(unique, unique[1:]):
-            if right > left + 1:
-                gaps.extend(range(left + 1, right))
+            missing = right - left - 1
+            if missing > 0:
+                gap_count += missing
+                remaining = max(0, 1000 - len(gaps))
+                if remaining:
+                    gaps.extend(range(left + 1, min(right, left + 1 + remaining)))
     result["sequence_gaps"] = gaps
+    result["sequence_gap_count"] = gap_count
+    result["sequence_gaps_truncated"] = gap_count > len(gaps)
 
     if not result["history_errors"] and not result["invalid_sequence_rows"]:
         try:
