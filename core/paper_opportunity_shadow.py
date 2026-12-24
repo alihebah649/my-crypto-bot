@@ -174,6 +174,8 @@ def build_near_threshold_opportunity(
         return None
     if observed_score < threshold - margin:
         return None
+    if action == "BUY" and observed_score < threshold:
+        return None
     if observed_price is None or observed_price <= 0.0 or observed_at_ms is None:
         return None
     if fee_rate is None or fee_rate < 0.0 or fee_rate > 0.02:
@@ -637,7 +639,10 @@ class OpportunityShadowLimits:
             self.max_observation_records,
             self.max_markout_records,
         )
-        if any(isinstance(value, bool) or int(value) <= 0 for value in values):
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            for value in values
+        ):
             raise ValueError("all opportunity shadow limits must be positive integers")
         if self.max_observation_records < self.max_observations_per_utc_day:
             raise ValueError("observation retention must cover at least one full UTC day")
@@ -737,6 +742,85 @@ class PaperOpportunityShadowLedger:
             raise RuntimeError(f"{label}_STORE_INVALID_READ_RESULT")
         return [dict(row) for row in rows if isinstance(row, Mapping)]
 
+    @staticmethod
+    def _valid_observation(record: Mapping[str, Any], venue: str) -> bool:
+        mode = str(record.get("trade_mode") or "").upper()
+        symbol = str(record.get("symbol") or "").upper()
+        action = str(record.get("legacy_signal") or "").upper()
+        selection = str(record.get("selection_status") or "").upper()
+        score = _number(record.get("score"))
+        threshold = SCALP_THRESHOLD if mode == "SCALP" else SWING_THRESHOLD if mode == "SWING" else None
+        margin = _number(record.get("score_margin_points"))
+        price = _number(record.get("price_at_observation"))
+        fee_rate = _number(record.get("fee_rate_per_side"))
+        observed_at = _timestamp_ms(record.get("observed_at_ms"))
+        decision_open = _timestamp_ms(record.get("decision_5m_open_time_ms"))
+        if (
+            record.get("record_type") != "OPPORTUNITY_OBSERVATION"
+            or str(record.get("capture_policy_version") or "") != POLICY_VERSION
+            or str(record.get("venue") or "").upper() != venue
+            or str(record.get("market_data_source") or "").upper()
+            != EXPECTED_MARKET_DATA_SOURCE[venue]
+            or not symbol
+            or mode not in HORIZONS_BY_MODE
+            or not action
+            or score is None
+            or threshold is None
+            or record.get("entry_threshold") != threshold
+            or margin is None
+            or margin <= 0.0
+            or margin > 20.0
+            or score < threshold - margin
+            or (action == "BUY" and score < threshold)
+            or selection not in {
+                "SELECTED_BY_LEGACY_SIGNAL",
+                "NOT_SELECTED_BY_LEGACY_SIGNAL",
+            }
+            or selection != (
+                "SELECTED_BY_LEGACY_SIGNAL" if action == "BUY"
+                else "NOT_SELECTED_BY_LEGACY_SIGNAL"
+            )
+            or price is None
+            or price <= 0.0
+            or fee_rate is None
+            or fee_rate < 0.0
+            or fee_rate > 0.02
+            or observed_at is None
+            or decision_open is None
+            or decision_open % INTERVAL_MS != 0
+            or observed_at < decision_open + INTERVAL_MS
+            or record.get("decision_5m_close_time_ms") != decision_open + INTERVAL_MS
+        ):
+            return False
+
+        expected_gap = round(score - threshold, 4)
+        actual_gap = _number(record.get("score_gap_to_threshold"))
+        expected_band = (
+            "LEGACY_BUY_CANDIDATE" if action == "BUY"
+            else (
+                "AT_OR_ABOVE_THRESHOLD_NON_BUY"
+                if score >= threshold else "WITHIN_NEAR_MISS_MARGIN"
+            )
+        )
+        expected_id = _hash_id(
+            POLICY_VERSION,
+            venue,
+            symbol,
+            mode,
+            decision_open,
+            selection,
+        )
+        return bool(
+            actual_gap is not None
+            and abs(actual_gap - expected_gap) <= 0.0001
+            and record.get("score_band") == expected_band
+            and record.get("capture_id") == expected_id
+            and record.get("horizons") == [
+                {"label": label, "bars": bars}
+                for label, bars in HORIZONS_BY_MODE[mode]
+            ]
+        )
+
     def _load_observations(self) -> list[dict[str, Any]]:
         if self._observations is None:
             self._observations = self._read_store(self.observation_store, "OBSERVATION")
@@ -819,14 +903,7 @@ class PaperOpportunityShadowLedger:
         if not isinstance(record, Mapping):
             return {"status": "REJECTED_INVALID", "reason": "RECORD_NOT_OBJECT"}
         prepared = dict(record)
-        if (
-            prepared.get("record_type") != "OPPORTUNITY_OBSERVATION"
-            or str(prepared.get("venue") or "").upper() != self.venue
-            or str(prepared.get("capture_policy_version") or "") != POLICY_VERSION
-            or not str(prepared.get("capture_id") or "").strip()
-            or str(prepared.get("market_data_source") or "").upper()
-            != EXPECTED_MARKET_DATA_SOURCE[self.venue]
-        ):
+        if not self._valid_observation(prepared, self.venue):
             return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_IDENTITY_OR_VENUE_INVALID"}
 
         observed_day = self._utc_day(prepared.get("observed_at_ms"))
@@ -912,12 +989,7 @@ class PaperOpportunityShadowLedger:
 
         for opportunity in observations:
             summary["observations_scanned"] += 1
-            if opportunity.get("record_type") != "OPPORTUNITY_OBSERVATION":
-                continue
-            if str(opportunity.get("venue") or "").upper() != self.venue:
-                summary["store_errors"] += 1
-                continue
-            if str(opportunity.get("market_data_source") or "").upper() != EXPECTED_MARKET_DATA_SOURCE[self.venue]:
+            if not self._valid_observation(opportunity, self.venue):
                 summary["store_errors"] += 1
                 continue
 
