@@ -629,7 +629,7 @@ class OpportunityShadowSamplingPolicy:
     processes agree on the same candle without shared sampler state.
     """
 
-    bucket_hours: int = 4
+    bucket_hours: int
 
     def __post_init__(self) -> None:
         if (
