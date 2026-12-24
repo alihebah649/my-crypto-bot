@@ -673,7 +673,7 @@ def _stored_history(event_specs):
             ("btc-order-4", "ELIGIBILITY_CONFIRMED", 0,
              {**_eligibility_context(), "eligible": True}),
             ("btc-order-4", "ELIGIBILITY_REVOKED", 1,
-             {"eligible": False, "pnl_percent": -1.4, "btc_crashing": True}),
+             {**_eligibility_context(pnl_percent=-1.4, btc_crashing=True), "eligible": False}),
             ("btc-order-4", "OVERLAY_ACTIVATED", 2, _activation_context()),
         ],
         [
@@ -705,7 +705,7 @@ def test_restore_accepts_interleaved_valid_lifecycles_for_distinct_positions():
         ("btc-position-b", "ELIGIBILITY_CONFIRMED", 1,
          {**_eligibility_context(), "eligible": True}),
         ("btc-position-a", "ELIGIBILITY_REVOKED", 2,
-         {"eligible": False, "pnl_percent": -1.4, "btc_crashing": True}),
+         {**_eligibility_context(pnl_percent=-1.4, btc_crashing=True), "eligible": False}),
         ("btc-position-b", "OVERLAY_ACTIVATED", 3, _activation_context()),
         ("btc-position-a", "POSITION_CLOSED", 4,
          {"position_status_after": "CLOSED", "realized_pnl": -0.3}),
@@ -723,7 +723,7 @@ def test_failed_restore_does_not_leave_partial_reconstructed_state():
         ("btc-restore-good", "ELIGIBILITY_CONFIRMED", 0,
          {**_eligibility_context(), "eligible": True}),
         ("btc-restore-bad", "ELIGIBILITY_REVOKED", 1,
-         {"eligible": False, "pnl_percent": -1.4, "btc_crashing": True}),
+         {**_eligibility_context(pnl_percent=-1.4, btc_crashing=True), "eligible": False}),
     ])
     ledger = PaperBtcRecoveryEventLedger(store)
 
