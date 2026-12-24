@@ -90,7 +90,7 @@ This is a research tool, not a new production trading path. It must not write to
 
 Separate MAIN and hosted profile adapters now exist in `engine/paper_replay_authorizers.py`. They recompute the existing dual-mode strategy on closed, time-restricted historical candles and apply their distinct source, lane, freshness, cooldown, BTC guard, Entry v2, economics and Brain checks without importing side-effectful service entrypoints.
 
-This is still not full production parity. MAIN's per-symbol ticker-cache receipt timeline and the complete execution-alignment reference, the timestamped universe-wide market-breadth snapshot used by Brain, and hosted BTC / ticker / kline WebSocket receipt evidence must be supplied as historical inputs. Missing proof fails closed. Before judging strategy quality, known Paper fixtures must still reproduce entry dispositions, risk sizing, fees, exit reasons and net PnL within declared fill assumptions.
+This is still not full production parity. MAIN's per-symbol ticker-cache receipt timeline, the timestamped universe-wide market-breadth snapshot used by Brain, and hosted BTC / ticker / kline WebSocket receipt evidence must be supplied as historical inputs. The current MAIN profile consumes Binance-only data; it does not require a second Binance execution-reference quote. Missing proof fails closed. Before judging strategy quality, known Paper fixtures must still reproduce entry dispositions, risk sizing, fees, exit reasons and net PnL within declared fill assumptions.
 
 ## Validation gates before strategy conclusions
 
@@ -123,7 +123,7 @@ Its boundary is deliberately explicit:
 
 This is a genuine Trade Manager / Paper lifecycle runner with separate MAIN and hosted authorizers, but it is not yet proof of complete production-profile parity:
 
-1. The authorizers require a timestamp-aligned, full-universe `market_regime_provider` for the Brain's market-breadth input. MAIN's archived multi-symbol ticker-cache staleness / Binance execution-reference timeline is not fully reconstructed yet. Hosted profiles require venue-specific BTC 1h WebSocket receipt timestamps; candle close timestamps alone are insufficient.
+1. The authorizers require a timestamp-aligned, full-universe market-breadth snapshot for the Brain. MAIN's complete per-symbol ticker-cache staleness timeline is not fully reconstructed yet. Hosted profiles require venue-specific ticker / kline and BTC WebSocket receipt timestamps; candle close times alone are insufficient.
 2. The shared active Paper profit-protection retracement overlay is now replayed before the Part-8 exit watchdog. The separate BTC-recovery overlay still needs its point-in-time BTC strategy snapshot and feed-readiness adapter for MAIN, BYBIT and OKX.
 3. Intrabar OHLC cannot reveal tick order. Same-bar stop/target or newly-raised trailing-stop collisions are treated conservatively and counted; final parity work should use finer-grained trade/tick data when available.
 4. Open positions at the end of the historical window remain open and are reported with marked equity. The runner does not force-close them to improve realized results.
@@ -135,7 +135,7 @@ Use the current results to validate the deterministic Paper lifecycle and the ex
 
 `engine/paper_replay_authorizers.py` now supplies two distinct callbacks:
 
-- `MainPaperReplayAuthorizer`: recomputes the existing dual-mode strategy from the as-of candle set, requires the Binance execution-data source, reproduces MAIN's 5m trigger + 15m setup freshness check, applies the same 2×ATR stop convention, replays the selected-lane rule, historical loss cooldown, BTC crash guard, Entry v2 target/economics and Guarded Brain authority.
+- `MainPaperReplayAuthorizer`: recomputes the existing dual-mode strategy from the as-of candle set, requires the Binance-only market-data source, reproduces MAIN's 5m trigger + 15m setup freshness check, applies the same 2×ATR stop convention, replays the selected-lane rule, historical loss cooldown, BTC crash guard, Entry v2 target/economics and Guarded Brain authority.
 - `HostedPaperReplayAuthorizer("BYBIT" | "OKX")`: keeps the venue-specific lane and candle history isolated, requires the hosted history depths (5m=20, 15m=100, 1h=30, 4h=30), uses the hosted freshness policy, checks the 2×ATR stop, cooldown, BTC guard, Entry v2 target/economics and Brain.
 
 Both authorizers recalculate the lane score from the closed historical candles and reject a mismatch against the candidate's timestamped score. The Brain's universe-wide MTF breadth is derived from a complete `market_breadth_snapshot` carried with the candidate, containing `captured_at_ms`, the exact `expected_symbols` (including BTCUSDT), one strategy record per symbol with its own `captured_at_ms`, matching market-data source and finite MTF weights, and the contemporaneous `btc_crashing` value. Both the breadth snapshot and every symbol record must be no more than 180 seconds old and cannot be from the future. A caller may alternatively inject a point-in-time `market_regime_provider`; missing or incomplete breadth evidence fails closed. The Brain receives that regime plus the actual Entry v2 capture. The optional MAIN seller-pressure trial remains disabled by default.
@@ -146,7 +146,7 @@ The authorizer sees a decision-only candidate and the as-of candle view. It does
 
 ### Parity limits still open
 
-- MAIN now requires an explicit eligible Binance execution-reference snapshot in addition to its 5m/15m candle-freshness check, but the complete per-symbol ticker-cache staleness timeline still needs to be reconstructed from archived feed receipts.
+- MAIN requires the Binance-only source and its 5m/15m candle-freshness check. The complete per-symbol ticker-cache staleness timeline still needs to be reconstructed from archived feed receipts; no second execution-reference quote is required for the current Binance-only profile.
 - The built-in breadth path requires a complete, timestamped market-breadth snapshot. A custom `market_regime_provider` may replace it only when it derives the same point-in-time universe state; a static or neutral constant is not acceptable.
 - Hosted BTC ticker and BTC 1h receipt timestamps are mandatory on each intent. If the historical feed archive cannot supply them, hosted authorization intentionally fails closed.
 - The shared active fee-aware profit-protection retracement overlay is replayed before Part-8 for MAIN and hosted profiles. The BTC-recovery overlay remains open because it needs a point-in-time BTC strategy score plus a verified non-crashing BTC feed at each exit mark.
@@ -176,7 +176,7 @@ Historical input archive needed for a useful run:
 1. Closed OHLCV candles for the selected venue's symbols at 5m / 15m / 1h / 4h, with millisecond open/close timestamps and explicit closed status.
 2. A point-in-time decision snapshot for each scan (including ticker quote fields and its capture/receipt timestamps).
 3. The complete same-cycle symbol-universe MTF snapshot used by Brain breadth, with per-symbol capture time and data source.
-4. For MAIN, the corresponding Binance execution-reference alignment evidence. For BYBIT / OKX, each venue's own ticker and kline feed receipts plus BTC feed receipts.
+4. For MAIN, the source and per-symbol ticker-cache receipt/freshness evidence. For BYBIT / OKX, each venue's own ticker and kline feed receipts plus BTC feed receipts.
 5. A separate next-5m-open execution quote context (at minimum quote turnover, spread and ATR) and optional exact actual Paper position ID for reconciliation.
 
 The runner remains offline and memory-only. One runner and one input set per venue; never mix MAIN, BYBIT or OKX account state or candle feeds.
