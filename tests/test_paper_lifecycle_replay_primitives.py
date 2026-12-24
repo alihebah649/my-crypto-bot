@@ -926,3 +926,102 @@ def test_combined_runner_uses_distinct_open_execution_and_bar_close_contexts(mon
     position = report["positions"][0]
     assert position["status"] in {"OPEN", "HOLD"}
     assert report["cash"] < 1000.0
+
+
+def test_candidate_generator_uses_main_four_bar_5m_minimum_not_hosted_twenty():
+    import dual_mode_strategy
+
+    base = 1_700_100_000_000
+    decision = base + 14_400_000
+    intervals = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
+    counts = {"5m": 4, "15m": 100, "1h": 30, "4h": 30}
+    history = {"BTCUSDT": {}}
+    for timeframe, count in counts.items():
+        interval = intervals[timeframe]
+        history["BTCUSDT"][timeframe] = [
+            _row(
+                decision - ((count - index) * interval) + 1,
+                decision - ((count - index - 1) * interval),
+                opening=100.0,
+                high=100.5,
+                low=99.5,
+                close=100.0,
+            )
+            for index in range(count)
+        ]
+    next_open = decision + 1
+    history["BTCUSDT"]["5m"].append(
+        _row(next_open, next_open + 299_999, opening=100.0, high=101.0, low=99.0, close=100.5)
+    )
+    book = HistoricalCandleBook(history)
+    seen = []
+
+    def fake_score(symbol, ticker, c15, c5, c1h, c4h, **kwargs):
+        seen.append({"5m": len(c5), "captured_at": kwargs.get("captured_at")})
+        return {
+            "trade_mode": "SCALP",
+            "scalp_signal": "BUY",
+            "swing_signal": "HOLD",
+            "scalp_score": 70.0,
+            "swing_score": 30.0,
+            "atr": 1.0,
+        }
+
+    dual_mode_strategy = __import__("dual_mode_strategy")
+    old = dual_mode_strategy.score_symbol
+    dual_mode_strategy.score_symbol = fake_score
+    snapshot = ReplayDecisionSnapshot(
+        symbol="BTCUSDT",
+        decision_time_ms=decision,
+        snapshot_captured_at_ms=decision - 100,
+        price=100.0,
+        bid=99.95,
+        ask=100.05,
+        quote_volume_usdt=1_000_000.0,
+        spread_percent=0.1,
+        market_data_source="BINANCE",
+        market_data_alignment={
+            "eligible": True,
+            "execution_reference_source": "BINANCE",
+        },
+    )
+    conditions = ReplayMarketConditions(
+        atr=1.0,
+        quote_volume_usdt=1_000_000.0,
+        spread_percent=0.1,
+        ema100=99.0,
+    )
+    try:
+        main = generate_replay_entry_intents(
+            book,
+            venue="MAIN",
+            decision_snapshots=[snapshot],
+            execution_market_conditions={("BTCUSDT", next_open): conditions},
+        )
+        assert main["counts"]["insufficient_history"] == 0
+        assert main["counts"]["intents_created"] == 1
+        assert seen[0]["5m"] == 4
+        assert seen[0]["captured_at"] == pytest.approx(decision / 1000.0)
+
+        hosted = generate_replay_entry_intents(
+            book,
+            venue="BYBIT",
+            decision_snapshots=[
+                ReplayDecisionSnapshot(
+                    symbol="BTCUSDT",
+                    decision_time_ms=decision,
+                    snapshot_captured_at_ms=decision - 100,
+                    price=100.0,
+                    bid=99.95,
+                    ask=100.05,
+                    quote_volume_usdt=1_000_000.0,
+                    spread_percent=0.1,
+                    market_data_source="BYBIT",
+                )
+            ],
+            execution_market_conditions={("BTCUSDT", next_open): conditions},
+        )
+        assert hosted["counts"]["insufficient_history"] == 1
+        assert hosted["counts"]["intents_created"] == 0
+    finally:
+        dual_mode_strategy.score_symbol = old
