@@ -38,9 +38,13 @@ def test_candle_book_only_returns_strictly_closed_bars_as_of_decision_time():
         }
     })
 
-    selected = book.as_of("BTCUSDT", "5m", 1600)
+    # A candle whose close_time equals the decision instant is not yet
+    # available to that decision. One millisecond later it is historical.
+    selected_at_close = book.as_of("BTCUSDT", "5m", 1599)
+    selected_after_close = book.as_of("BTCUSDT", "5m", 1600)
 
-    assert [candle.close_time_ms for candle in selected] == [1299]
+    assert [candle.close_time_ms for candle in selected_at_close] == [1299]
+    assert [candle.close_time_ms for candle in selected_after_close] == [1299, 1599]
     assert book.symbols() == ("BTCUSDT",)
     assert book.timeframes("BTCUSDT") == ("5m",)
 
