@@ -604,7 +604,12 @@ def generate_replay_entry_intents(
     if not isinstance(execution_market_conditions, Mapping):
         raise TypeError("execution_market_conditions must be a mapping")
 
-    required = dict(minimum_history or {"5m": 20, "15m": 100, "1h": 30, "4h": 30})
+    default_5m_history = 4 if normalized_venue in {"MAIN", "BINANCE"} else 20
+    required = dict(
+        minimum_history
+        if minimum_history is not None
+        else {"5m": default_5m_history, "15m": 100, "1h": 30, "4h": 30}
+    )
     if set(required) != {"5m", "15m", "1h", "4h"}:
         raise ReplayDataError("minimum_history must specify 5m, 15m, 1h and 4h")
     for timeframe, amount in required.items():
