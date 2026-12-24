@@ -31,9 +31,14 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
-def _last_closed_window(candles: Any, size: int = 8) -> list[dict[str, Any]]:
+def _last_closed_window(
+    candles: Any,
+    size: int = 8,
+    *,
+    already_closed: bool = False,
+) -> list[dict[str, Any]]:
     values = list(candles or [])
-    closed = values[:-1] if len(values) > 1 else []
+    closed = values if already_closed else (values[:-1] if len(values) > 1 else [])
     return [_json_safe(candle) for candle in closed[-size:]]
 
 
@@ -98,10 +103,18 @@ def capture_entry_v2(
         v2_decision=_decision_to_dict(decision),
         adaptive_scalp_shadow=deepcopy(_json_safe(adaptive_scalp)),
         closed_candle_windows={
-            "5m": _last_closed_window(facts.candles_5m),
-            "15m": _last_closed_window(facts.candles_15m),
-            "1h": _last_closed_window(facts.candles_1h),
-            "4h": _last_closed_window(facts.candles_4h),
+            "5m": _last_closed_window(
+                facts.candles_5m, already_closed=facts.candles_are_closed
+            ),
+            "15m": _last_closed_window(
+                facts.candles_15m, already_closed=facts.candles_are_closed
+            ),
+            "1h": _last_closed_window(
+                facts.candles_1h, already_closed=facts.candles_are_closed
+            ),
+            "4h": _last_closed_window(
+                facts.candles_4h, already_closed=facts.candles_are_closed
+            ),
         },
     )
 
