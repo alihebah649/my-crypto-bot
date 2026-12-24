@@ -4,6 +4,7 @@ from core.paper_opportunity_shadow import (
     DEFAULT_FINALIZATION_GRACE_MS,
     INTERVAL_MS,
     OpportunityShadowLimits,
+    OpportunityShadowSamplingPolicy,
     PaperOpportunityShadowLedger,
     build_due_forward_markouts,
     build_near_threshold_opportunity,
@@ -544,7 +545,9 @@ class _RestartableFakeEvidenceStore:
         return None
 
 
-def _ledger(venue="MAIN", *, observations=None, markouts=None, limits=None):
+def _ledger(
+    venue="MAIN", *, observations=None, markouts=None, limits=None, sampling_policy=None
+):
     limits = limits or OpportunityShadowLimits(
         max_observations_per_utc_day=2,
         max_markouts_per_utc_day=6,
@@ -556,6 +559,7 @@ def _ledger(venue="MAIN", *, observations=None, markouts=None, limits=None):
         observation_store=observations or _RestartableFakeEvidenceStore(),
         markout_store=markouts or _RestartableFakeEvidenceStore(),
         limits=limits,
+        sampling_policy=sampling_policy,
     )
 
 
@@ -817,4 +821,103 @@ def test_markout_provider_failure_is_not_misreported_as_store_failure():
     assert result["provider_errors"] == 1
     assert result["store_errors"] == 0
     assert markouts.shared.rows == []
+
+def test_four_hour_sampling_slot_is_stable_and_stratified_by_venue_symbol_lane_and_band():
+    from datetime import datetime, timezone
+
+    policy = OpportunityShadowSamplingPolicy(bucket_hours=4)
+    utc_day = datetime.fromtimestamp(BASE / 1000.0, tz=timezone.utc).date().isoformat()
+    kwargs = {
+        "venue": "MAIN",
+        "symbol": "BTCUSDT",
+        "trade_mode": "SCALP",
+        "score_band": "WITHIN_NEAR_MISS_MARGIN",
+        "utc_day": utc_day,
+        "bucket_index": 0,
+    }
+    target = policy.target_open_time_ms(**kwargs)
+    assert target == policy.target_open_time_ms(**kwargs)
+    assert target % INTERVAL_MS == 0
+    assert utc_day == PaperOpportunityShadowLedger._utc_day(target)
+    assert target // (4 * 60 * 60 * 1000) == BASE // (4 * 60 * 60 * 1000)
+
+    different_venue = policy.target_open_time_ms(**{**kwargs, "venue": "BYBIT"})
+    different_lane = policy.target_open_time_ms(**{**kwargs, "trade_mode": "SWING"})
+    different_band = policy.target_open_time_ms(
+        **{**kwargs, "score_band": "AT_OR_ABOVE_THRESHOLD_NON_BUY"}
+    )
+    assert all(
+        target != value
+        for value in (different_venue, different_lane, different_band)
+    )
+
+
+def test_sampling_policy_accepts_only_the_deterministic_target_candle():
+    from datetime import datetime, timezone
+
+    policy = OpportunityShadowSamplingPolicy(bucket_hours=4)
+    utc_day = datetime.fromtimestamp(BASE / 1000.0, tz=timezone.utc).date().isoformat()
+    target = policy.target_open_time_ms(
+        venue="MAIN",
+        symbol="BTCUSDT",
+        trade_mode="SCALP",
+        score_band="WITHIN_NEAR_MISS_MARGIN",
+        utc_day=utc_day,
+        bucket_index=0,
+    )
+    selected_record = _opportunity_at(open_time=target)
+    selected = policy.evaluate(selected_record, venue="MAIN")
+    assert selected["selected"] is True
+    assert selected["reason"] == "SELECTED_TARGET_CANDLE"
+    assert selected["target_decision_5m_open_time_ms"] == target
+
+    outside_target = target + INTERVAL_MS
+    rejected_record = _opportunity_at(open_time=outside_target)
+    rejected = policy.evaluate(rejected_record, venue="MAIN")
+    assert rejected["selected"] is False
+    assert rejected["reason"] == "OUTSIDE_TARGET_CANDLE"
+
+
+def test_ledger_applies_sampling_before_any_store_read_or_write():
+    from datetime import datetime, timezone
+
+    observations = _RestartableFakeEvidenceStore()
+    markouts = _RestartableFakeEvidenceStore()
+    limits = OpportunityShadowLimits(792, 2_376, 23_760, 71_280)
+    policy = OpportunityShadowSamplingPolicy(bucket_hours=4)
+    ledger = _ledger(
+        observations=observations,
+        markouts=markouts,
+        limits=limits,
+        sampling_policy=policy,
+    )
+    utc_day = datetime.fromtimestamp(BASE / 1000.0, tz=timezone.utc).date().isoformat()
+    target = policy.target_open_time_ms(
+        venue="MAIN",
+        symbol="BTCUSDT",
+        trade_mode="SCALP",
+        score_band="WITHIN_NEAR_MISS_MARGIN",
+        utc_day=utc_day,
+        bucket_index=0,
+    )
+
+    outside = _opportunity_at(open_time=target + INTERVAL_MS)
+    rejected = ledger.capture_opportunity(outside)
+    assert rejected["status"] == "NOT_IN_SAMPLE_SLOT"
+    assert observations.read_calls == 0
+    assert observations.append_calls == 0
+
+    selected = ledger.capture_opportunity(_opportunity_at(open_time=target))
+    assert selected["status"] == "STORED"
+    assert observations.read_calls == 1
+    assert observations.append_calls == 1
+
+
+def test_sampling_policy_rejects_invalid_bucket_sizes():
+    import pytest
+
+    with pytest.raises(ValueError):
+        OpportunityShadowSamplingPolicy(bucket_hours=5)
+    with pytest.raises(ValueError):
+        OpportunityShadowSamplingPolicy(bucket_hours=0)
 
