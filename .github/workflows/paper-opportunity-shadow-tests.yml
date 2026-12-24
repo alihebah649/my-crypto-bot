@@ -8,6 +8,7 @@ on:
       - "tests/test_paper_opportunity_shadow.py"
       - "schemas/paper_opportunity_shadow.v1.schema.json"
       - "docs/PAPER_OPPORTUNITY_SHADOW_AR.md"
+      - "scripts/profile_paper_opportunity_evidence.py"
       - ".github/workflows/paper-opportunity-shadow-tests.yml"
 
 permissions:
@@ -26,5 +27,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install pytest jsonschema
+      - name: Measure synthetic evidence payload sizes
+        run: python scripts/profile_paper_opportunity_evidence.py
       - name: Run opportunity shadow tests
         run: python -m pytest -q tests/test_paper_opportunity_shadow.py
