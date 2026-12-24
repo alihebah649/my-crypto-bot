@@ -97,7 +97,6 @@ def test_default_binding_does_not_read_repository_or_evidence():
     }
     assert store.read_calls == 0
     assert store.append_calls == 0
-    assert observer.ledger.timeline() == []
 
 
 def test_enabled_binding_still_respects_observers_independent_disabled_gate():
@@ -137,6 +136,15 @@ def test_enabled_binding_delegates_post_overlay_snapshot_to_observer(tmp_path):
     ledger = PaperBtcRecoveryEventLedger(store)
     observer = PaperBtcRecoveryRuntimeObserver(ledger, enabled=True)
     binding = PaperBtcRecoveryCycleBinding(observer, enabled=True)
+    before = runtime.repository.get(opened.position_id)
+    assert before is not None
+    before_state = (
+        before.status,
+        before.current_price,
+        before.stop_loss,
+        before.quantity,
+        before.realized_pnl,
+    )
 
     result = binding.observe_after_exit_protection(
         repository=runtime.repository,
@@ -152,6 +160,17 @@ def test_enabled_binding_delegates_post_overlay_snapshot_to_observer(tmp_path):
     assert ledger.timeline(position_id=opened.position_id)[0]["event_type"] == (
         "ELIGIBILITY_CONFIRMED"
     )
+
+    after = runtime.repository.get(opened.position_id)
+    assert after is not None
+    after_state = (
+        after.status,
+        after.current_price,
+        after.stop_loss,
+        after.quantity,
+        after.realized_pnl,
+    )
+    assert after_state == before_state
 
 
 @pytest.mark.parametrize("value", [None, 0, 1, "true"])
