@@ -1529,3 +1529,48 @@ def test_postgres_sequence_index_fails_closed_when_legacy_history_has_duplicate_
     assert database.btc_sequence_unique_index_created is False
     assert store.last_error is not None
     assert "BLOCKED_DUPLICATE_SEQUENCE" in store.last_error
+
+
+def test_multiple_independent_stale_ledgers_resequence_in_order_after_successive_writers():
+    database = _TransactionalPostgresDatabase()
+    ledgers = [
+        _postgres_backed_btc_recovery_ledger(database)
+        for _ in range(4)
+    ]
+
+    # Four independent writers all load the same empty history. Each later
+    # writer must recover from the sequence conflict created by every earlier
+    # writer, rather than assuming only one stale competing process exists.
+    for _store, ledger in ledgers:
+        assert ledger.timeline() == []
+        assert ledger._last_sequence == 0
+
+    for index, (_store, ledger) in enumerate(ledgers, start=1):
+        stored = ledger.record_eligibility(
+            position_id=f"btc-multi-writer-{index}",
+            eligible=True,
+            event_at=f"2026-12-24T11:{40 + index:02d}:00+00:00",
+            context=_eligibility_context(),
+        )
+
+        assert stored["status"] == "STORED"
+        assert stored["event"]["event_sequence"] == index
+        assert ledger._last_sequence == index
+        assert ledger.phase(f"btc-multi-writer-{index}") == "ELIGIBLE"
+        assert sorted(
+            row["event_sequence"] for row in database.rows.values()
+        ) == list(range(1, index + 1))
+
+    # A new reader must reconstruct the complete, contiguous durable order.
+    _restored_store, restored = _postgres_backed_btc_recovery_ledger(database)
+    timeline = restored.timeline()
+    assert [row["event_sequence"] for row in timeline] == [1, 2, 3, 4]
+    assert [row["position_id"] for row in timeline] == [
+        "btc-multi-writer-1",
+        "btc-multi-writer-2",
+        "btc-multi-writer-3",
+        "btc-multi-writer-4",
+    ]
+    assert all(restored.phase(f"btc-multi-writer-{i}") == "ELIGIBLE" for i in range(1, 5))
+    assert len({row["capture_id"] for row in timeline}) == 4
+    assert database.btc_sequence_unique_index_created is True
