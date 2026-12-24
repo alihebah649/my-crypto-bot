@@ -1,8 +1,8 @@
 """Research-only capture and forward markout for near-threshold evaluations.
 
 This module does not place orders, create positions, change entry decisions,
-or estimate executable fills. It records both legacy-selected BUY candidates
-and comparable near-threshold non-BUY observations so their forward price paths
+or estimate executable fills. It records legacy-selected BUY candidates and
+comparable near-threshold non-BUY observations so their forward price paths
 can be compared using the same fixed horizons.
 
 One observation is allowed per venue/symbol/lane/closed-5m-candle and selection
