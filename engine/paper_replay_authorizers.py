@@ -393,14 +393,23 @@ class _ProfileReplayAuthorizer:
             return self._block(score_error)
         assert scored is not None
         mode = candidate.trade_mode
-        if mode == "SCALP" and not (
-            "scalp_confirmed_reversal" in scored
-            or "scalp_recovery_confirmation" in scored
-        ):
-            return self._block("BRAIN_CONTEXT_INCOMPLETE")
-        if mode == "SWING" and (
-            "swing_score" not in scored or "swing_signal" not in scored
-        ):
+        brain_context_incomplete = (
+            mode == "SCALP"
+            and not (
+                "scalp_confirmed_reversal" in scored
+                or "scalp_recovery_confirmation" in scored
+            )
+        ) or (
+            mode == "SWING"
+            and ("swing_score" not in scored or "swing_signal" not in scored)
+        )
+        # MAIN's production Brain gate deliberately bypasses incomplete context
+        # and records BYPASS_INCOMPLETE_CONTEXT. Hosted labs instead reject
+        # missing selected-lane context before reaching their Brain call.
+        main_brain_context_bypass = bool(
+            not self.config.hosted and brain_context_incomplete
+        )
+        if self.config.hosted and brain_context_incomplete:
             return self._block("BRAIN_CONTEXT_INCOMPLETE")
 
         # Reapply the production duplicate-position/cooldown boundary using
