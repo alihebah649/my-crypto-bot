@@ -376,3 +376,16 @@ def test_replay_intent_rejects_a_decision_snapshot_captured_in_the_future():
             decision_snapshot_captured_at_ms=1002,
             market=ReplayMarketConditions(atr=2, quote_volume_usdt=1_000_000),
         )
+
+
+def test_full_replay_rejects_duplicate_authorization_identity_before_running():
+    intent = _lifecycle_intent()
+    replay = PaperLifecycleReplay(
+        _lifecycle_book(),
+        venue="MAIN",
+        entry_authorizer=lambda candidate, view: True,
+    )
+    with pytest.raises(ReplayDataError, match="duplicate symbol/execution-time/trade-mode"):
+        replay.run([intent, intent])
+    assert replay.adapter.balance.cash == pytest.approx(1000.0)
+    assert replay.adapter.balance.assets == {}
