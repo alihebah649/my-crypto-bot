@@ -45,10 +45,24 @@ def test_cli_rejects_duplicate_bar_close_context_identity():
 
 
 def test_cli_rejects_missing_bar_close_timestamp():
-    with pytest.raises(ReplayDataError, match="close_time_ms must be integer milliseconds"):
+    with pytest.raises(ReplayDataError, match="close_time_ms must be a positive integer millisecond timestamp"):
         _build_bar_market_conditions({
             "bar_market_conditions": [{
                 "symbol": "BTCUSDT",
+                "atr": 2.0,
+                "quote_volume_usdt": 1_500_000.0,
+                "spread_percent": 0.08,
+            }]
+        })
+
+
+@pytest.mark.parametrize("bad_timestamp", [True, 1.5, 0, -1, "1.5"])
+def test_cli_rejects_non_integer_or_non_positive_bar_close_timestamps(bad_timestamp):
+    with pytest.raises(ReplayDataError, match="positive integer millisecond timestamp"):
+        _build_bar_market_conditions({
+            "bar_market_conditions": [{
+                "symbol": "BTCUSDT",
+                "close_time_ms": bad_timestamp,
                 "atr": 2.0,
                 "quote_volume_usdt": 1_500_000.0,
                 "spread_percent": 0.08,
