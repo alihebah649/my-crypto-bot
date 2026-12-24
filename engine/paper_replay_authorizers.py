@@ -269,6 +269,15 @@ class _ProfileReplayAuthorizer:
         return scored, None
 
     def _btc_guard(self, candidate: Any, view: Any) -> dict[str, Any]:
+        if self.config.hosted and not callable(self.btc_guard_provider):
+            # The hosted live gate requires both a recent BTC WebSocket receipt
+            # and enough closed 1h candles. Candle close times alone cannot
+            # prove the receipt-age portion of that contract.
+            return {
+                "ready": False,
+                "crashing": False,
+                "reason": "HOSTED_BTC_RECEIPT_AGE_CONTEXT_REQUIRED",
+            }
         try:
             value = (
                 self.btc_guard_provider(candidate, view)
@@ -276,7 +285,7 @@ class _ProfileReplayAuthorizer:
                 else historical_btc_crash_guard(
                     candidate,
                     view,
-                    require_ready=self.config.hosted,
+                    require_ready=False,
                 )
             )
         except Exception as exc:
@@ -293,6 +302,37 @@ class _ProfileReplayAuthorizer:
                 "reason": str(value.get("reason") or "BTC_GUARD"),
             }
         return {"ready": False, "crashing": False, "reason": "BTC_GUARD_INVALID_RESULT"}
+
+    def _brain_decision(
+        self,
+        candidate: Any,
+        scored: Mapping[str, Any],
+        *,
+        mode: str,
+        market_regime: str,
+        active_modes: set[str],
+        capture: Any,
+        entry_v2_shadow: Mapping[str, Any],
+    ) -> Any:
+        return self.brain.evaluate_entry(
+            candidate.symbol,
+            {
+                **dict(scored),
+                "trade_mode": mode,
+                "signal": "BUY",
+                "score": candidate.score,
+            },
+            trade_mode=mode,
+            market_regime=market_regime,
+            existing_position=mode in active_modes,
+            capture_id=capture.capture_id,
+            entry_v2_shadow=entry_v2_shadow,
+            paper_trial_seller_pressure_veto=bool(
+                self.config.allow_main_seller_pressure_trial
+                and self.config.name == "MAIN"
+                and mode == "SCALP"
+            ),
+        )
 
     def _authorize(self, candidate: Any, view: Any) -> dict[str, Any]:
         if candidate.trade_mode not in {"SCALP", "SWING"}:
@@ -320,6 +360,15 @@ class _ProfileReplayAuthorizer:
             return self._block(score_error)
         assert scored is not None
         mode = candidate.trade_mode
+        if mode == "SCALP" and not (
+            "scalp_confirmed_reversal" in scored
+            or "scalp_recovery_confirmation" in scored
+        ):
+            return self._block("BRAIN_CONTEXT_INCOMPLETE")
+        if mode == "SWING" and (
+            "swing_score" not in scored or "swing_signal" not in scored
+        ):
+            return self._block("BRAIN_CONTEXT_INCOMPLETE")
 
         # Reapply the production duplicate-position/cooldown boundary using
         # only positions closed/opened before this historical decision.
@@ -470,6 +519,29 @@ class _ProfileReplayAuthorizer:
             "candle_patterns_5m": list(five.get("patterns", []) or []),
             "candle_patterns_15m": list(fifteen.get("patterns", []) or []),
         }
+        brain_record = None
+        # MAIN invokes the Guarded Brain before its economics/source checks.
+        # Hosted labs apply target economics first, then Brain, matching their
+        # independent _VenueLab._try_entry orchestration.
+        if not self.config.hosted:
+            brain_record = self._brain_decision(
+                candidate,
+                scored,
+                mode=mode,
+                market_regime=market_regime,
+                active_modes=active_modes,
+                capture=capture,
+                entry_v2_shadow=entry_v2_shadow,
+            )
+            if not brain_record.allowed:
+                return self._block(
+                    "BRAIN_AUTHORITY_REJECTED",
+                    brain_reason=brain_record.brain_reason,
+                    brain=brain_record.to_dict(),
+                    entry_v2=entry_v2_shadow,
+                    target_rr=target_rr.to_dict(),
+                )
+
         economics = paper_entry_economics(
             trade_mode=mode,
             entry_price=price,
@@ -488,34 +560,26 @@ class _ProfileReplayAuthorizer:
                 entry_v2=entry_v2_shadow,
             )
 
-        brain_record = self.brain.evaluate_entry(
-            candidate.symbol,
-            {
-                **scored,
-                "trade_mode": mode,
-                "signal": "BUY",
-                "score": candidate.score,
-            },
-            trade_mode=mode,
-            market_regime=market_regime,
-            existing_position=mode in active_modes,
-            capture_id=capture.capture_id,
-            entry_v2_shadow=entry_v2_shadow,
-            paper_trial_seller_pressure_veto=bool(
-                self.config.allow_main_seller_pressure_trial
-                and self.config.name == "MAIN"
-                and mode == "SCALP"
-            ),
-        )
-        if not brain_record.allowed:
-            return self._block(
-                "BRAIN_AUTHORITY_REJECTED",
-                brain_reason=brain_record.brain_reason,
-                brain=brain_record.to_dict(),
-                entry_v2=entry_v2_shadow,
-                economics=economics,
-                target_rr=target_rr.to_dict(),
+        if self.config.hosted:
+            brain_record = self._brain_decision(
+                candidate,
+                scored,
+                mode=mode,
+                market_regime=market_regime,
+                active_modes=active_modes,
+                capture=capture,
+                entry_v2_shadow=entry_v2_shadow,
             )
+            if not brain_record.allowed:
+                return self._block(
+                    "BRAIN_AUTHORITY_REJECTED",
+                    brain_reason=brain_record.brain_reason,
+                    brain=brain_record.to_dict(),
+                    entry_v2=entry_v2_shadow,
+                    economics=economics,
+                    target_rr=target_rr.to_dict(),
+                )
+        assert brain_record is not None
 
         return {
             "allowed": True,
