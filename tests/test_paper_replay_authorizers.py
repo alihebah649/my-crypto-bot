@@ -439,3 +439,46 @@ def test_main_authorizer_fails_closed_without_verified_binance_execution_alignme
 
     assert result["allowed"] is False
     assert result["reason"] == "MARKET_DATA_SOURCE_ALIGNMENT_UNAVAILABLE"
+
+
+def test_default_hosted_profile_uses_venue_receipts_and_asof_btc_candles(monkeypatch):
+    _book, candidate, view = _book_and_candidate(venue="BYBIT")
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    authorizer = HostedPaperReplayAuthorizer("BYBIT", brain=_AllowBrain())
+
+    result = authorizer(candidate, view)
+
+    assert result["allowed"] is True
+    assert result["btc_guard"]["ready"] is True
+    assert result["btc_guard"]["reason"] == "PASS"
+    assert result["market_regime_source"] == "DERIVED_TIMESTAMPED_FULL_UNIVERSE"
+
+
+def test_authorizer_rejects_a_stale_per_symbol_market_breadth_record(monkeypatch):
+    _book, candidate, view = _book_and_candidate(venue="BINANCE")
+    breadth = dict(candidate.market_breadth_snapshot)
+    strategies = {
+        symbol: dict(record)
+        for symbol, record in breadth["strategies"].items()
+    }
+    strategies["ETHUSDT"]["captured_at_ms"] = candidate.decision_time_ms - 180_001
+    breadth["strategies"] = strategies
+    candidate = ReplayAuthorizationCandidate(
+        decision_time_ms=candidate.decision_time_ms,
+        symbol=candidate.symbol,
+        trade_mode=candidate.trade_mode,
+        score=candidate.score,
+        stop_loss=candidate.stop_loss,
+        snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
+        strategy_snapshot=candidate.strategy_snapshot,
+        decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
+        market_breadth_snapshot=breadth,
+    )
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    authorizer = MainPaperReplayAuthorizer(brain=_AllowBrain())
+
+    result = authorizer(candidate, view)
+
+    assert result["allowed"] is False
+    assert result["reason"] == "MARKET_BREADTH_SYMBOL_SNAPSHOT_STALE_OR_FUTURE"
+    assert result["symbol"] == "ETHUSDT"
