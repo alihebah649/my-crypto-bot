@@ -35,14 +35,17 @@
         "symbol": { "type": "string", "minLength": 1, "maxLength": 32 },
         "trade_mode": { "$ref": "#/$defs/tradeMode" },
         "legacy_signal": { "type": "string", "minLength": 1, "maxLength": 32 },
-        "selection_status": { "const": "NOT_SELECTED_BY_LEGACY_SIGNAL" },
+        "selection_status": {
+          "type": "string",
+          "enum": ["SELECTED_BY_LEGACY_SIGNAL", "NOT_SELECTED_BY_LEGACY_SIGNAL"]
+        },
         "score": { "type": "number", "minimum": 0, "maximum": 100 },
         "entry_threshold": { "type": "number", "enum": [65, 80] },
         "score_margin_points": { "type": "number", "exclusiveMinimum": 0, "maximum": 20 },
         "score_gap_to_threshold": { "type": "number" },
         "score_band": {
           "type": "string",
-          "enum": ["WITHIN_NEAR_MISS_MARGIN", "AT_OR_ABOVE_THRESHOLD_NON_BUY"]
+          "enum": ["LEGACY_BUY_CANDIDATE", "WITHIN_NEAR_MISS_MARGIN", "AT_OR_ABOVE_THRESHOLD_NON_BUY"]
         },
         "price_at_observation": { "type": "number", "exclusiveMinimum": 0 },
         "atr_at_observation": { "type": ["number", "null"], "exclusiveMinimum": 0 },
