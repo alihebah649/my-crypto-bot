@@ -476,3 +476,24 @@ def test_comparison_never_counts_incomplete_or_invalid_markout_as_a_win():
     assert group["not_selected"]["data_quality_error_n"] == 1
     assert report["invalid_rows_ignored"] == 1
 
+def test_comparison_excludes_source_id_reused_across_selection_states():
+    rows = [
+        _markout_row(
+            source_id="identity-collision",
+            selection="SELECTED_BY_LEGACY_SIGNAL",
+            result=0.6,
+        ),
+        _markout_row(
+            source_id="identity-collision",
+            selection="NOT_SELECTED_BY_LEGACY_SIGNAL",
+            result=-0.2,
+        ),
+    ]
+    report = build_opportunity_markout_comparison(rows)
+    assert report["conflicting_source_observations_excluded"] == 1
+    assert len(report["groups"]) == 1
+    group = report["groups"][0]
+    assert group["selected"]["complete_n"] == 0
+    assert group["not_selected"]["complete_n"] == 0
+    assert group["conflicting_source_observations"] == 1
+
