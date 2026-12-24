@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pathlib import Path
 
 import pytest
@@ -1215,18 +1216,12 @@ def test_real_postgres_evidence_store_handles_commit_faults_without_losing_event
     # A failure before commit must discard the uncommitted attempt. The
     # PostgresEvidenceStore retry then commits exactly one canonical event.
     database.fail_before_persist_remaining = 1
-    try:
-        confirmed = ledger.record_eligibility(
-            position_id="btc-postgres-commit-fault",
-            eligible=True,
-            event_at="2026-12-24T11:10:00+00:00",
-            context=_eligibility_context(),
-        )
-    except RuntimeError as exc:
-        raise AssertionError(
-            f"Postgres append failed: {store.last_error!r}; "
-            f"inserts={database.insert_attempts}; durable_rows={database.rows!r}"
-        ) from exc
+    confirmed = ledger.record_eligibility(
+        position_id="btc-postgres-commit-fault",
+        eligible=True,
+        event_at="2026-12-24T11:10:00+00:00",
+        context=_eligibility_context(),
+    )
     assert confirmed["status"] == "STORED"
     assert confirmed["event"]["event_sequence"] == 1
     assert len(database.rows) == 1
@@ -1289,18 +1284,12 @@ def test_persistent_postgres_commit_failure_invalidates_ledger_until_store_recov
     store, ledger = _postgres_backed_btc_recovery_ledger(database)
     assert ledger.timeline() == []
 
-    try:
-        first = ledger.record_eligibility(
-            position_id="btc-postgres-outage",
-            eligible=True,
-            event_at="2026-12-24T11:20:00+00:00",
-            context=_eligibility_context(),
-        )
-    except RuntimeError as exc:
-        raise AssertionError(
-            f"Initial Postgres append failed: {store.last_error!r}; "
-            f"inserts={database.insert_attempts}; durable_rows={database.rows!r}"
-        ) from exc
+    first = ledger.record_eligibility(
+        position_id="btc-postgres-outage",
+        eligible=True,
+        event_at="2026-12-24T11:20:00+00:00",
+        context=_eligibility_context(),
+    )
     assert first["status"] == "STORED"
     assert first["event"]["event_sequence"] == 1
 
