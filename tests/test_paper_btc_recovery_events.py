@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from core.paper_btc_recovery_events import (
+    EVIDENCE_TYPE,
+    PaperBtcRecoveryEventLedger,
+    build_btc_recovery_event,
+)
+from core.paper_risk_overlay import (
+    BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+    btc_recovery_eligible,
+    btc_recovery_stop,
+)
+
+
+class MemoryEvidenceStore:
+    def __init__(self):
+        self.rows = []
+        self.last_error = None
+        self.read_calls = 0
+        self.append_calls = 0
+
+    def read_all(self):
+        self.read_calls += 1
+        self.last_error = None
+        return deepcopy(self.rows)
+
+    def append(self, record):
+        self.append_calls += 1
+        if any(row.get("capture_id") == record.get("capture_id") for row in self.rows):
+            self.last_error = None
+            return False
+        self.rows.append(deepcopy(dict(record)))
+        self.last_error = None
+        return True
+
+
+def _eligibility_context(**overrides):
+    return {
+        "pnl_percent": -0.8,
+        "swing_score": 88.0,
+        "rsi5m": 42.0,
+        "btc_crashing": False,
+        "swing_signal": "BUY",
+        "mtf_aligned_bullish": True,
+        "ema100_trend": True,
+        "entry_price": 100.0,
+        "current_price": 99.2,
+        "max_drawdown_percent": BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+        **overrides,
+    }
+
+
+def _activation_context(**overrides):
+    return {
+        "pnl_percent": -0.8,
+        "swing_score": 88.0,
+        "rsi5m": 42.0,
+        "btc_crashing": False,
+        "swing_signal": "BUY",
+        "mtf_aligned_bullish": True,
+        "ema100_trend": True,
+        "entry_price": 100.0,
+        "current_price": 99.2,
+        "stop_loss_before": 99.5,
+        "stop_loss_after": 98.8,
+        "max_drawdown_percent": BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+        "position_status_before": "OPEN",
+        "position_status_after": "HOLD",
+        "hold_reason": "BTC_RECOVERY_OVERLAY",
+        **overrides,
+    }
+
+
+def test_event_builder_creates_canonical_research_only_record():
+    context = _eligibility_context()
+    original = deepcopy(context)
+    event = build_btc_recovery_event(
+        position_id="btc-paper-1",
+        event_type="ELIGIBILITY_CONFIRMED",
+        event_at="2026-12-24T09:00:00+00:00",
+        context={**context, "eligible": True},
+    )
+
+    assert event["evidence_type"] == EVIDENCE_TYPE
+    assert event["venue"] == "MAIN"
+    assert event["symbol"] == "BTCUSDT"
+    assert event["event_type"] == "ELIGIBILITY_CONFIRMED"
+    assert event["event_at_utc"] == "2026-12-24T09:00:00+00:00"
+    assert event["capture_id"] == event["event_id"]
+    assert event["event_sequence"] is None
+    assert event["is_trade_outcome"] is False
+    assert event["order_fill_simulated"] is False
+    assert context == original
+
+
+def test_lifecycle_is_ordered_and_repeated_market_cycles_do_not_duplicate_events():
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    first = ledger.record_eligibility(
+        position_id="btc-paper-1",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    repeated = ledger.record_eligibility(
+        position_id="btc-paper-1",
+        eligible=True,
+        event_at="2026-12-24T09:01:00+00:00",
+        context=_eligibility_context(),
+    )
+    activated = ledger.record_overlay_activation(
+        position_id="btc-paper-1",
+        event_at="2026-12-24T09:02:00+00:00",
+        context=_activation_context(),
+    )
+    closed = ledger.record_position_closed(
+        position_id="btc-paper-1",
+        event_at="2026-12-24T09:06:00+00:00",
+        context={
+            "position_status_before": "HOLD",
+            "realized_pnl": -0.42,
+            "exit_price": 99.2,
+            "close_reason": "PAPER_TEST_CLOSE",
+        },
+    )
+
+    assert first["status"] == "STORED"
+    assert repeated["status"] == "UNCHANGED"
+    assert activated["status"] == "STORED"
+    assert closed["status"] == "STORED"
+    events = ledger.timeline(position_id="btc-paper-1")
+    assert [row["event_sequence"] for row in events] == [1, 2, 3]
+    assert [row["event_type"] for row in events] == [
+        "ELIGIBILITY_CONFIRMED",
+        "OVERLAY_ACTIVATED",
+        "POSITION_CLOSED",
+    ]
+    assert events[1]["context"]["stop_loss_before"] == 99.5
+    assert events[1]["context"]["stop_loss_after"] == 98.8
+    assert events[2]["context"]["realized_pnl"] == -0.42
+    assert ledger.phase("btc-paper-1") == "CLOSED"
+    assert store.append_calls == 3
+
+
+def test_eligibility_revocation_and_reconfirmation_are_recorded_only_on_transitions():
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    assert ledger.record_eligibility(
+        position_id="btc-paper-2",
+        eligible=False,
+        event_at="2026-12-24T09:00:00+00:00",
+        context={"pnl_percent": -1.5, "btc_crashing": True},
+    )["status"] == "UNCHANGED"
+    ledger.record_eligibility(
+        position_id="btc-paper-2",
+        eligible=True,
+        event_at="2026-12-24T09:01:00+00:00",
+        context=_eligibility_context(),
+    )
+    assert ledger.record_eligibility(
+        position_id="btc-paper-2",
+        eligible=False,
+        event_at="2026-12-24T09:02:00+00:00",
+        context={"pnl_percent": -1.3, "btc_crashing": True},
+    )["status"] == "STORED"
+    assert ledger.record_eligibility(
+        position_id="btc-paper-2",
+        eligible=False,
+        event_at="2026-12-24T09:03:00+00:00",
+        context={"pnl_percent": -1.4, "btc_crashing": True},
+    )["status"] == "UNCHANGED"
+    ledger.record_eligibility(
+        position_id="btc-paper-2",
+        eligible=True,
+        event_at="2026-12-24T09:04:00+00:00",
+        context=_eligibility_context(),
+    )
+
+    assert [row["event_type"] for row in ledger.timeline()] == [
+        "ELIGIBILITY_CONFIRMED",
+        "ELIGIBILITY_REVOKED",
+        "ELIGIBILITY_CONFIRMED",
+    ]
+    assert [row["event_sequence"] for row in ledger.timeline()] == [1, 2, 3]
+
+
+def test_ledger_recovers_sequence_and_phase_after_process_restart():
+    store = MemoryEvidenceStore()
+    first_process = PaperBtcRecoveryEventLedger(store)
+    first_process.record_eligibility(
+        position_id="btc-paper-3",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    first_process.record_overlay_activation(
+        position_id="btc-paper-3",
+        event_at="2026-12-24T09:01:00+00:00",
+        context=_activation_context(),
+    )
+
+    restarted = PaperBtcRecoveryEventLedger(store)
+    assert restarted.phase("btc-paper-3") == "OVERLAY_ACTIVE"
+    assert restarted.record_eligibility(
+        position_id="btc-paper-3",
+        eligible=True,
+        event_at="2026-12-24T09:02:00+00:00",
+        context=_eligibility_context(),
+    )["status"] == "IGNORED_TERMINAL_PHASE"
+    assert restarted.record_active_overlay_reconciliation(
+        position_id="btc-paper-3",
+        event_at="2026-12-24T09:03:00+00:00",
+        context={"current_price": 99.0, "position_status_after": "HOLD"},
+    )["status"] == "UNCHANGED"
+    restarted.record_position_closed(
+        position_id="btc-paper-3",
+        event_at="2026-12-24T09:05:00+00:00",
+        context={"realized_pnl": -0.3, "exit_price": 99.1},
+    )
+
+    assert [row["event_sequence"] for row in restarted.timeline()] == [1, 2, 3]
+    assert restarted.timeline()[-1]["event_type"] == "POSITION_CLOSED"
+
+
+def test_restart_reconciliation_records_active_metadata_when_activation_event_is_missing():
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    result = ledger.record_active_overlay_reconciliation(
+        position_id="btc-paper-restored",
+        event_at="2026-12-24T09:10:00+00:00",
+        context={
+            "overlay_active": True,
+            "observation_source": "POSITION_METADATA",
+            "current_price": 99.0,
+            "stop_loss_after": 98.8,
+            "position_status_after": "HOLD",
+        },
+    )
+
+    assert result["status"] == "STORED"
+    assert result["event"]["event_type"] == "OVERLAY_ACTIVE_RECONCILED"
+    assert ledger.phase("btc-paper-restored") == "OVERLAY_ACTIVE"
+
+
+def test_closed_or_active_position_cannot_be_reopened_in_event_lifecycle():
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+    ledger.record_eligibility(
+        position_id="btc-paper-4",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    ledger.record_overlay_activation(
+        position_id="btc-paper-4",
+        event_at="2026-12-24T09:01:00+00:00",
+        context=_activation_context(),
+    )
+    assert ledger.record_eligibility(
+        position_id="btc-paper-4",
+        eligible=False,
+        event_at="2026-12-24T09:02:00+00:00",
+        context={"pnl_percent": -1.4, "btc_crashing": True},
+    )["status"] == "IGNORED_TERMINAL_PHASE"
+
+    ledger.record_position_closed(
+        position_id="btc-paper-4",
+        event_at="2026-12-24T09:03:00+00:00",
+        context={"realized_pnl": -0.25, "exit_price": 99.0},
+    )
+    assert ledger.record_position_closed(
+        position_id="btc-paper-4",
+        event_at="2026-12-24T09:04:00+00:00",
+        context={"realized_pnl": -0.25, "exit_price": 99.0},
+    )["status"] == "UNCHANGED"
+    assert ledger.record_eligibility(
+        position_id="btc-paper-4",
+        eligible=True,
+        event_at="2026-12-24T09:05:00+00:00",
+        context=_eligibility_context(),
+    )["status"] == "IGNORED_TERMINAL_PHASE"
+
+
+def test_invalid_event_inputs_fail_closed():
+    with pytest.raises(ValueError, match="position_id"):
+        build_btc_recovery_event(
+            position_id="",
+            event_type="ELIGIBILITY_CONFIRMED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={"eligible": True},
+        )
+    with pytest.raises(ValueError, match="timezone"):
+        build_btc_recovery_event(
+            position_id="p",
+            event_type="ELIGIBILITY_CONFIRMED",
+            event_at="2026-12-24T09:00:00",
+            context={"eligible": True},
+        )
+    with pytest.raises(ValueError, match="finite number"):
+        build_btc_recovery_event(
+            position_id="p",
+            event_type="ELIGIBILITY_CONFIRMED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={"eligible": True, "swing_score": float("nan")},
+        )
+    with pytest.raises(ValueError, match="unsupported BTC recovery context"):
+        build_btc_recovery_event(
+            position_id="p",
+            event_type="ELIGIBILITY_CONFIRMED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={"eligible": True, "secret": "not-allowed"},
+        )
+    with pytest.raises(ValueError, match="requires eligible=true"):
+        build_btc_recovery_event(
+            position_id="p",
+            event_type="ELIGIBILITY_CONFIRMED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={"eligible": False},
+        )
+    with pytest.raises(ValueError, match="MAIN-only"):
+        PaperBtcRecoveryEventLedger(MemoryEvidenceStore(), venue="BYBIT")
+
+
+def test_invalid_activation_and_close_order_are_rejected():
+    ledger = PaperBtcRecoveryEventLedger(MemoryEvidenceStore())
+    with pytest.raises(ValueError, match="prior eligible event"):
+        ledger.record_overlay_activation(
+            position_id="btc-paper-5",
+            event_at="2026-12-24T09:00:00+00:00",
+            context=_activation_context(),
+        )
+    assert ledger.record_position_closed(
+        position_id="btc-paper-untracked",
+        event_at="2026-12-24T09:01:00+00:00",
+        context={"realized_pnl": 0.2, "exit_price": 100.2},
+    )["status"] == "NOT_TRACKED"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda rows: rows[0].update(event_sequence=2),
+        lambda rows: rows[0].update(venue="BYBIT"),
+        lambda rows: rows[0].update(event_id="bad-hash"),
+        lambda rows: rows[0].update(event_at_utc="2026-12-24T10:00:00+00:00"),
+    ],
+)
+def test_corrupt_or_cross_venue_history_blocks_restart(mutate):
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+    ledger.record_eligibility(
+        position_id="btc-paper-6",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    mutate(store.rows)
+    restarted = PaperBtcRecoveryEventLedger(store)
+    with pytest.raises(ValueError):
+        restarted.timeline()
+
+
+def test_actual_paper_runtime_btc_recovery_lifecycle_is_recorded_across_restart(tmp_path: Path):
+    from trade_manager.models import PositionStatus
+    from trade_manager.shadow_integration import ShadowTradeManagerRuntime
+
+    market = {
+        "price": 100.0,
+        "bid": 99.99,
+        "ask": 100.01,
+        "spread_percent": 0.02,
+        "atr": 0.5,
+        "volume_usdt": 1_000_000.0,
+        "volatility": 0.01,
+        "ema100": 90.0,
+    }
+    runtime1 = ShadowTradeManagerRuntime(
+        initial_cash=1_000.0,
+        fee_rate=0.001,
+        persistence_dir=str(tmp_path),
+        paper_state_store_enabled=False,
+    )
+    runtime1.update_market("BTCUSDT", **market)
+    position = runtime1.open_position("BTCUSDT", 100.0, 99.5, "SWING")
+    assert position is not None
+
+    current_price = 99.0
+    runtime1.update_market(
+        "BTCUSDT",
+        price=current_price,
+        bid=98.99,
+        ask=99.01,
+        spread_percent=0.02,
+        atr=0.5,
+        volume_usdt=1_000_000.0,
+        volatility=0.01,
+        ema100=90.0,
+    )
+    position = runtime1.repository.get(position.position_id)
+    pnl_percent = (current_price - position.entry_price) / position.entry_price * 100.0
+    score = {
+        "swing_signal": "BUY",
+        "swing_score": 88.0,
+        "rsi5m": 42.0,
+        "swing_reasons": ["EMA100_TREND"],
+        "mtf_aligned_bullish": True,
+    }
+    assert btc_recovery_eligible(
+        score,
+        btc_crashing=False,
+        pnl_percent=pnl_percent,
+        max_drawdown_percent=BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+    )
+    ledger_store = MemoryEvidenceStore()
+    ledger1 = PaperBtcRecoveryEventLedger(ledger_store)
+    eligibility = ledger1.record_eligibility(
+        position_id=position.position_id,
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(
+            pnl_percent=pnl_percent,
+            entry_price=position.entry_price,
+            current_price=current_price,
+        ),
+    )
+    assert eligibility["status"] == "STORED"
+
+    # Apply exactly the existing MAIN Paper overlay mutation; the event ledger
+    # observes the before/after facts but never performs this mutation itself.
+    stop_before = float(position.stop_loss)
+    assert current_price <= stop_before
+    emergency_stop = btc_recovery_stop(
+        position.entry_price,
+        max_drawdown_percent=BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+    )
+    position.metadata["initial_stop_loss"] = float(position.stop_loss)
+    position.stop_loss = emergency_stop
+    position.status = PositionStatus.HOLD
+    position.entered_hold_at = 1_798_118_400.0
+    position.hold_reason = "BTC_RECOVERY_OVERLAY"
+    position.metadata["paper_risk_overlay"] = "BTC_RECOVERY"
+    position.metadata["btc_recovery_emergency_stop"] = emergency_stop
+    runtime1.repository.update(position)
+    activation = ledger1.record_overlay_activation(
+        position_id=position.position_id,
+        event_at="2026-12-24T09:01:00+00:00",
+        context=_activation_context(
+            pnl_percent=pnl_percent,
+            entry_price=position.entry_price,
+            current_price=current_price,
+            stop_loss_before=stop_before,
+            stop_loss_after=emergency_stop,
+        ),
+    )
+    assert activation["status"] == "STORED"
+    assert position.stop_loss == pytest.approx(emergency_stop)
+    assert position.status is PositionStatus.HOLD
+
+    # The actual Paper runtime and local disk snapshots restart. Neon is not used.
+    runtime2 = ShadowTradeManagerRuntime(
+        initial_cash=1_000.0,
+        fee_rate=0.001,
+        persistence_dir=str(tmp_path),
+        paper_state_store_enabled=False,
+    )
+    restored = runtime2.repository.get(position.position_id)
+    assert restored is not None
+    assert restored.status is PositionStatus.HOLD
+    assert restored.metadata["paper_risk_overlay"] == "BTC_RECOVERY"
+    ledger2 = PaperBtcRecoveryEventLedger(ledger_store)
+    assert ledger2.phase(restored.position_id) == "OVERLAY_ACTIVE"
+    assert ledger2.record_active_overlay_reconciliation(
+        position_id=restored.position_id,
+        event_at="2026-12-24T09:02:00+00:00",
+        context={"current_price": current_price, "position_status_after": "HOLD"},
+    )["status"] == "UNCHANGED"
+
+    runtime2.update_market(
+        "BTCUSDT",
+        price=99.2,
+        bid=99.19,
+        ask=99.21,
+        spread_percent=0.02,
+        atr=0.5,
+        volume_usdt=1_000_000.0,
+        volatility=0.01,
+        ema100=90.0,
+    )
+    closed = runtime2.facade.close_position(restored.position_id, 99.2)
+    assert closed is not None
+    assert closed.status is PositionStatus.CLOSED
+    ledger2.record_position_closed(
+        position_id=closed.position_id,
+        event_at="2026-12-24T09:05:00+00:00",
+        context={
+            "position_status_before": "HOLD",
+            "realized_pnl": float(closed.realized_pnl),
+            "exit_price": 99.2,
+            "close_reason": "PAPER_TEST_CLOSE",
+        },
+    )
+
+    events = ledger2.timeline(position_id=position.position_id)
+    assert [event["event_sequence"] for event in events] == [1, 2, 3]
+    assert [event["event_type"] for event in events] == [
+        "ELIGIBILITY_CONFIRMED",
+        "OVERLAY_ACTIVATED",
+        "POSITION_CLOSED",
+    ]
+    assert events[-1]["context"]["realized_pnl"] == pytest.approx(closed.realized_pnl)
