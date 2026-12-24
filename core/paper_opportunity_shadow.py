@@ -1,9 +1,9 @@
-"""Research-only capture and forward markout for high-scoring non-BUY opportunities.
+"""Research-only capture and forward markout for near-threshold evaluations.
 
 This module does not place orders, create positions, change entry decisions,
-or estimate executable fills. It supplements the existing BUY-candidate and
-final-disposition evidence with a bounded sample of near-threshold evaluations
-that the legacy selector did not promote to BUY.
+or estimate executable fills. It records both legacy-selected BUY candidates
+and comparable near-threshold non-BUY observations so their forward price paths
+can be compared using the same fixed horizons.
 
 One observation is allowed per venue/symbol/lane/closed-5m-candle. Forward
 markouts are fixed-horizon price-path measurements, not simulated trades.
@@ -114,7 +114,7 @@ def _reason_tags(values: Any, limit: int = 8) -> list[str]:
     return selected
 
 
-def build_near_miss_opportunity(
+def build_near_threshold_opportunity(
     *,
     venue: str,
     symbol: str,
@@ -134,9 +134,9 @@ def build_near_miss_opportunity(
 ) -> dict[str, Any] | None:
     """Build one bounded observation for a non-BUY score close to its lane gate.
 
-    Existing BUY-candidate captures and Paper entry-funnel dispositions remain
-    authoritative for BUY signals; this function intentionally skips BUY to
-    avoid duplicating those records.
+    Full Entry v2 captures and Paper entry-funnel dispositions remain the
+    authoritative decision records. This compact observation is a parallel,
+    venue-scoped markout reference for both selected BUY and non-BUY samples.
     """
     normalized_venue = str(venue or "").strip().upper()
     normalized_symbol = str(symbol or "").strip().upper()
@@ -146,7 +146,7 @@ def build_near_miss_opportunity(
         return None
     if not normalized_symbol or mode not in HORIZONS_BY_MODE:
         return None
-    if action == "BUY":
+    if not action:
         return None
 
     observed_score = _number(score)
@@ -180,12 +180,17 @@ def build_near_miss_opportunity(
         return None
 
     gap = round(observed_score - threshold, 4)
+    selection_status = (
+        "SELECTED_BY_LEGACY_SIGNAL" if action == "BUY"
+        else "NOT_SELECTED_BY_LEGACY_SIGNAL"
+    )
     capture_id = _hash_id(
         POLICY_VERSION,
         normalized_venue,
         normalized_symbol,
         mode,
         decision_open_ms,
+        selection_status,
     )
     return {
         "schema_version": SCHEMA_VERSION,
@@ -196,15 +201,19 @@ def build_near_miss_opportunity(
         "symbol": normalized_symbol,
         "trade_mode": mode,
         "legacy_signal": action or "UNKNOWN",
-        "selection_status": "NOT_SELECTED_BY_LEGACY_SIGNAL",
+        "selection_status": selection_status,
         "score": round(observed_score, 6),
         "entry_threshold": threshold,
         "score_margin_points": round(margin, 4),
         "score_gap_to_threshold": gap,
         "score_band": (
-            "AT_OR_ABOVE_THRESHOLD_NON_BUY"
-            if observed_score >= threshold
-            else "WITHIN_NEAR_MISS_MARGIN"
+            "LEGACY_BUY_CANDIDATE"
+            if action == "BUY"
+            else (
+                "AT_OR_ABOVE_THRESHOLD_NON_BUY"
+                if observed_score >= threshold
+                else "WITHIN_NEAR_MISS_MARGIN"
+            )
         ),
         "price_at_observation": round(observed_price, 12),
         "atr_at_observation": round(observed_atr, 12) if observed_atr is not None and observed_atr > 0 else None,
@@ -408,5 +417,5 @@ __all__ = [
     "SCALP_THRESHOLD",
     "SWING_THRESHOLD",
     "build_due_forward_markouts",
-    "build_near_miss_opportunity",
+    "build_near_threshold_opportunity",
 ]
