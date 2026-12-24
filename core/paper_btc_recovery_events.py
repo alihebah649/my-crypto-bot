@@ -141,7 +141,7 @@ def _sanitize_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
     return result
 
 
-def _validate_existing_recovery_eligibility(context: Mapping[str, Any]) -> None:
+def _existing_recovery_criteria_satisfied(context: Mapping[str, Any]) -> bool:
     required = {
         "pnl_percent",
         "swing_score",
@@ -167,13 +167,23 @@ def _validate_existing_recovery_eligibility(context: Mapping[str, Any]) -> None:
         "max_drawdown_percent",
         BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
     )
-    if not btc_recovery_eligible(
+    return btc_recovery_eligible(
         score,
         btc_crashing=context["btc_crashing"],
         pnl_percent=context["pnl_percent"],
         max_drawdown_percent=max_drawdown,
-    ):
+    )
+
+
+def _validate_existing_recovery_eligibility(context: Mapping[str, Any]) -> None:
+    if not _existing_recovery_criteria_satisfied(context):
         raise ValueError("captured evidence does not satisfy the existing BTC recovery criteria")
+
+
+def _validate_existing_recovery_ineligibility(context: Mapping[str, Any]) -> None:
+    if _existing_recovery_criteria_satisfied(context):
+        raise ValueError("captured evidence still satisfies the existing BTC recovery criteria")
+
 
 
 def _event_identity(
@@ -223,8 +233,10 @@ def build_btc_recovery_event(
         if safe_context.get("eligible") is not True:
             raise ValueError("ELIGIBILITY_CONFIRMED requires eligible=true")
         _validate_existing_recovery_eligibility(safe_context)
-    if kind == "ELIGIBILITY_REVOKED" and safe_context.get("eligible") is not False:
-        raise ValueError("ELIGIBILITY_REVOKED requires eligible=false")
+    if kind == "ELIGIBILITY_REVOKED":
+        if safe_context.get("eligible") is not False:
+            raise ValueError("ELIGIBILITY_REVOKED requires eligible=false")
+        _validate_existing_recovery_ineligibility(safe_context)
     if kind == "OVERLAY_ACTIVATED":
         _validate_existing_recovery_eligibility(safe_context)
         required_activation = {
@@ -267,6 +279,8 @@ def build_btc_recovery_event(
             raise ValueError("OVERLAY_ACTIVE_RECONCILED requires overlay_active=true")
         if safe_context.get("observation_source") != "POSITION_METADATA":
             raise ValueError("OVERLAY_ACTIVE_RECONCILED requires POSITION_METADATA source")
+        if safe_context.get("position_status_after") != "HOLD":
+            raise ValueError("OVERLAY_ACTIVE_RECONCILED requires the restored position to remain HOLD")
     if kind == "POSITION_CLOSED" and safe_context.get("position_status_after") != "CLOSED":
         raise ValueError("POSITION_CLOSED requires position_status_after=CLOSED")
 
