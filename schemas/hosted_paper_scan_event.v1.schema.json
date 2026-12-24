@@ -37,7 +37,11 @@
     "cycle_number": { "type": "integer", "minimum": 0 },
     "scan_observed_at": { "type": "number", "exclusiveMinimum": 0 },
     "evaluation_status": {
-      "enum": ["EVALUATED", "SKIPPED_STALE_VENUE_MARK"]
+      "enum": [
+        "EVALUATED",
+        "SKIPPED_BTC_CONTEXT_UNAVAILABLE",
+        "SKIPPED_STALE_VENUE_MARK"
+      ]
     },
     "block_reason": { "type": ["string", "null"] },
     "decision_order": {
