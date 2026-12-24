@@ -777,6 +777,7 @@ class _ProfileReplayAuthorizer:
                 brain_record.to_dict()
                 if brain_record is not None else brain_bypass_evidence
             ),
+            "brain_bypassed_incomplete_context": brain_bypass_evidence is not None,
             "strategy_recomputed": True,
             "decision_price_source": scored.get("replay_decision_price_source"),
         }
