@@ -766,6 +766,12 @@ class _VenueLab:
             "mtf_aligned_bullish": bool(score.get("mtf_aligned_bullish")),
         }
         protection_snapshot = dict(protection or {})
+        # A fresh venue mark is not enough to evaluate BTC Recovery: the
+        # venue-local BTC crash context must also be ready. Keep this as an
+        # explicit skipped event rather than mislabeling it as evaluated.
+        if evaluation_status == "EVALUATED" and not btc_ready:
+            evaluation_status = "SKIPPED_BTC_CONTEXT_UNAVAILABLE"
+            block_reason = block_reason or "BTC_CONTEXT_UNAVAILABLE"
         recovery_evaluated = evaluation_status == "EVALUATED"
         recovery_eligible = bool(
             recovery_evaluated
