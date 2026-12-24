@@ -24,8 +24,9 @@ def test_entry_v2_passes_raw_candles_to_structural_stop(monkeypatch):
 
     seen = {}
 
-    def spy(*, trade_mode, entry_price, candles_by_timeframe):
+    def spy(*, trade_mode, entry_price, candles_by_timeframe, candles_are_closed=False):
         seen.update({tf: len(candles) for tf, candles in candles_by_timeframe.items()})
+        seen["candles_are_closed"] = candles_are_closed
         return StructuralStopCandidate(trade_mode, None, None, None, None)
 
     monkeypatch.setattr(
@@ -54,6 +55,7 @@ def test_entry_v2_passes_raw_candles_to_structural_stop(monkeypatch):
 
     assert seen["5m"] == len(candles)
     assert seen["15m"] == len(candles)
+    assert seen["candles_are_closed"] is False
     assert scenario["risk"]["structural_stop_candidate"] is None
     # Missing structure is unavailable evidence, not a confirmed "no widening".
     assert scenario["risk"]["structural_stop_would_widen_current_model"] is None
