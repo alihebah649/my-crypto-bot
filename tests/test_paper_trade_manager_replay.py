@@ -226,4 +226,8 @@ def test_real_trade_manager_gap_through_stop_fills_from_candle_open():
             spread_percent=0.1,
         ).fill_price
         assert exit_fill.fill_price == pytest.approx(expected)
+        gap_snapshot = harness.snapshot()
+        assert gap_snapshot["venue"] == "MAIN"
+        assert gap_snapshot["by_trade_mode"]["SWING"]["closed_positions"] == 1
+        assert gap_snapshot["by_trade_mode"]["SCALP"]["closed_positions"] == 0
         harness.shutdown()
