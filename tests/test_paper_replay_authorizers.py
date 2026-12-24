@@ -191,7 +191,7 @@ def test_main_authorizer_recomputes_strategy_and_runs_entry_v2_economics_and_bra
     book, candidate, view = _book_and_candidate(venue="BINANCE")
     calls = []
 
-    def fake_score(symbol, ticker, c15, c5, c1h, c4h):
+    def fake_score(symbol, ticker, c15, c5, c1h, c4h, **kwargs):
         calls.append((symbol, ticker["lastPrice"], len(c15), len(c5), len(c1h), len(c4h)))
         return _scored()
 
@@ -213,7 +213,7 @@ def test_hosted_authorizer_is_bound_to_its_own_venue_and_history(monkeypatch):
     book, candidate, view = _book_and_candidate(venue="BYBIT")
     seen = []
 
-    def fake_score(symbol, ticker, c15, c5, c1h, c4h):
+    def fake_score(symbol, ticker, c15, c5, c1h, c4h, **kwargs):
         seen.append((len(c15), len(c5), len(c1h), len(c4h)))
         return _scored()
 
@@ -233,7 +233,7 @@ def test_hosted_authorizer_is_bound_to_its_own_venue_and_history(monkeypatch):
 
 def test_main_authorizer_fails_closed_on_wrong_execution_data_source(monkeypatch):
     _book, candidate, view = _book_and_candidate(venue="BYBIT")
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(**_base_callbacks(), brain=_AllowBrain())
 
     result = authorizer(candidate, view)
@@ -244,7 +244,7 @@ def test_main_authorizer_fails_closed_on_wrong_execution_data_source(monkeypatch
 
 def test_authorizer_fails_closed_when_strategy_score_does_not_match_capture(monkeypatch):
     _book, candidate, view = _book_and_candidate(venue="BINANCE", score=69.0)
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(**_base_callbacks(), brain=_AllowBrain())
 
     result = authorizer(candidate, view)
@@ -294,7 +294,7 @@ def test_authorizer_applies_historical_loss_cooldown_and_same_lane_position(monk
             "closed_at": (candidate.decision_time_ms / 1000.0) - 60.0,
         },),
     )
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(**_base_callbacks(), brain=_AllowBrain())
 
     result = authorizer(candidate, view)
@@ -305,7 +305,7 @@ def test_authorizer_applies_historical_loss_cooldown_and_same_lane_position(monk
 
 def test_brain_remains_an_authoritative_pre_risk_gate(monkeypatch):
     _book, candidate, view = _book_and_candidate(venue="BINANCE")
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(**_base_callbacks(), brain=_BlockBrain())
 
     result = authorizer(candidate, view)
@@ -328,7 +328,7 @@ def test_authorizer_fails_closed_without_timestamped_full_universe_market_breadt
         decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
         market_breadth_snapshot=None,
     )
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(brain=_AllowBrain())
 
     result = authorizer(candidate, view)
@@ -340,7 +340,7 @@ def test_authorizer_fails_closed_without_timestamped_full_universe_market_breadt
 
 def test_default_authorizer_derives_market_breadth_from_timestamped_full_universe(monkeypatch):
     _book, candidate, view = _book_and_candidate(venue="BINANCE")
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(brain=_AllowBrain())
 
     result = authorizer(candidate, view)
@@ -352,7 +352,7 @@ def test_default_authorizer_derives_market_breadth_from_timestamped_full_univers
 
 def test_hosted_authorizer_rejects_unavailable_btc_guard_context(monkeypatch):
     _book, candidate, view = _book_and_candidate(venue="OKX")
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = HostedPaperReplayAuthorizer(
         "OKX",
         market_regime_provider=lambda *_: "NEUTRAL",
@@ -377,7 +377,7 @@ def test_hosted_authorizer_rejects_missing_or_stale_feed_receipt_timestamps(monk
         snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
         strategy_snapshot=candidate.strategy_snapshot,
     )
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = HostedPaperReplayAuthorizer(
         "BYBIT",
         **_base_callbacks(),
@@ -404,7 +404,7 @@ def test_hosted_authorizer_rejects_a_stale_historical_ticker_receipt(monkeypatch
         strategy_snapshot=candidate.strategy_snapshot,
         decision_feed_received_at_ms=receipts,
     )
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = HostedPaperReplayAuthorizer(
         "OKX",
         **_base_callbacks(),
@@ -432,7 +432,7 @@ def test_main_authorizer_fails_closed_without_verified_binance_execution_alignme
         strategy_snapshot=snapshot,
         decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
     )
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(**_base_callbacks(), brain=_AllowBrain())
 
     result = authorizer(candidate, view)
@@ -443,7 +443,7 @@ def test_main_authorizer_fails_closed_without_verified_binance_execution_alignme
 
 def test_default_hosted_profile_uses_venue_receipts_and_asof_btc_candles(monkeypatch):
     _book, candidate, view = _book_and_candidate(venue="BYBIT")
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = HostedPaperReplayAuthorizer("BYBIT", brain=_AllowBrain())
 
     result = authorizer(candidate, view)
@@ -474,7 +474,7 @@ def test_authorizer_rejects_a_stale_per_symbol_market_breadth_record(monkeypatch
         decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
         market_breadth_snapshot=breadth,
     )
-    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(brain=_AllowBrain())
 
     result = authorizer(candidate, view)
