@@ -194,3 +194,152 @@ def test_replay_clock_exposes_activation_state():
     with clock.activate():
         assert clock.active is True
     assert clock.active is False
+
+
+from engine.paper_lifecycle_replay import (
+    PaperLifecycleReplay,
+    ReplayEntryIntent,
+    ReplayMarketConditions,
+)
+
+
+def _lifecycle_book():
+    base = 1_700_000_000_000
+    return HistoricalCandleBook({
+        "BTCUSDT": {
+            "5m": [
+                _row(base, base + 299_998, opening=100, high=101, low=99, close=100.5),
+                _row(base + 300_000, base + 599_998, opening=100, high=101, low=99, close=100.5),
+                _row(base + 600_000, base + 899_998, opening=94, high=96, low=93, close=94.5),
+            ]
+        }
+    })
+
+
+def _lifecycle_intent(*, score=65.0, volume=1_000_000.0):
+    base = 1_700_000_000_000
+    return ReplayEntryIntent(
+        decision_time_ms=base + 299_999,
+        execution_time_ms=base + 300_000,
+        symbol="BTCUSDT",
+        trade_mode="SCALP",
+        score=score,
+        stop_loss=95.0,
+        market=ReplayMarketConditions(
+            atr=2.0,
+            quote_volume_usdt=volume,
+            spread_percent=0.1,
+            ema100=99.0,
+            volatility=0.0,
+        ),
+        strategy_snapshot={"signal": "BUY", "scalp_score": score, "trade_mode": "SCALP"},
+    )
+
+
+def test_full_replay_uses_real_trade_manager_and_paper_adapter_for_gap_stop():
+    observed = []
+
+    def authorize(intent, historical_view):
+        rows = historical_view.get(intent.symbol, "5m")
+        observed.append((historical_view.decision_time_ms, [row.close_time_ms for row in rows]))
+        return {"allowed": True, "reason": "fixture_entry_authorized"}
+
+    replay = PaperLifecycleReplay(
+        _lifecycle_book(),
+        venue="BYBIT",
+        entry_authorizer=authorize,
+        fee_rate=0.001,
+        slippage_rate=0.0005,
+    )
+    report = replay.run([_lifecycle_intent()])
+
+    opened = next(event for event in report["events"] if event["event"] == "POSITION_OPENED")
+    closed = next(event for event in report["events"] if event["event"] == "POSITION_CLOSED")
+    position = report["positions"][0]
+
+    assert observed == [
+        (1_700_000_299_999, [1_700_000_299_998])
+    ]
+    assert report["venue"] == "BYBIT"
+    assert report["execution_profile"] == "PAPER_ONLY"
+    assert report["entry_thresholds"] == {"SCALP": 65.0, "SWING": 80.0}
+    assert report["closed_trades"] == 1
+    assert report["open_positions"] == 0
+    assert opened["reference_price"] == pytest.approx(100.0)
+    assert opened["fill_price"] == pytest.approx(100.1)
+    assert closed["reason"] == "STOP_LOSS"
+    assert closed["reference_price"] == pytest.approx(94.0)
+    assert closed["fill_price"] == pytest.approx(93.906)
+    assert closed["gap_through_stop"] is True
+    assert report["gap_through_stop_exits"] == 1
+    assert position["status"] == "CLOSED"
+    assert position["fees"] > 0
+    assert position["realized_net_pnl"] < 0
+    assert report["realized_net_pnl"] == pytest.approx(position["realized_net_pnl"])
+    assert report["realized_fees"] == pytest.approx(position["fees"])
+    assert replay.adapter.balance.assets.get("BTCUSDT", 0.0) == pytest.approx(0.0)
+
+
+def test_full_replay_keeps_scalp_threshold_fixed_and_rejects_score_below_65():
+    called = []
+    replay = PaperLifecycleReplay(
+        _lifecycle_book(),
+        venue="MAIN",
+        entry_authorizer=lambda intent, view: called.append(intent.symbol) or True,
+    )
+    report = replay.run([_lifecycle_intent(score=64.99)])
+
+    assert called == []
+    assert report["closed_trades"] == 0
+    assert report["open_positions"] == 0
+    assert report["cash"] == pytest.approx(1000.0)
+    assert any(
+        event.get("reason") == "SCORE_BELOW_FIXED_LANE_THRESHOLD"
+        for event in report["events"]
+    )
+
+
+def test_full_replay_part6_risk_gate_still_rejects_insufficient_quote_volume():
+    replay = PaperLifecycleReplay(
+        _lifecycle_book(),
+        venue="OKX",
+        entry_authorizer=lambda intent, view: True,
+    )
+    report = replay.run([_lifecycle_intent(volume=100.0)])
+
+    assert report["closed_trades"] == 0
+    assert report["open_positions"] == 0
+    rejection = next(
+        event for event in report["events"]
+        if event["event"] == "ENTRY_RISK_OR_EXECUTION_REJECTED"
+    )
+    assert rejection["reason"] == "INVALID_MARKET_DATA"
+    assert replay.adapter.balance.assets == {}
+
+
+def test_replay_refuses_to_run_without_an_explicit_entry_authorizer():
+    with pytest.raises(ValueError, match="entry_authorizer is required"):
+        PaperLifecycleReplay(_lifecycle_book(), venue="MAIN", entry_authorizer=None)
+
+
+def test_replay_intent_requires_execution_after_decision_and_valid_lane():
+    with pytest.raises(ReplayDataError, match="later than"):
+        ReplayEntryIntent(
+            decision_time_ms=1000,
+            execution_time_ms=1000,
+            symbol="BTCUSDT",
+            trade_mode="SCALP",
+            score=65,
+            stop_loss=95,
+            market=ReplayMarketConditions(atr=2, quote_volume_usdt=1_000_000),
+        )
+    with pytest.raises(ReplayDataError, match="SCALP or SWING"):
+        ReplayEntryIntent(
+            decision_time_ms=1000,
+            execution_time_ms=1001,
+            symbol="BTCUSDT",
+            trade_mode="UNKNOWN",
+            score=65,
+            stop_loss=95,
+            market=ReplayMarketConditions(atr=2, quote_volume_usdt=1_000_000),
+        )
