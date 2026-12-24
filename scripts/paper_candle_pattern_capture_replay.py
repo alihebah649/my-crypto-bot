@@ -13,6 +13,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 from typing import Any, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,12 +182,7 @@ def _cohort_comparison_statistics(
             round(present_mean, 8) if present_mean is not None else None
         ),
         "present_median_net_pnl_per_position": (
-            round(float(sorted(present_values)[len(present_values) // 2]), 8)
-            if present_values and len(present_values) % 2 == 1 else
-            round((
-                sorted(present_values)[len(present_values) // 2 - 1]
-                + sorted(present_values)[len(present_values) // 2]
-            ) / 2.0, 8) if present_values else None
+            round(float(median(present_values)), 8) if present_values else None
         ),
         "absent_decisive_n": absent_n,
         "absent_wins": absent_wins,
@@ -200,12 +196,7 @@ def _cohort_comparison_statistics(
             round(absent_mean, 8) if absent_mean is not None else None
         ),
         "absent_median_net_pnl_per_position": (
-            round(float(sorted(absent_values)[len(absent_values) // 2]), 8)
-            if absent_values and len(absent_values) % 2 == 1 else
-            round((
-                sorted(absent_values)[len(absent_values) // 2 - 1]
-                + sorted(absent_values)[len(absent_values) // 2]
-            ) / 2.0, 8) if absent_values else None
+            round(float(median(absent_values)), 8) if absent_values else None
         ),
         "mean_net_pnl_difference_present_minus_absent": (
             round(present_mean - absent_mean, 8)
