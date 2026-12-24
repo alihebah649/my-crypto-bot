@@ -1575,6 +1575,22 @@ class PaperLifecycleReplay:
         for event in self._events:
             event_name = str(event.get("event") or "UNKNOWN")
             event_counts[event_name] = event_counts.get(event_name, 0) + 1
+        authorization_rejection_reasons: dict[str, int] = {}
+        entry_block_reasons: dict[str, int] = {}
+        execution_failure_reasons: dict[str, int] = {}
+        for event in self._events:
+            event_type = str(event.get("event") or "")
+            reason = str(event.get("reason") or "UNKNOWN")
+            if event_type == "ENTRY_AUTHORIZATION" and event.get("allowed") is False:
+                authorization_rejection_reasons[reason] = (
+                    authorization_rejection_reasons.get(reason, 0) + 1
+                )
+            elif event_type == "ENTRY_BLOCKED":
+                entry_block_reasons[reason] = entry_block_reasons.get(reason, 0) + 1
+            elif event_type == "ENTRY_EXECUTION_FAILED":
+                execution_failure_reasons[reason] = (
+                    execution_failure_reasons.get(reason, 0) + 1
+                )
         return {
             "schema_version": 1,
             "venue": self.venue,
@@ -1588,6 +1604,9 @@ class PaperLifecycleReplay:
                 1 for event in self._events
                 if event.get("event") == "ENTRY_AUTHORIZATION" and event.get("allowed") is False
             ),
+            "authorization_rejection_reasons": dict(sorted(authorization_rejection_reasons.items())),
+            "entry_block_reasons": dict(sorted(entry_block_reasons.items())),
+            "execution_failure_reasons": dict(sorted(execution_failure_reasons.items())),
             "execution_profile": "PAPER_ONLY",
             "entry_thresholds": {
                 "SCALP": self.SCALP_SCORE_THRESHOLD,
