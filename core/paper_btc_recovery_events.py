@@ -1,0 +1,504 @@
+"""Ordered, research-only event ledger for the MAIN Paper BTC recovery overlay.
+
+This module observes and records lifecycle transitions. It never evaluates
+trade eligibility, changes stops, mutates positions, sends orders, or connects
+to a database. Storage is injected by the caller.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+from typing import Any, Mapping
+
+
+SCHEMA_VERSION = 1
+POLICY_VERSION = "BTC_RECOVERY_EVENT_LEDGER_V1"
+EVIDENCE_TYPE = "PAPER_BTC_RECOVERY_EVENT"
+VENUE = "MAIN"
+SYMBOL = "BTCUSDT"
+
+EVENT_TYPES = {
+    "ELIGIBILITY_CONFIRMED",
+    "ELIGIBILITY_REVOKED",
+    "OVERLAY_ACTIVATED",
+    "OVERLAY_ACTIVE_RECONCILED",
+    "POSITION_CLOSED",
+}
+TERMINAL_PHASES = {"OVERLAY_ACTIVE", "CLOSED"}
+
+_NUMERIC_CONTEXT_FIELDS = {
+    "pnl_percent",
+    "swing_score",
+    "rsi5m",
+    "entry_price",
+    "current_price",
+    "stop_loss_before",
+    "stop_loss_after",
+    "max_drawdown_percent",
+    "realized_pnl",
+    "exit_price",
+    "quantity",
+}
+_BOOLEAN_CONTEXT_FIELDS = {
+    "eligible",
+    "btc_crashing",
+    "mtf_aligned_bullish",
+    "ema100_trend",
+    "overlay_active",
+}
+_STRING_CONTEXT_FIELDS = {
+    "swing_signal",
+    "position_status_before",
+    "position_status_after",
+    "hold_reason",
+    "close_reason",
+    "observation_source",
+    "venue_mode",
+}
+_ALLOWED_CONTEXT_FIELDS = (
+    _NUMERIC_CONTEXT_FIELDS
+    | _BOOLEAN_CONTEXT_FIELDS
+    | _STRING_CONTEXT_FIELDS
+)
+
+
+def _timestamp(value: Any) -> tuple[int, str]:
+    if isinstance(value, bool) or value is None:
+        raise ValueError("event timestamp is required and must be valid")
+    numeric: float | None = None
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+    else:
+        raw = str(value).strip()
+        if not raw:
+            raise ValueError("event timestamp is empty")
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("event timestamp must be ISO-8601 or epoch time") from exc
+        if parsed.tzinfo is None:
+            raise ValueError("event timestamp must include a timezone")
+        timestamp_ms = int(parsed.astimezone(timezone.utc).timestamp() * 1000.0)
+        if timestamp_ms <= 0:
+            raise ValueError("event timestamp must be positive")
+        return timestamp_ms, datetime.fromtimestamp(
+            timestamp_ms / 1000.0, tz=timezone.utc
+        ).isoformat()
+
+    if numeric is None:
+        raise ValueError("event timestamp must be numeric or ISO-8601")
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError("event timestamp must be finite and positive")
+    timestamp_ms = int(numeric * 1000.0) if numeric < 1_000_000_000_000 else int(numeric)
+    if timestamp_ms <= 0:
+        raise ValueError("event timestamp must be positive")
+    return timestamp_ms, datetime.fromtimestamp(
+        timestamp_ms / 1000.0, tz=timezone.utc
+    ).isoformat()
+
+
+def _sanitize_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
+    if context is None:
+        context = {}
+    if not isinstance(context, Mapping):
+        raise ValueError("event context must be an object")
+    unknown = set(context) - _ALLOWED_CONTEXT_FIELDS
+    if unknown:
+        raise ValueError(f"unsupported BTC recovery context fields: {sorted(unknown)}")
+
+    result: dict[str, Any] = {}
+    for field, value in context.items():
+        if value is None:
+            continue
+        if field in _NUMERIC_CONTEXT_FIELDS:
+            if isinstance(value, bool):
+                raise ValueError(f"{field} must be a finite number")
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{field} must be a finite number") from exc
+            if not math.isfinite(numeric):
+                raise ValueError(f"{field} must be a finite number")
+            result[field] = round(numeric, 10)
+        elif field in _BOOLEAN_CONTEXT_FIELDS:
+            if not isinstance(value, bool):
+                raise ValueError(f"{field} must be boolean")
+            result[field] = value
+        else:
+            normalized = str(value).strip().upper()
+            if not normalized:
+                continue
+            result[field] = normalized[:100]
+
+    return result
+
+
+def _event_identity(
+    *,
+    position_id: str,
+    event_type: str,
+    event_at_ms: int,
+    context: Mapping[str, Any],
+) -> str:
+    canonical = json.dumps(
+        {
+            "policy_version": POLICY_VERSION,
+            "venue": VENUE,
+            "symbol": SYMBOL,
+            "position_id": position_id,
+            "event_type": event_type,
+            "event_at_ms": event_at_ms,
+            "context": context,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def build_btc_recovery_event(
+    *,
+    position_id: str,
+    event_type: str,
+    event_at: Any,
+    context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build one canonical event without touching a position or external store."""
+    identity = str(position_id or "").strip()
+    kind = str(event_type or "").strip().upper()
+    if not identity or len(identity) > 200:
+        raise ValueError("position_id must contain 1..200 characters")
+    if kind not in EVENT_TYPES:
+        raise ValueError("unsupported BTC recovery event type")
+
+    event_at_ms, event_at_utc = _timestamp(event_at)
+    safe_context = _sanitize_context(context)
+
+    if kind == "ELIGIBILITY_CONFIRMED" and safe_context.get("eligible") is not True:
+        raise ValueError("ELIGIBILITY_CONFIRMED requires eligible=true")
+    if kind == "ELIGIBILITY_REVOKED" and safe_context.get("eligible") is not False:
+        raise ValueError("ELIGIBILITY_REVOKED requires eligible=false")
+    if kind == "OVERLAY_ACTIVATED":
+        if (
+            safe_context.get("position_status_after") != "HOLD"
+            or safe_context.get("hold_reason") != "BTC_RECOVERY_OVERLAY"
+            or "stop_loss_before" not in safe_context
+            or "stop_loss_after" not in safe_context
+        ):
+            raise ValueError("OVERLAY_ACTIVATED requires HOLD state and before/after stops")
+    if kind == "OVERLAY_ACTIVE_RECONCILED":
+        if safe_context.get("overlay_active") is not True:
+            raise ValueError("OVERLAY_ACTIVE_RECONCILED requires overlay_active=true")
+        if safe_context.get("observation_source") != "POSITION_METADATA":
+            raise ValueError("OVERLAY_ACTIVE_RECONCILED requires POSITION_METADATA source")
+    if kind == "POSITION_CLOSED" and safe_context.get("position_status_after") != "CLOSED":
+        raise ValueError("POSITION_CLOSED requires position_status_after=CLOSED")
+
+    event_id = _event_identity(
+        position_id=identity,
+        event_type=kind,
+        event_at_ms=event_at_ms,
+        context=safe_context,
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "record_type": "BTC_RECOVERY_EVENT",
+        "evidence_type": EVIDENCE_TYPE,
+        "policy_version": POLICY_VERSION,
+        "capture_id": event_id,
+        "event_id": event_id,
+        "event_sequence": None,
+        "venue": VENUE,
+        "symbol": SYMBOL,
+        "position_id": identity,
+        "event_type": kind,
+        "event_at_ms": event_at_ms,
+        "event_at_utc": event_at_utc,
+        "context": safe_context,
+        "is_trade_outcome": False,
+        "order_fill_simulated": False,
+        "interpretation": (
+            "Ordered Paper risk-overlay lifecycle evidence only; "
+            "not an entry signal, order, fill, or independent trade outcome."
+        ),
+    }
+
+
+class PaperBtcRecoveryEventLedger:
+    """Append-only MAIN/BTC event sequence with restart-safe idempotency.
+
+    A single writer per MAIN service is required for sequence assignment.
+    The injected store must expose read_all(), append(record), and last_error.
+    """
+
+    def __init__(self, store: Any, *, venue: str = VENUE) -> None:
+        normalized = str(venue or "").strip().upper()
+        if normalized != VENUE:
+            raise ValueError("BTC recovery overlay ledger is MAIN-only")
+        if store is None or not callable(getattr(store, "read_all", None)):
+            raise ValueError("an injected readable evidence store is required")
+        if not callable(getattr(store, "append", None)):
+            raise ValueError("injected evidence store must support append")
+        self.store = store
+        self.venue = normalized
+        self._loaded = False
+        self._events: list[dict[str, Any]] = []
+        self._by_id: dict[str, dict[str, Any]] = {}
+        self._phase_by_position: dict[str, str] = {}
+        self._last_sequence = 0
+
+    @staticmethod
+    def _copy_event(event: Mapping[str, Any]) -> dict[str, Any]:
+        return json.loads(json.dumps(event, ensure_ascii=False, allow_nan=False))
+
+    def _validate_stored_event(self, raw: Any) -> dict[str, Any]:
+        if not isinstance(raw, Mapping):
+            raise ValueError("stored BTC recovery event must be an object")
+        event = dict(raw)
+        if (
+            event.get("schema_version") != SCHEMA_VERSION
+            or event.get("record_type") != "BTC_RECOVERY_EVENT"
+            or event.get("evidence_type") != EVIDENCE_TYPE
+            or event.get("policy_version") != POLICY_VERSION
+            or event.get("venue") != VENUE
+            or event.get("symbol") != SYMBOL
+        ):
+            raise ValueError("stored BTC recovery event schema or venue mismatch")
+
+        position_id = str(event.get("position_id") or "").strip()
+        event_type = str(event.get("event_type") or "").strip().upper()
+        if not position_id or event_type not in EVENT_TYPES:
+            raise ValueError("stored BTC recovery event identity is invalid")
+        try:
+            sequence = int(event.get("event_sequence"))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("stored BTC recovery event sequence is invalid") from exc
+        if sequence <= 0 or isinstance(event.get("event_sequence"), bool):
+            raise ValueError("stored BTC recovery event sequence is invalid")
+
+        event_at_ms = event.get("event_at_ms")
+        if isinstance(event_at_ms, bool):
+            raise ValueError("stored BTC recovery event timestamp is invalid")
+        try:
+            event_at_ms = int(event_at_ms)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("stored BTC recovery event timestamp is invalid") from exc
+        _ms, event_at_utc = _timestamp(event_at_ms)
+        context = _sanitize_context(event.get("context"))
+        expected_id = _event_identity(
+            position_id=position_id,
+            event_type=event_type,
+            event_at_ms=event_at_ms,
+            context=context,
+        )
+        if event.get("event_id") != expected_id or event.get("capture_id") != expected_id:
+            raise ValueError("stored BTC recovery event identity hash mismatch")
+        if event.get("event_at_utc") != event_at_utc:
+            raise ValueError("stored BTC recovery event timestamp mismatch")
+        # Re-use the event builder to validate type-specific lifecycle requirements.
+        validated = build_btc_recovery_event(
+            position_id=position_id,
+            event_type=event_type,
+            event_at=event_at_ms,
+            context=context,
+        )
+        validated["event_sequence"] = sequence
+        return validated
+
+    def _set_phase(self, event: Mapping[str, Any]) -> None:
+        kind = str(event["event_type"])
+        position_id = str(event["position_id"])
+        if kind == "ELIGIBILITY_CONFIRMED":
+            self._phase_by_position[position_id] = "ELIGIBLE"
+        elif kind == "ELIGIBILITY_REVOKED":
+            self._phase_by_position[position_id] = "INELIGIBLE"
+        elif kind in {"OVERLAY_ACTIVATED", "OVERLAY_ACTIVE_RECONCILED"}:
+            self._phase_by_position[position_id] = "OVERLAY_ACTIVE"
+        elif kind == "POSITION_CLOSED":
+            self._phase_by_position[position_id] = "CLOSED"
+
+    def _load(self) -> None:
+        if self._loaded:
+            return
+        rows = self.store.read_all()
+        if getattr(self.store, "last_error", None):
+            raise RuntimeError("BTC recovery event history read failed")
+        validated = [self._validate_stored_event(row) for row in (rows or [])]
+        validated.sort(key=lambda event: int(event["event_sequence"]))
+        sequences = [int(event["event_sequence"]) for event in validated]
+        if sequences != list(range(1, len(sequences) + 1)):
+            raise ValueError("BTC recovery event sequence has a gap or duplicate")
+        for event in validated:
+            event_id = event["event_id"]
+            if event_id in self._by_id:
+                raise ValueError("duplicate BTC recovery event identity in stored history")
+            self._events.append(event)
+            self._by_id[event_id] = event
+            self._set_phase(event)
+        self._last_sequence = len(validated)
+        self._loaded = True
+
+    def _append_transition(
+        self,
+        *,
+        position_id: str,
+        event_type: str,
+        event_at: Any,
+        context: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        self._load()
+        event = build_btc_recovery_event(
+            position_id=position_id,
+            event_type=event_type,
+            event_at=event_at,
+            context=context,
+        )
+        existing = self._by_id.get(event["event_id"])
+        if existing is not None:
+            return {"status": "DUPLICATE", "event": self._copy_event(existing)}
+
+        event["event_sequence"] = self._last_sequence + 1
+        appended = self.store.append(event)
+        if not appended:
+            if getattr(self.store, "last_error", None):
+                raise RuntimeError("BTC recovery event append failed")
+            # A second writer or a concurrent identical append is not silently accepted.
+            refreshed = self.store.read_all()
+            if getattr(self.store, "last_error", None):
+                raise RuntimeError("BTC recovery event history could not be re-read")
+            matches = [
+                row for row in (refreshed or [])
+                if isinstance(row, Mapping) and row.get("event_id") == event["event_id"]
+            ]
+            if len(matches) != 1:
+                raise RuntimeError("BTC recovery event append outcome is ambiguous")
+            stored = self._validate_stored_event(matches[0])
+            if stored.get("event_sequence") != event["event_sequence"]:
+                raise RuntimeError("BTC recovery event sequence changed during append")
+            event = stored
+
+        self._events.append(event)
+        self._by_id[event["event_id"]] = event
+        self._last_sequence = int(event["event_sequence"])
+        self._set_phase(event)
+        return {"status": "STORED", "event": self._copy_event(event)}
+
+    def phase(self, position_id: str) -> str | None:
+        self._load()
+        return self._phase_by_position.get(str(position_id or "").strip())
+
+    def record_eligibility(
+        self,
+        *,
+        position_id: str,
+        eligible: bool,
+        event_at: Any,
+        context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record only eligibility state transitions, not every repeated scan."""
+        if not isinstance(eligible, bool):
+            raise ValueError("eligible must be boolean")
+        self._load()
+        phase = self._phase_by_position.get(str(position_id or "").strip())
+        if phase in TERMINAL_PHASES:
+            return {"status": "IGNORED_TERMINAL_PHASE", "phase": phase, "event": None}
+        if eligible and phase == "ELIGIBLE":
+            return {"status": "UNCHANGED", "phase": phase, "event": None}
+        if not eligible and phase != "ELIGIBLE":
+            return {"status": "UNCHANGED", "phase": phase, "event": None}
+        normalized_context = dict(context or {})
+        normalized_context["eligible"] = eligible
+        event_type = "ELIGIBILITY_CONFIRMED" if eligible else "ELIGIBILITY_REVOKED"
+        return self._append_transition(
+            position_id=position_id,
+            event_type=event_type,
+            event_at=event_at,
+            context=normalized_context,
+        )
+
+    def record_overlay_activation(
+        self,
+        *,
+        position_id: str,
+        event_at: Any,
+        context: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Record the actual before/after position state after the overlay is applied."""
+        self._load()
+        phase = self._phase_by_position.get(str(position_id or "").strip())
+        if phase != "ELIGIBLE":
+            raise ValueError("overlay activation requires a prior eligible event")
+        return self._append_transition(
+            position_id=position_id,
+            event_type="OVERLAY_ACTIVATED",
+            event_at=event_at,
+            context=context,
+        )
+
+    def record_active_overlay_reconciliation(
+        self,
+        *,
+        position_id: str,
+        event_at: Any,
+        context: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Record discovery of an already-active overlay after process restart."""
+        self._load()
+        phase = self._phase_by_position.get(str(position_id or "").strip())
+        if phase in TERMINAL_PHASES:
+            return {"status": "UNCHANGED", "phase": phase, "event": None}
+        normalized_context = dict(context)
+        normalized_context["overlay_active"] = True
+        normalized_context["observation_source"] = "POSITION_METADATA"
+        return self._append_transition(
+            position_id=position_id,
+            event_type="OVERLAY_ACTIVE_RECONCILED",
+            event_at=event_at,
+            context=normalized_context,
+        )
+
+    def record_position_closed(
+        self,
+        *,
+        position_id: str,
+        event_at: Any,
+        context: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Record the final Paper close only for a previously observed recovery lifecycle."""
+        self._load()
+        phase = self._phase_by_position.get(str(position_id or "").strip())
+        if phase == "CLOSED":
+            return {"status": "UNCHANGED", "phase": phase, "event": None}
+        if phase not in {"ELIGIBLE", "OVERLAY_ACTIVE"}:
+            return {"status": "NOT_TRACKED", "phase": phase, "event": None}
+        normalized_context = dict(context)
+        normalized_context["position_status_after"] = "CLOSED"
+        return self._append_transition(
+            position_id=position_id,
+            event_type="POSITION_CLOSED",
+            event_at=event_at,
+            context=normalized_context,
+        )
+
+    def timeline(self, *, position_id: str | None = None) -> list[dict[str, Any]]:
+        """Return the append sequence, optionally filtered to one BTC position."""
+        self._load()
+        target = str(position_id or "").strip() or None
+        return [
+            self._copy_event(event)
+            for event in self._events
+            if target is None or event["position_id"] == target
+        ]
+
+
+__all__ = [
+    "EVIDENCE_TYPE",
+    "EVENT_TYPES",
+    "PaperBtcRecoveryEventLedger",
+    "POLICY_VERSION",
+    "build_btc_recovery_event",
+]
