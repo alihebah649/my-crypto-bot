@@ -1596,6 +1596,10 @@ def test_bybit_and_okx_persist_isolated_btc_recovery_scan_events():
             assert event["btc_recovery"]["eligible"] is True
             assert event["btc_recovery"]["applied"] is True
             assert event["btc_recovery"]["emergency_stop"] == pytest.approx(98.8)
+            assert event["part8_exit_watchdog"]["evaluated"] is True
+            assert event["part8_exit_watchdog"]["position_status_after"] == "HOLD"
+            assert event["part8_exit_watchdog"]["closed"] is False
+            assert event["part8_exit_watchdog"]["skip_reason"] is None
 
         bybit_events = [
             payload for (kind, _key), payload in database.rows.items()
@@ -1642,6 +1646,51 @@ def test_btc_recovery_scan_event_marks_unavailable_btc_context_as_skipped():
         assert event["btc_recovery"]["evaluated"] is False
         assert event["btc_recovery"]["eligible"] is False
         assert event["btc_recovery"]["applied"] is False
+        assert event["part8_exit_watchdog"]["evaluated"] is True
+        assert event["part8_exit_watchdog"]["closed"] is False
+    finally:
+        runner.close()
+
+
+def test_btc_recovery_scan_event_records_actual_part8_stop_fill_result():
+    database = FakeDatabase()
+    runner = _runner(database)
+    try:
+        now = time.time()
+        lab = runner.labs["BYBIT"]
+        position = _prepare_btc_recovery_scan(lab, now)
+        lab._btc_crash_state = lambda _now: (False, False, None)
+
+        def simulated_part8_stop():
+            current = lab.repository.get(position.position_id)
+            decision = PositionExitDecision(
+                True,
+                PositionExitReason.STOP_LOSS,
+                current.current_price,
+                "simulated Part-8 stop decision for event-capture test",
+            )
+            lab.runtime.facade.execute_decision(position.position_id, decision)
+
+        lab.runtime.run_exit_watchdog = simulated_part8_stop
+        lab._update_positions(now)
+
+        closed = lab.repository.get(position.position_id)
+        assert closed.status is PositionStatus.CLOSED
+        event = next(
+            payload for (kind, _key), payload in database.rows.items()
+            if kind == "PAPER_LAB_SCAN_EVENT_BYBIT_HOSTED_LAB"
+        )
+        part8 = event["part8_exit_watchdog"]
+        assert part8["evaluated"] is True
+        assert part8["closed"] is True
+        assert part8["position_status_after"] == "CLOSED"
+        assert part8["exit_reason"] == "STOP_LOSS"
+        assert part8["exit_price"] == pytest.approx(99.5)
+        assert part8["paper_stop_fill"] is True
+        assert part8["paper_stop_price"] == pytest.approx(99.5)
+        assert part8["paper_observed_price_at_trigger"] == pytest.approx(98.9)
+        assert part8["paper_stop_reason"] == "STOP_LOSS"
+        assert part8["skip_reason"] is None
     finally:
         runner.close()
 
