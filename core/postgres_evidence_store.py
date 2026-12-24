@@ -677,6 +677,64 @@ class PostgresEvidenceStore:
                         return []
         return []
 
+
+    def read_all_readonly(self) -> list[dict[str, Any]]:
+        """Read evidence without schema setup or database writes.
+
+        Intended for migration/preflight checks. Requires an idle connection,
+        starts a PostgreSQL READ ONLY transaction, and deliberately does not
+        call _ensure_schema(); a missing table therefore fails closed.
+        """
+        with self._lock:
+            for attempt in range(2):
+                conn = None
+                try:
+                    conn = self._connect()
+                    if getattr(conn, "in_transaction", False):
+                        raise RuntimeError(
+                            "read-only evidence scan requires an idle connection"
+                        )
+                    info = getattr(conn, "info", None)
+                    transaction_status = getattr(info, "transaction_status", None)
+                    if transaction_status is not None and int(transaction_status) != 0:
+                        raise RuntimeError(
+                            "read-only evidence scan requires an idle connection"
+                        )
+
+                    # This must be the first statement. Do not call _ensure_schema().
+                    conn.execute("SET TRANSACTION READ ONLY")
+                    rows = self._execute(
+                        conn,
+                        "read_all_readonly",
+                        """
+                        SELECT payload
+                        FROM paper_evidence
+                        WHERE evidence_type = %s
+                        ORDER BY id ASC
+                        """,
+                        (self.evidence_type,),
+                    ).fetchall()
+                    raw_records = [
+                        dict(row[0]) for row in rows
+                        if isinstance(row[0], Mapping)
+                    ]
+                    records = self._decode_rows(raw_records)
+                    conn.commit()
+                    self._record_read_payloads("read_all_readonly", records)
+                    self.last_error = None
+                    return records
+                except Exception as exc:
+                    self.last_error = safe_database_error(exc)
+                    if conn is not None:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    self._reset_connection()
+                    if attempt == 1:
+                        return []
+        return []
+
     def read_all(self) -> list[dict[str, Any]]:
         with self._lock:
             for attempt in range(2):
