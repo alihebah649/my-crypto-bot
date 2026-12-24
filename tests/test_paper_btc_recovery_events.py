@@ -1428,13 +1428,13 @@ def test_postgres_sequence_index_fails_closed_when_legacy_history_has_duplicate_
         position_id="btc-legacy-duplicate-a",
         event_type="ELIGIBILITY_CONFIRMED",
         event_at="2026-12-24T11:40:00+00:00",
-        context=_eligibility_context(),
+        context={**_eligibility_context(), "eligible": True},
     )
     second = build_btc_recovery_event(
         position_id="btc-legacy-duplicate-b",
         event_type="ELIGIBILITY_CONFIRMED",
         event_at="2026-12-24T11:41:00+00:00",
-        context=_eligibility_context(),
+        context={**_eligibility_context(), "eligible": True},
     )
     first["event_sequence"] = 1
     second["event_sequence"] = 1
