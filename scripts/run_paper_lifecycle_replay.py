@@ -110,10 +110,6 @@ def _build_decision_snapshots(payload: Mapping[str, Any]) -> list[ReplayDecision
                 + ",".join(missing_fields)
             )
         source = str(item.get("market_data_source") or "").strip().upper()
-        if source == "BINANCE" and not isinstance(item.get("market_data_alignment"), Mapping):
-            raise ReplayDataError(
-                f"decision_snapshots[{index}] requires market_data_alignment for BINANCE"
-            )
         if source in {"BYBIT", "OKX"}:
             receipts = item.get("feed_received_at_ms")
             required_receipts = {
