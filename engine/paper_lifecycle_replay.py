@@ -138,8 +138,19 @@ class HistoricalCandleBook:
                 timeframe = str(raw_timeframe or "").strip().lower()
                 if not timeframe:
                     raise ReplayDataError("timeframe must not be empty")
+                key = (symbol, timeframe)
+                if key in prepared:
+                    raise ReplayDataError(
+                        f"duplicate normalized symbol/timeframe bucket: {symbol} {timeframe}"
+                    )
+                try:
+                    rows_iterator = iter(raw_rows)
+                except TypeError as exc:
+                    raise ReplayDataError(
+                        f"candle rows must be iterable for {symbol} {timeframe}"
+                    ) from exc
                 converted = []
-                for row in raw_rows:
+                for row in rows_iterator:
                     if isinstance(row, ReplayCandle):
                         if row.symbol != symbol or row.timeframe != timeframe:
                             raise ReplayDataError("candle identity does not match its data bucket")
