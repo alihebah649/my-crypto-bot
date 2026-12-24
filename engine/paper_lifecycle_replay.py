@@ -400,12 +400,21 @@ class ReplayEntryIntent:
     trade_mode: str
     score: float
     stop_loss: float
+    decision_snapshot_captured_at_ms: int
     market: ReplayMarketConditions
     strategy_snapshot: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         decision = _timestamp(self.decision_time_ms, "decision_time_ms")
         execution = _timestamp(self.execution_time_ms, "execution_time_ms")
+        captured = _timestamp(
+            self.decision_snapshot_captured_at_ms,
+            "decision_snapshot_captured_at_ms",
+        )
+        if captured > decision:
+            raise ReplayDataError(
+                "decision snapshot cannot be captured after decision_time_ms"
+            )
         if execution <= decision:
             raise ReplayDataError("execution_time_ms must be later than decision_time_ms")
         symbol = str(self.symbol or "").strip().upper()
@@ -422,6 +431,7 @@ class ReplayEntryIntent:
             raise ReplayDataError("strategy_snapshot must be a mapping when supplied")
         object.__setattr__(self, "decision_time_ms", decision)
         object.__setattr__(self, "execution_time_ms", execution)
+        object.__setattr__(self, "decision_snapshot_captured_at_ms", captured)
         object.__setattr__(self, "symbol", symbol)
         object.__setattr__(self, "trade_mode", mode)
         object.__setattr__(self, "score", score)
@@ -439,7 +449,7 @@ class ReplayAuthorizationCandidate:
     trade_mode: str
     score: float
     stop_loss: float
-    strategy_snapshot: Mapping[str, Any] | None = None
+    snapshot_captured_at_ms: int
 
 
 class PaperLifecycleReplay:
@@ -660,7 +670,7 @@ class PaperLifecycleReplay:
             trade_mode=intent.trade_mode,
             score=intent.score,
             stop_loss=intent.stop_loss,
-            strategy_snapshot=intent.strategy_snapshot,
+            snapshot_captured_at_ms=intent.decision_snapshot_captured_at_ms,
         )
         try:
             # Never expose execution-time spread/quote conditions to the
@@ -737,13 +747,24 @@ class PaperLifecycleReplay:
             spread_percent=intent.market.spread_percent,
         )
         self.adapter.set_market_price(intent.symbol, fill.fill_price)
+        candidate_snapshot = dict(intent.strategy_snapshot or {})
+        candidate_snapshot.setdefault("signal", "BUY")
+        candidate_snapshot.setdefault("score", intent.score)
+        candidate_snapshot.setdefault("trade_mode", intent.trade_mode)
+        candidate_snapshot["replay_snapshot_source"] = (
+            "CALLER_SUPPLIED"
+            if intent.strategy_snapshot
+            else "REPLAY_INTENT_MINIMAL"
+        )
         position = self.runtime.open_position(
             intent.symbol,
             fill.fill_price,
             intent.stop_loss,
             trade_mode=intent.trade_mode,
-            strategy_snapshot=dict(intent.strategy_snapshot or {}),
-            strategy_snapshot_captured_at=intent.decision_time_ms / 1000.0,
+            strategy_snapshot=candidate_snapshot,
+            strategy_snapshot_captured_at=(
+                intent.decision_snapshot_captured_at_ms / 1000.0
+            ),
         )
         if position is None:
             diagnostic = dict(self.runtime.last_entry_diagnostics.get(intent.symbol, {}) or {})
