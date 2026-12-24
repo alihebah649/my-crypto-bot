@@ -227,11 +227,15 @@ def test_authorizer_fails_closed_when_strategy_score_does_not_match_capture(monk
 
 
 def test_authorizer_fails_closed_when_strategy_selects_the_other_lane(monkeypatch):
-    _book, candidate, view = _book_and_candidate(venue="BYBIT", mode="SWING")
+    _book, candidate, view = _book_and_candidate(
+        venue="BYBIT", mode="SWING", score=80.0
+    )
     monkeypatch.setattr(
         dual_mode_strategy,
         "score_symbol",
-        lambda *args: _scored(scalp_signal="BUY", swing_signal="HOLD"),
+        lambda *args: _scored(
+            scalp_signal="BUY", swing_signal="HOLD", swing_score=80.0
+        ),
     )
     authorizer = HostedPaperReplayAuthorizer(
         "BYBIT",
