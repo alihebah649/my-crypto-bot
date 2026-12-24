@@ -86,7 +86,7 @@ def _bar_open_ms(candle: Mapping[str, Any]) -> int | None:
 
 def _closed_5m_open(candle: Mapping[str, Any], captured_at_ms: int) -> int | None:
     open_ms = _bar_open_ms(candle)
-    if open_ms is None:
+    if open_ms is None or open_ms % INTERVAL_MS != 0:
         return None
     if candle.get("is_closed") is False:
         return None
@@ -95,7 +95,16 @@ def _closed_5m_open(candle: Mapping[str, Any], captured_at_ms: int) -> int | Non
     close_ms = _timestamp_ms(candle.get("close_time", candle.get("closeTime")))
     if close_ms is None:
         close_ms = open_ms + INTERVAL_MS
-    if close_ms > captured_at_ms:
+    if close_ms <= open_ms or close_ms > open_ms + INTERVAL_MS:
+        return None
+    if close_ms > captured_at_ms or captured_at_ms < open_ms + INTERVAL_MS:
+        return None
+    high = _number(candle.get("high"))
+    low = _number(candle.get("low"))
+    close = _number(candle.get("close"))
+    if any(value is None or value <= 0.0 for value in (high, low, close)):
+        return None
+    if high < low or close < low or close > high:
         return None
     return open_ms
 
@@ -255,7 +264,7 @@ def _validated_closed_candles(
         if not isinstance(candle, Mapping):
             continue
         open_ms = _bar_open_ms(candle)
-        if open_ms is None or open_ms <= 0:
+        if open_ms is None or open_ms <= 0 or open_ms % INTERVAL_MS != 0:
             continue
         if candle.get("is_closed") is False:
             continue
@@ -264,7 +273,12 @@ def _validated_closed_candles(
         close_ms = _timestamp_ms(candle.get("close_time", candle.get("closeTime")))
         if close_ms is None:
             close_ms = open_ms + INTERVAL_MS
-        if close_ms > as_of_ms or open_ms + INTERVAL_MS > as_of_ms:
+        if (
+            close_ms <= open_ms
+            or close_ms > open_ms + INTERVAL_MS
+            or close_ms > as_of_ms
+            or open_ms + INTERVAL_MS > as_of_ms
+        ):
             continue
         values = {
             "high": _number(candle.get("high")),
