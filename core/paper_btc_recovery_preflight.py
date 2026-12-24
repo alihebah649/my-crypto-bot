@@ -4,7 +4,10 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from typing import Any, Mapping
 
-from core.paper_btc_recovery_events import PaperBtcRecoveryEventLedger
+from core.paper_btc_recovery_events import (
+    EVIDENCE_TYPE,
+    PaperBtcRecoveryEventLedger,
+)
 
 READY_FOR_INDEX = "READY_FOR_INDEX"
 BLOCKED_DUPLICATE_SEQUENCE = "BLOCKED_DUPLICATE_SEQUENCE"
@@ -22,17 +25,27 @@ class _ValidationOnlyStore:
 
 
 def analyze_btc_recovery_sequence_preflight(store: Any) -> dict[str, Any]:
-    """Read once, validate the full ledger, and return safe aggregate diagnostics."""
+    """Read once through read_all_readonly(), validate, and return safe diagnostics.
+
+    Generic read_all() is deliberately not accepted: PostgresEvidenceStore's
+    normal read path may initialize schema and create indexes on first use.
+    """
     empty = {
         "row_count": 0, "duplicate_sequences": [], "invalid_sequence_rows": 0,
         "missing_sequences": 0, "sequence_gaps": [], "duplicate_event_ids": 0,
         "duplicate_capture_ids": 0, "history_errors": [],
     }
-    if store is None or not callable(getattr(store, "read_all", None)):
+    if (
+        store is None
+        or getattr(store, "evidence_type", None) != EVIDENCE_TYPE
+        or not callable(getattr(store, "read_all_readonly", None))
+    ):
         return {"status": READ_ERROR, **empty,
-                "history_errors": ["A readable evidence store is required."]}
+                "history_errors": [
+                    "A BTC Recovery store with an explicit read-only read method is required."
+                ]}
     try:
-        rows = store.read_all()
+        rows = store.read_all_readonly()
         if getattr(store, "last_error", None):
             raise RuntimeError("read error")
         if rows is None:
