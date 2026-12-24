@@ -835,11 +835,15 @@ def test_four_hour_sampling_slot_is_stable_and_stratified_by_venue_symbol_lane_a
         "utc_day": utc_day,
         "bucket_index": 0,
     }
+    day_start = (BASE // 86_400_000) * 86_400_000
+    bucket_index = (BASE - day_start) // (4 * 60 * 60 * 1000)
+    kwargs["bucket_index"] = int(bucket_index)
     target = policy.target_open_time_ms(**kwargs)
     assert target == policy.target_open_time_ms(**kwargs)
     assert target % INTERVAL_MS == 0
     assert utc_day == PaperOpportunityShadowLedger._utc_day(target)
-    assert target // (4 * 60 * 60 * 1000) == BASE // (4 * 60 * 60 * 1000)
+    bucket_start = day_start + int(bucket_index) * 4 * 60 * 60 * 1000
+    assert bucket_start <= target < bucket_start + 4 * 60 * 60 * 1000
 
     different_venue = policy.target_open_time_ms(**{**kwargs, "venue": "BYBIT"})
     different_lane = policy.target_open_time_ms(**{**kwargs, "trade_mode": "SWING"})
