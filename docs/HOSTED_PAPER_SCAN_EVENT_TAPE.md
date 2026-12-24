@@ -30,7 +30,7 @@ Each record captures:
 - BTC Recovery eligibility, the existing-stop condition, whether the overlay actually applied, and the resulting emergency stop;
 - the order in which profit protection, BTC Recovery and the Part-8 exit watchdog are evaluated.
 
-A scan skipped because the venue cannot provide fresh prices is explicitly recorded as `SKIPPED_STALE_VENUE_MARK`; it is not represented as a valid Recovery decision.
+A scan skipped because the venue cannot provide fresh prices is explicitly recorded as `SKIPPED_STALE_VENUE_MARK`. If venue prices are fresh but the venue-local BTC crash context is not ready, the event is recorded as `SKIPPED_BTC_CONTEXT_UNAVAILABLE`. Neither status is represented as a valid Recovery evaluation.
 
 ## Ordering and execution safety
 
