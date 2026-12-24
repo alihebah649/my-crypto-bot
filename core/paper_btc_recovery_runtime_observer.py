@@ -106,6 +106,34 @@ class PaperBtcRecoveryRuntimeObserver:
         }
 
     @staticmethod
+    def _recovery_hold_consistent(snapshot: Mapping[str, Any]) -> bool:
+        """Require the persisted recovery marker to agree with the observed stop."""
+        if snapshot.get("hold_reason") != _RECOVERY_HOLD:
+            return False
+        metadata = snapshot.get("metadata", {})
+        if not isinstance(metadata, Mapping):
+            return False
+        raw_emergency_stop = metadata.get("btc_recovery_emergency_stop")
+        if isinstance(raw_emergency_stop, bool):
+            return False
+        try:
+            emergency_stop = float(raw_emergency_stop)
+            observed_stop = float(snapshot["stop_loss"])
+        except (TypeError, ValueError, OverflowError, KeyError):
+            return False
+        return bool(
+            math.isfinite(emergency_stop)
+            and emergency_stop > 0.0
+            and math.isfinite(observed_stop)
+            and math.isclose(
+                emergency_stop,
+                observed_stop,
+                rel_tol=1e-9,
+                abs_tol=1e-9,
+            )
+        )
+
+    @staticmethod
     def _eligibility_context(
         snapshot: Mapping[str, Any],
         score: Mapping[str, Any],
@@ -166,9 +194,12 @@ class PaperBtcRecoveryRuntimeObserver:
         results: list[dict[str, Any]] = []
         observed_count = 0
         for position in positions:
-            snapshot = self._position_snapshot(position)
-            if snapshot["symbol"] != "BTCUSDT":
+            # Ignore unrelated instruments before validating BTC-specific fields.
+            # A malformed ETH/altcoin snapshot must not block BTC Recovery evidence.
+            raw_symbol = str(getattr(position, "symbol", "") or "").strip().upper()
+            if raw_symbol != "BTCUSDT":
                 continue
+            snapshot = self._position_snapshot(position)
             observed_count += 1
             position_id = snapshot["position_id"]
             previous = self._last_by_position.get(position_id)
@@ -200,6 +231,15 @@ class PaperBtcRecoveryRuntimeObserver:
 
             recovery_marker = str(metadata.get("paper_risk_overlay") or "").strip().upper()
             if status == "HOLD" and recovery_marker == "BTC_RECOVERY":
+                if not self._recovery_hold_consistent(snapshot):
+                    results.append({
+                        "status": "STATE_CONFLICT",
+                        "position_id": position_id,
+                        "phase": phase,
+                        "reason": "RECOVERY_HOLD_MARKER_INCONSISTENT",
+                    })
+                    self._last_by_position[position_id] = snapshot
+                    continue
                 if phase == "OVERLAY_ACTIVE":
                     result_status = "UNCHANGED"
                 elif phase in {None, "ELIGIBLE"}:
