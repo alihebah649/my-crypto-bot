@@ -867,6 +867,21 @@ class _VenueLab:
                 "emergency_stop": None,
                 "skipped_due_profit_protection": False,
             },
+            "part8_exit_watchdog": {
+                "evaluated": False,
+                "position_status_after": None,
+                "closed": False,
+                "exit_reason": None,
+                "exit_price": None,
+                "closed_at": None,
+                "paper_stop_fill": False,
+                "paper_stop_price": None,
+                "paper_observed_price_at_trigger": None,
+                "paper_stop_reason": None,
+                "partial_exit_count": 0,
+                "last_partial_exit": None,
+                "skip_reason": "PENDING_WATCHDOG_RESULT",
+            },
         }
 
     def _persist_scan_events(self, records: list[dict[str, Any]]) -> None:
@@ -892,6 +907,90 @@ class _VenueLab:
                 self.venue,
                 type(exc).__name__,
             )
+
+    def _attach_part8_exit_results(
+        self,
+        records: list[dict[str, Any]],
+        watchdog_position_ids: set[str],
+        *,
+        fallback_skip_reason: str | None = None,
+    ) -> None:
+        """Attach the actual post-watchdog BTC position result to its scan event."""
+        for record in records:
+            position_id = str(record.get("position_id") or "")
+            position = self.repository.get(position_id) if position_id else None
+            status_value = getattr(position, "status", None)
+            status_name = (
+                str(getattr(status_value, "name", status_value))
+                if status_value is not None else "MISSING"
+            )
+            protection = record.get("paper_profit_protection", {})
+            protection_closed = bool(
+                isinstance(protection, Mapping) and protection.get("closed_position")
+            )
+            evaluated = bool(position_id in watchdog_position_ids and not protection_closed)
+            skip_reason = None
+            if not evaluated:
+                if protection_closed:
+                    skip_reason = "CLOSED_BY_PAPER_PROFIT_PROTECTION"
+                else:
+                    skip_reason = (
+                        fallback_skip_reason or "POSITION_NOT_INCLUDED_IN_PART8_WATCHDOG"
+                    )
+
+            raw_exit_metadata = getattr(position, "exit_metadata", None)
+            exit_metadata = (
+                raw_exit_metadata if isinstance(raw_exit_metadata, Mapping) else {}
+            )
+            raw_partial_exits = exit_metadata.get("partial_exit_records")
+            partial_exits = (
+                raw_partial_exits
+                if isinstance(raw_partial_exits, list) else []
+            )
+            last_partial = partial_exits[-1] if partial_exits and isinstance(
+                partial_exits[-1], Mapping
+            ) else None
+            closed_by_watchdog = bool(
+                evaluated and status_name == PositionStatus.CLOSED.name
+            )
+            close_reason = getattr(position, "close_reason", None)
+            close_reason_name = str(
+                getattr(close_reason, "name", close_reason) or ""
+            ).upper()
+            record["part8_exit_watchdog"] = {
+                "evaluated": evaluated,
+                "position_status_after": status_name,
+                "closed": closed_by_watchdog,
+                "exit_reason": (
+                    str(exit_metadata.get("exit_reason") or close_reason_name or "")
+                    or None
+                ) if closed_by_watchdog else None,
+                "exit_price": self._event_float(
+                    exit_metadata.get("exit_price")
+                ) if closed_by_watchdog else None,
+                "closed_at": self._event_float(
+                    getattr(position, "closed_at", None)
+                ) if closed_by_watchdog else None,
+                "paper_stop_fill": bool(
+                    evaluated and exit_metadata.get("paper_stop_fill", False)
+                ),
+                "paper_stop_price": self._event_float(
+                    exit_metadata.get("paper_stop_price")
+                ) if evaluated else None,
+                "paper_observed_price_at_trigger": self._event_float(
+                    exit_metadata.get("paper_observed_price_at_trigger")
+                ) if evaluated else None,
+                "paper_stop_reason": (
+                    str(exit_metadata.get("paper_stop_reason") or "") or None
+                ) if evaluated else None,
+                "partial_exit_count": len(partial_exits) if evaluated else 0,
+                "last_partial_exit": ({
+                    "quantity": self._event_float(last_partial.get("quantity")),
+                    "price": self._event_float(last_partial.get("price")),
+                    "closed_at": self._event_float(last_partial.get("closed_at")),
+                } if evaluated and last_partial is not None else None),
+                "skip_reason": skip_reason,
+            }
 
     def _active_trade_modes(self, symbol: str) -> set[str]:
         active_statuses = {
@@ -1532,13 +1631,15 @@ class _VenueLab:
                     scan_events.append(scan_event)
                 changed_by_overlay = True
 
-            result = (
-                self.runtime.run_exit_watchdog()
-                if self.repository.get_open_positions()
-                else None
-            )
-            # The payload contains the pre-watchdog decision snapshot. Persist
-            # after exit handling so evidence I/O never delays a stop decision.
+            watchdog_positions = list(self.repository.get_open_positions())
+            watchdog_position_ids = {
+                str(position.position_id) for position in watchdog_positions
+            }
+            result = self.runtime.run_exit_watchdog() if watchdog_positions else None
+            # Attach the actual Part-8 result only after the watchdog has run.
+            # This is diagnostic enrichment; it does not feed a later decision.
+            self._attach_part8_exit_results(scan_events, watchdog_position_ids)
+            # Persist after exit handling so evidence I/O never delays a stop decision.
             self._persist_scan_events(scan_events)
             if (
                 changed_by_overlay
@@ -1567,6 +1668,11 @@ class _VenueLab:
                     evaluation_status="SKIPPED_STALE_VENUE_MARK",
                     block_reason="EXIT_WATCHDOG_VENUE_PRICE_STALE",
                 ))
+            self._attach_part8_exit_results(
+                scan_events,
+                set(),
+                fallback_skip_reason="EXIT_WATCHDOG_VENUE_PRICE_STALE",
+            )
             self._persist_scan_events(scan_events)
 
     def _persist_new_outcomes(self) -> None:
