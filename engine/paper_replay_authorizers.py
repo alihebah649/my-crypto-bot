@@ -274,6 +274,7 @@ class _ProfileReplayAuthorizer:
                 list(frames.get("5m") or []),
                 list(frames.get("1h") or []),
                 list(frames.get("4h") or []),
+                captured_at=candidate.decision_time_ms / 1000.0,
             )
         except Exception as exc:
             return None, f"STRATEGY_EVALUATION_ERROR:{type(exc).__name__}"
