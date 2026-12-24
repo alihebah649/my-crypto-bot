@@ -428,6 +428,20 @@ class ReplayEntryIntent:
         object.__setattr__(self, "stop_loss", stop)
 
 
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayAuthorizationCandidate:
+    """Only decision-time fields exposed to the strategy / Brain authorizer."""
+
+    decision_time_ms: int
+    symbol: str
+    trade_mode: str
+    score: float
+    stop_loss: float
+    strategy_snapshot: Mapping[str, Any] | None = None
+
+
 class PaperLifecycleReplay:
     """Offline, single-venue replay through the real Trade Manager and Paper adapter.
 
@@ -547,6 +561,7 @@ class PaperLifecycleReplay:
         self._pending_authorizations: dict[tuple[str, int, str], bool] = {}
         self._gap_exit_count = 0
         self._ambiguous_exit_count = 0
+        self._market_context_carry_forward_count = 0
 
     @staticmethod
     def _intent_key(intent: ReplayEntryIntent) -> tuple[str, int, str]:
@@ -611,7 +626,12 @@ class PaperLifecycleReplay:
         exact = self._market_conditions.get((symbol, close_time_ms))
         if exact is not None:
             return exact
-        return self._latest_market.get(symbol, ReplayMarketConditions())
+        carried = self._latest_market.get(symbol)
+        if carried is not None:
+            self._market_context_carry_forward_count += 1
+            return carried
+        self._market_context_carry_forward_count += 1
+        return ReplayMarketConditions()
 
     def _authorize(self, intent: ReplayEntryIntent) -> None:
         threshold = (
@@ -636,8 +656,19 @@ class PaperLifecycleReplay:
             return
 
         view = HistoricalCandleView(self.book, intent.decision_time_ms)
+        candidate = ReplayAuthorizationCandidate(
+            decision_time_ms=intent.decision_time_ms,
+            symbol=intent.symbol,
+            trade_mode=intent.trade_mode,
+            score=intent.score,
+            stop_loss=intent.stop_loss,
+            strategy_snapshot=intent.strategy_snapshot,
+        )
         try:
-            decision = self.entry_authorizer(intent, view)
+            # Never expose execution-time spread/quote conditions to the
+            # authorizer. Only candidate fields known at decision time cross
+            # this boundary; HistoricalCandleView independently caps history.
+            decision = self.entry_authorizer(candidate, view)
             if isinstance(decision, Mapping):
                 allowed = decision.get("allowed") is True
                 reason = str(
@@ -1046,6 +1077,7 @@ class PaperLifecycleReplay:
             "realized_fees": math.fsum(float(p.total_fees) for p in closed_positions),
             "gap_through_stop_exits": self._gap_exit_count,
             "intrabar_ambiguous_exits": self._ambiguous_exit_count,
+            "market_context_carry_forward_count": self._market_context_carry_forward_count,
             "events": list(self._events),
             "positions": [
                 {
