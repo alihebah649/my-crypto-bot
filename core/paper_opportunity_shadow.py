@@ -32,7 +32,7 @@ EXPECTED_MARKET_DATA_SOURCE = {
     "OKX": "OKX",
 }
 HORIZONS_BY_MODE = {
-    "SCALP": (("15M", 3), ("30M", 6), ("60M", 12)),
+    "SCALP": (("5M", 1), ("15M", 3), ("30M", 6)),
     "SWING": (("60M", 12), ("120M", 24), ("240M", 48)),
 }
 
