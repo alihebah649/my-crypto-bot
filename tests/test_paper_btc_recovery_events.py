@@ -1018,9 +1018,12 @@ def test_append_failure_before_commit_leaves_ledger_reloadable_for_retry():
 
 def test_committed_append_with_lost_ack_and_read_outage_is_reconciled_before_retry():
     store = FaultInjectingEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+    # Prime the empty in-memory ledger so the fault hits the post-append
+    # reconciliation read, not the initial restore read.
+    assert ledger.timeline() == []
     store.commit_then_return_false_once = True
     store.fail_next_read = True
-    ledger = PaperBtcRecoveryEventLedger(store)
 
     with pytest.raises(RuntimeError, match="could not be re-read"):
         ledger.record_eligibility(
