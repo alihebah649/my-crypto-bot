@@ -470,3 +470,45 @@ def test_closed_candle_helper_drops_latest_unconfirmed_bar_even_if_close_time_el
     assert len(closed) == 1
     assert closed[0]["open_time"] == candles[0]["open_time"]
 
+
+
+def test_strategy_can_include_latest_verified_closed_candle_at_historical_capture_time(monkeypatch):
+    decision_ms = 1_700_000_000_000
+    rows = [
+        {
+            "open_time": decision_ms - 600_000,
+            "close_time": decision_ms - 300_001,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.5,
+            "volume": 100.0,
+            "is_closed": True,
+        },
+        {
+            "open_time": decision_ms - 300_000,
+            "close_time": decision_ms - 1,
+            "open": 100.5,
+            "high": 102.0,
+            "low": 100.0,
+            "close": 101.5,
+            "volume": 110.0,
+            "is_closed": True,
+        },
+    ]
+    monkeypatch.setattr(
+        dual_mode_strategy.time,
+        "time",
+        lambda: (decision_ms - 60_000) / 1000.0,
+    )
+
+    replay_closed = dual_mode_strategy._closed_candles(
+        rows,
+        captured_at=decision_ms / 1000.0,
+    )
+    wall_clock_closed = dual_mode_strategy._closed_candles(rows)
+
+    assert len(replay_closed) == 2
+    assert replay_closed[-1]["close_time"] == decision_ms - 1
+    # Existing production call sites still default to wall-clock semantics.
+    assert len(wall_clock_closed) == 1
