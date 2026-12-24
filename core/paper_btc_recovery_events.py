@@ -341,6 +341,14 @@ class PaperBtcRecoveryEventLedger:
         self._phase_by_position: dict[str, str] = {}
         self._last_sequence = 0
 
+    def _invalidate_cache(self) -> None:
+        """Discard every cached phase and sequence after an ambiguous store result."""
+        self._loaded = False
+        self._events = []
+        self._by_id = {}
+        self._phase_by_position = {}
+        self._last_sequence = 0
+
     @staticmethod
     def _copy_event(event: Mapping[str, Any]) -> dict[str, Any]:
         return json.loads(json.dumps(event, ensure_ascii=False, allow_nan=False))
@@ -512,7 +520,7 @@ class PaperBtcRecoveryEventLedger:
         except Exception as exc:
             # The store may have committed before the client lost its response.
             # Never keep a possibly stale in-memory sequence/phase after that.
-            self._loaded = False
+            self._invalidate_cache()
             raise RuntimeError(
                 "BTC recovery event append raised; ledger history must be reloaded"
             ) from exc
@@ -522,7 +530,7 @@ class PaperBtcRecoveryEventLedger:
                 # PostgresEvidenceStore can return False after exhausting its
                 # retry budget. The transaction may still have committed before
                 # a connection loss, so force a full read before the next write.
-                self._loaded = False
+                self._invalidate_cache()
                 raise RuntimeError("BTC recovery event append failed; ledger history must be reloaded")
 
             # A duplicate identity can mean the prior commit succeeded but its
@@ -530,12 +538,12 @@ class PaperBtcRecoveryEventLedger:
             try:
                 refreshed = self.store.read_all()
             except Exception as exc:
-                self._loaded = False
+                self._invalidate_cache()
                 raise RuntimeError(
                     "BTC recovery event history could not be re-read; outcome remains ambiguous"
                 ) from exc
             if getattr(self.store, "last_error", None):
-                self._loaded = False
+                self._invalidate_cache()
                 raise RuntimeError(
                     "BTC recovery event history could not be re-read; outcome remains ambiguous"
                 )
@@ -544,15 +552,15 @@ class PaperBtcRecoveryEventLedger:
                 if isinstance(row, Mapping) and row.get("event_id") == event["event_id"]
             ]
             if len(matches) != 1:
-                self._loaded = False
+                self._invalidate_cache()
                 raise RuntimeError("BTC recovery event append outcome is ambiguous; ledger history must be reloaded")
             try:
                 stored = self._validate_stored_event(matches[0])
             except Exception:
-                self._loaded = False
+                self._invalidate_cache()
                 raise
             if stored.get("event_sequence") != event["event_sequence"]:
-                self._loaded = False
+                self._invalidate_cache()
                 raise RuntimeError("BTC recovery event sequence changed during append")
             event = stored
 
