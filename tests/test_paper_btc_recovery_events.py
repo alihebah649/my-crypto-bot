@@ -63,6 +63,7 @@ class _TransactionalPostgresDatabase:
         self.fail_after_persist_remaining = 0
         self.insert_attempts = 0
         self.committed_insert_count = 0
+        self.btc_sequence_unique_index_created = False
 
     def connect(self, _database_url):
         return _TransactionalPostgresConnection(self)
@@ -81,6 +82,18 @@ class _TransactionalPostgresConnection:
         if normalized.startswith("CREATE TABLE"):
             self.database.schema_created = True
             return _TransactionalPostgresResult()
+        if normalized.startswith("CREATE UNIQUE INDEX"):
+            sequences = [
+                int(payload["event_sequence"])
+                for (kind, _), payload in self.database.rows.items()
+                if kind == EVIDENCE_TYPE and payload.get("event_sequence") is not None
+            ]
+            if len(sequences) != len(set(sequences)):
+                raise RuntimeError(
+                    "duplicate key violates idx_paper_btc_recovery_event_sequence_unique"
+                )
+            self.database.btc_sequence_unique_index_created = True
+            return _TransactionalPostgresResult()
         if normalized.startswith("CREATE INDEX"):
             return _TransactionalPostgresResult()
         if normalized.startswith("INSERT INTO PAPER_EVIDENCE"):
@@ -93,7 +106,28 @@ class _TransactionalPostgresConnection:
                 key = (evidence_type, identity_key)
                 if key in self.database.rows or key in self.pending:
                     continue
-                self.pending[key] = json.loads(payload_json)
+                payload = json.loads(payload_json)
+                if (
+                    self.database.btc_sequence_unique_index_created
+                    and evidence_type == EVIDENCE_TYPE
+                    and payload.get("event_sequence") is not None
+                ):
+                    sequence = int(payload["event_sequence"])
+                    existing_sequences = [
+                        int(row["event_sequence"])
+                        for (kind, _), row in self.database.rows.items()
+                        if kind == EVIDENCE_TYPE and row.get("event_sequence") is not None
+                    ]
+                    existing_sequences.extend(
+                        int(row["event_sequence"])
+                        for (kind, _), row in self.pending.items()
+                        if kind == EVIDENCE_TYPE and row.get("event_sequence") is not None
+                    )
+                    if sequence in existing_sequences:
+                        raise RuntimeError(
+                            "duplicate key violates idx_paper_btc_recovery_event_sequence_unique"
+                        )
+                self.pending[key] = payload
                 inserted += 1
             return _TransactionalPostgresResult(rowcount=inserted)
         if normalized.startswith("SELECT COUNT(*)"):
