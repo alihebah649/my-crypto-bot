@@ -535,3 +535,49 @@ def test_replay_intent_accepts_and_normalizes_an_explicit_actual_position_refere
         reference_position_id=" PAPER-101 ",
     )
     assert linked.reference_position_id == "PAPER-101"
+
+
+def test_replay_lifecycle_preserves_explicit_actual_position_reference_for_join():
+    original = _lifecycle_intent()
+    linked_intent = ReplayEntryIntent(
+        decision_time_ms=original.decision_time_ms,
+        execution_time_ms=original.execution_time_ms,
+        symbol=original.symbol,
+        trade_mode=original.trade_mode,
+        score=original.score,
+        stop_loss=original.stop_loss,
+        decision_snapshot_captured_at_ms=original.decision_snapshot_captured_at_ms,
+        market=original.market,
+        strategy_snapshot=original.strategy_snapshot,
+        reference_position_id="PAPER-HIST-778",
+    )
+    book = _lifecycle_book()
+    bars = book.get("BTCUSDT", "5m")
+    market = ReplayMarketConditions(
+        atr=2,
+        quote_volume_usdt=1_000_000,
+        spread_percent=0.1,
+        ema100=99,
+    )
+    replay = PaperLifecycleReplay(
+        book,
+        venue="MAIN",
+        entry_authorizer=lambda candidate, view: True,
+        market_conditions={
+            ("BTCUSDT", bars[1].close_time_ms): market,
+            ("BTCUSDT", bars[2].close_time_ms): market,
+        },
+    )
+    report = replay.run([linked_intent])
+
+    assert report["positions"][0]["reference_position_id"] == "PAPER-HIST-778"
+    comparison = compare_replay_to_actual_paper_outcomes(
+        report,
+        [{
+            "position_id": "PAPER-HIST-778",
+            "realized_pnl": report["positions"][0]["realized_net_pnl"],
+            "total_fees": report["positions"][0]["fees"],
+        }],
+    )
+    assert comparison["matched_count"] == 1
+    assert comparison["matched_net_pnl_delta"] == pytest.approx(0.0)
