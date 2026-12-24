@@ -232,18 +232,18 @@ class _ProfileReplayAuthorizer:
         if captured_at_ms > int(candidate.decision_time_ms):
             return None, "STRATEGY_SNAPSHOT_FROM_FUTURE"
 
-        source = str(
-            snapshot.get("market_data_source") or self.config.expected_source
-        ).strip().upper()
-        if source != self.config.expected_source:
+        source = str(snapshot.get("market_data_source") or "").strip().upper()
+        if not source or source != self.config.expected_source:
             return None, "MARKET_DATA_SOURCE_MISMATCH"
 
-        if (
-            self.config.name == "MAIN"
-            and isinstance(snapshot.get("market_data_alignment"), Mapping)
-            and snapshot["market_data_alignment"].get("eligible") is False
-        ):
-            return None, "MARKET_DATA_SOURCE_MISMATCH"
+        if self.config.name == "MAIN":
+            alignment = snapshot.get("market_data_alignment")
+            if (
+                not isinstance(alignment, Mapping)
+                or alignment.get("eligible") is not True
+                or str(alignment.get("execution_reference_source") or "").upper() != "BINANCE"
+            ):
+                return None, "MARKET_DATA_SOURCE_ALIGNMENT_UNAVAILABLE"
 
         price = _finite(snapshot.get("price"))
         if price is None:
