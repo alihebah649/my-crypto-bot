@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from core.paper_btc_recovery_events import (
+from core.postgres_evidence_store import PostgresEvidenceStore\nfrom core.paper_btc_recovery_events import (
     EVIDENCE_TYPE,
     PaperBtcRecoveryEventLedger,
     build_btc_recovery_event,
@@ -37,6 +37,113 @@ class MemoryEvidenceStore:
         self.rows.append(deepcopy(dict(record)))
         self.last_error = None
         return True
+
+
+class _TransactionalPostgresResult:
+    def __init__(self, rowcount=0, rows=None):
+        self.rowcount = rowcount
+        self._rows = list(rows or [])
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _TransactionalPostgresDatabase:
+    """Small transactional SQL double for the real PostgresEvidenceStore."""
+
+    def __init__(self):
+        self.rows = {}
+        self.schema_created = False
+        self.fail_before_persist_remaining = 0
+        self.fail_after_persist_remaining = 0
+        self.insert_attempts = 0
+        self.committed_insert_count = 0
+
+    def connect(self, _database_url):
+        return _TransactionalPostgresConnection(self)
+
+
+class _TransactionalPostgresConnection:
+    def __init__(self, database):
+        self.database = database
+        self.pending = {}
+        self.closed = False
+        self.in_transaction = False
+
+    def execute(self, sql, params=()):
+        normalized = " ".join(str(sql).split()).upper()
+        self.in_transaction = True
+        if normalized.startswith("CREATE TABLE"):
+            self.database.schema_created = True
+            return _TransactionalPostgresResult()
+        if normalized.startswith("CREATE INDEX"):
+            return _TransactionalPostgresResult()
+        if normalized.startswith("INSERT INTO PAPER_EVIDENCE"):
+            self.database.insert_attempts += 1
+            if len(params) % 3:
+                raise AssertionError("Paper evidence insert parameters must be triplets")
+            inserted = 0
+            for offset in range(0, len(params), 3):
+                evidence_type, identity_key, payload_json = params[offset:offset + 3]
+                key = (evidence_type, identity_key)
+                if key in self.database.rows or key in self.pending:
+                    continue
+                self.pending[key] = json.loads(payload_json)
+                inserted += 1
+            return _TransactionalPostgresResult(rowcount=inserted)
+        if normalized.startswith("SELECT COUNT(*)"):
+            evidence_type = params[0]
+            count = sum(1 for kind, _ in self.database.rows if kind == evidence_type)
+            count += sum(1 for kind, _ in self.pending if kind == evidence_type)
+            return _TransactionalPostgresResult(rows=[(count,)])
+        if normalized.startswith("SELECT PAYLOAD"):
+            evidence_type = params[0]
+            selected = [
+                payload for (kind, _), payload in self.database.rows.items()
+                if kind == evidence_type
+            ]
+            selected.extend(
+                payload for (kind, _), payload in self.pending.items()
+                if kind == evidence_type
+            )
+            return _TransactionalPostgresResult(
+                rows=[(deepcopy(payload),) for payload in selected]
+            )
+        raise AssertionError(f"Unhandled transactional SQL: {normalized}")
+
+    def _persist_pending(self):
+        inserted = 0
+        for key, payload in self.pending.items():
+            if key not in self.database.rows:
+                self.database.rows[key] = deepcopy(payload)
+                inserted += 1
+        self.pending.clear()
+        self.database.committed_insert_count += inserted
+
+    def commit(self):
+        if self.pending and self.database.fail_before_persist_remaining:
+            self.database.fail_before_persist_remaining -= 1
+            raise OSError("simulated connection loss before PostgreSQL commit")
+
+        had_pending = bool(self.pending)
+        self._persist_pending()
+        self.in_transaction = False
+
+        if had_pending and self.database.fail_after_persist_remaining:
+            self.database.fail_after_persist_remaining -= 1
+            raise OSError("simulated lost acknowledgement after PostgreSQL commit")
+
+    def rollback(self):
+        self.pending.clear()
+        self.in_transaction = False
+
+    def close(self):
+        # Closing an uncommitted connection discards its transaction.
+        self.pending.clear()
+        self.closed = True
 
 
 def _eligibility_context(**overrides):
@@ -1085,3 +1192,129 @@ def test_append_exception_after_durable_commit_invalidates_stale_ledger_cache():
     assert len(store.rows) == 1
     assert [event["event_sequence"] for event in ledger.timeline()] == [1]
     assert store.append_calls == 1
+
+def _postgres_backed_btc_recovery_ledger(database):
+    store = PostgresEvidenceStore(
+        "postgres://paper-test.invalid/btc_recovery",
+        evidence_type=EVIDENCE_TYPE,
+        max_records=1000,
+        connect_factory=database.connect,
+    )
+    return store, PaperBtcRecoveryEventLedger(store)
+
+
+def test_real_postgres_evidence_store_handles_commit_faults_without_losing_event_order():
+    database = _TransactionalPostgresDatabase()
+    store, ledger = _postgres_backed_btc_recovery_ledger(database)
+
+    # Prime schema and the empty history before injecting transaction faults.
+    assert ledger.timeline() == []
+    assert database.schema_created is True
+
+    # A failure before commit must discard the uncommitted attempt. The
+    # PostgresEvidenceStore retry then commits exactly one canonical event.
+    database.fail_before_persist_remaining = 1
+    confirmed = ledger.record_eligibility(
+        position_id="btc-postgres-commit-fault",
+        eligible=True,
+        event_at="2026-12-24T11:10:00+00:00",
+        context=_eligibility_context(),
+    )
+    assert confirmed["status"] == "STORED"
+    assert confirmed["event"]["event_sequence"] == 1
+    assert len(database.rows) == 1
+
+    # The next event is durably committed, but its acknowledgement is lost.
+    # PostgresEvidenceStore retries; the unique capture_id makes that retry
+    # idempotent, and the Ledger reconciles the committed row by read_all().
+    database.fail_after_persist_remaining = 1
+    activated = ledger.record_overlay_activation(
+        position_id="btc-postgres-commit-fault",
+        event_at="2026-12-24T11:11:00+00:00",
+        context=_activation_context(),
+    )
+    assert activated["status"] == "STORED"
+    assert activated["event"]["event_sequence"] == 2
+
+    closed = ledger.record_position_closed(
+        position_id="btc-postgres-commit-fault",
+        event_at="2026-12-24T11:12:00+00:00",
+        context={
+            "position_status_after": "CLOSED",
+            "realized_pnl": 0.35,
+            "exit_price": 99.4,
+            "close_reason": "TRAILING_STOP",
+        },
+    )
+    assert closed["status"] == "STORED"
+    assert closed["event"]["event_sequence"] == 3
+
+    durable = list(database.rows.values())
+    assert len(durable) == 3
+    assert [row["event_sequence"] for row in durable] == [1, 2, 3]
+    assert [row["event_type"] for row in durable] == [
+        "ELIGIBILITY_CONFIRMED",
+        "OVERLAY_ACTIVATED",
+        "POSITION_CLOSED",
+    ]
+    assert len({row["capture_id"] for row in durable}) == 3
+    assert {identity for (kind, identity) in database.rows if kind == EVIDENCE_TYPE} == {
+        row["capture_id"] for row in durable
+    }
+    assert store.last_error is None
+
+    # A fresh Store and Ledger must rebuild the same lifecycle and sequence
+    # from the PostgresEvidenceStore read path, not from the old Python cache.
+    restored_store, restored_ledger = _postgres_backed_btc_recovery_ledger(database)
+    timeline = restored_ledger.timeline(position_id="btc-postgres-commit-fault")
+    assert [event["event_sequence"] for event in timeline] == [1, 2, 3]
+    assert [event["event_type"] for event in timeline] == [
+        "ELIGIBILITY_CONFIRMED",
+        "OVERLAY_ACTIVATED",
+        "POSITION_CLOSED",
+    ]
+    assert restored_ledger.phase("btc-postgres-commit-fault") == "CLOSED"
+    assert restored_store.last_error is None
+
+
+def test_persistent_postgres_commit_failure_invalidates_ledger_until_store_recovers():
+    database = _TransactionalPostgresDatabase()
+    store, ledger = _postgres_backed_btc_recovery_ledger(database)
+    assert ledger.timeline() == []
+
+    first = ledger.record_eligibility(
+        position_id="btc-postgres-outage",
+        eligible=True,
+        event_at="2026-12-24T11:20:00+00:00",
+        context=_eligibility_context(),
+    )
+    assert first["status"] == "STORED"
+    assert first["event"]["event_sequence"] == 1
+
+    # Both write attempts fail before durable commit. No partial row may
+    # survive, and the failed Ledger must not retain its pre-failure cache.
+    database.fail_before_persist_remaining = 2
+    with pytest.raises(RuntimeError, match="append failed"):
+        ledger.record_overlay_activation(
+            position_id="btc-postgres-outage",
+            event_at="2026-12-24T11:21:00+00:00",
+            context=_activation_context(),
+        )
+
+    assert len(database.rows) == 1
+    assert ledger._loaded is False
+    assert ledger._events == []
+    assert store.last_error is not None
+
+    # Once storage is available, the same Ledger instance first restores the
+    # durable first event and then writes the next transition at sequence 2.
+    retried = ledger.record_overlay_activation(
+        position_id="btc-postgres-outage",
+        event_at="2026-12-24T11:22:00+00:00",
+        context=_activation_context(),
+    )
+    assert retried["status"] == "STORED"
+    assert retried["event"]["event_sequence"] == 2
+    assert [event["event_sequence"] for event in ledger.timeline()] == [1, 2]
+    assert len(database.rows) == 2
+    assert store.last_error is None
