@@ -137,7 +137,6 @@ class _ProfileReplayAuthorizer:
         )
 
     @staticmethod
-    @staticmethod
     def _hosted_feed_receipts(candidate: Any) -> dict[str, Any] | None:
         receipts = candidate.decision_feed_received_at_ms
         required_limits = {
@@ -177,6 +176,7 @@ class _ProfileReplayAuthorizer:
             ages[name] = age_ms
         return {"ages_ms": ages, "ready": True}
 
+    @staticmethod
     def _active_modes(candidate: Any) -> set[str]:
         return {
             str(item.get("trade_mode") or "SWING").upper()
