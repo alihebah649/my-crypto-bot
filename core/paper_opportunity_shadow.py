@@ -142,7 +142,7 @@ def build_near_threshold_opportunity(
     market_data_transport: str | None = None,
     related_entry_capture_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Build one bounded observation for a non-BUY score close to its lane gate.
+    """Build one bounded observation for a selected or near-miss lane evaluation.
 
     Full Entry v2 captures and Paper entry-funnel dispositions remain the
     authoritative decision records. This compact observation is a parallel,
