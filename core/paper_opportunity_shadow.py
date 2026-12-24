@@ -904,25 +904,35 @@ class PaperOpportunityShadowLedger:
         if not isinstance(record, Mapping):
             return {"status": "REJECTED_INVALID", "reason": "RECORD_NOT_OBJECT"}
         prepared = dict(record)
-        if not self._valid_observation(prepared, self.venue):
+        identity = str(prepared.get("capture_id") or "").strip()
+        if (
+            prepared.get("record_type") != "OPPORTUNITY_OBSERVATION"
+            or str(prepared.get("venue") or "").upper() != self.venue
+            or str(prepared.get("capture_policy_version") or "") != POLICY_VERSION
+            or not identity
+            or str(prepared.get("market_data_source") or "").upper()
+            != EXPECTED_MARKET_DATA_SOURCE[self.venue]
+        ):
             return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_IDENTITY_OR_VENUE_INVALID"}
-
-        observed_day = self._utc_day(prepared.get("observed_at_ms"))
-        if observed_day is None:
-            return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_TIME_INVALID"}
 
         try:
             records = self._load_observations()
         except Exception:
             return {"status": "STORE_ERROR", "reason": "OBSERVATION_STORE_READ_FAILED"}
 
-        identity = str(prepared["capture_id"])
         existing = self._record_map(records).get(identity)
         if existing is not None:
             return {
                 "status": "DUPLICATE" if existing == prepared else "IDENTITY_CONFLICT",
                 "capture_id": identity,
             }
+
+        if not self._valid_observation(prepared, self.venue):
+            return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_PAYLOAD_INVALID"}
+
+        observed_day = self._utc_day(prepared.get("observed_at_ms"))
+        if observed_day is None:
+            return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_TIME_INVALID"}
 
         used = self._daily_count(
             records,
