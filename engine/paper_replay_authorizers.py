@@ -239,15 +239,6 @@ class _ProfileReplayAuthorizer:
         if not source or source != self.config.expected_source:
             return None, "MARKET_DATA_SOURCE_MISMATCH"
 
-        if self.config.name == "MAIN":
-            alignment = snapshot.get("market_data_alignment")
-            if (
-                not isinstance(alignment, Mapping)
-                or alignment.get("eligible") is not True
-                or str(alignment.get("execution_reference_source") or "").upper() != "BINANCE"
-            ):
-                return None, "MARKET_DATA_SOURCE_ALIGNMENT_UNAVAILABLE"
-
         price = _finite(snapshot.get("price"))
         if price is None:
             # A missing captured ticker price can only be approximated by the
