@@ -785,7 +785,7 @@ def test_break_even_stop_uses_protected_trigger_level_but_adverse_historical_fil
                     opening=100,
                     high=103.0,
                     low=99.8,
-                    close=102.5,
+                    close=103.0,
                 ),
                 _row(
                     base + 600_000,
