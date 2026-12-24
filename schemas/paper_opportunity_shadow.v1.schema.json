@@ -29,7 +29,7 @@
       "properties": {
         "schema_version": { "const": 1 },
         "record_type": { "const": "OPPORTUNITY_OBSERVATION" },
-        "capture_policy_version": { "const": "NON_BUY_NEAR_THRESHOLD_V1" },
+        "capture_policy_version": { "const": "NEAR_THRESHOLD_MARKOUT_V1" },
         "capture_id": { "type": "string", "minLength": 24, "maxLength": 24 },
         "venue": { "$ref": "#/$defs/venue" },
         "symbol": { "type": "string", "minLength": 1, "maxLength": 32 },
@@ -89,8 +89,9 @@
       "type": "object",
       "required": [
         "schema_version", "record_type", "capture_policy_version", "capture_id",
-        "source_capture_id", "venue", "symbol", "trade_mode", "horizon",
-        "horizon_bars", "horizon_end_time_ms", "computed_at_ms", "status",
+        "source_capture_id", "venue", "symbol", "trade_mode", "selection_status",
+        "legacy_signal", "score", "entry_threshold", "score_gap_to_threshold", "score_band",
+        "horizon", "horizon_bars", "horizon_end_time_ms", "computed_at_ms", "status",
         "price_at_observation", "fee_rate_per_side", "estimated_round_trip_fee_percent",
         "bars_required", "bars_observed", "is_trade_outcome", "order_fill_simulated",
         "forward_close_price", "forward_return_percent",
@@ -100,17 +101,29 @@
       "properties": {
         "schema_version": { "const": 1 },
         "record_type": { "const": "OPPORTUNITY_FORWARD_MARKOUT" },
-        "capture_policy_version": { "const": "NON_BUY_NEAR_THRESHOLD_V1" },
+        "capture_policy_version": { "const": "NEAR_THRESHOLD_MARKOUT_V1" },
         "capture_id": { "type": "string", "minLength": 24, "maxLength": 24 },
         "source_capture_id": { "type": "string", "minLength": 24, "maxLength": 24 },
         "venue": { "$ref": "#/$defs/venue" },
         "symbol": { "type": "string", "minLength": 1, "maxLength": 32 },
         "trade_mode": { "$ref": "#/$defs/tradeMode" },
+        "selection_status": {
+          "type": "string",
+          "enum": ["SELECTED_BY_LEGACY_SIGNAL", "NOT_SELECTED_BY_LEGACY_SIGNAL"]
+        },
+        "legacy_signal": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "score": { "type": "number", "minimum": 0, "maximum": 100 },
+        "entry_threshold": { "type": "number", "enum": [65, 80] },
+        "score_gap_to_threshold": { "type": "number" },
+        "score_band": {
+          "type": "string",
+          "enum": ["LEGACY_BUY_CANDIDATE", "WITHIN_NEAR_MISS_MARGIN", "AT_OR_ABOVE_THRESHOLD_NON_BUY"]
+        },
         "horizon": {
           "type": "string",
           "enum": ["5M", "15M", "30M", "60M", "120M", "240M"]
         },
-        "horizon_bars": { "type": "integer", "minimum": 3, "maximum": 48 },
+        "horizon_bars": { "type": "integer", "minimum": 1, "maximum": 48 },
         "horizon_end_time_ms": { "type": "integer", "minimum": 1 },
         "computed_at_ms": { "type": "integer", "minimum": 1 },
         "status": {
@@ -120,7 +133,7 @@
         "price_at_observation": { "type": "number", "exclusiveMinimum": 0 },
         "fee_rate_per_side": { "type": "number", "minimum": 0, "maximum": 0.02 },
         "estimated_round_trip_fee_percent": { "type": "number", "minimum": 0 },
-        "bars_required": { "type": "integer", "minimum": 3, "maximum": 48 },
+        "bars_required": { "type": "integer", "minimum": 1, "maximum": 48 },
         "bars_observed": { "type": "integer", "minimum": 0, "maximum": 48 },
         "is_trade_outcome": { "const": false },
         "order_fill_simulated": { "const": false },
