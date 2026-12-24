@@ -628,9 +628,7 @@ class PaperLifecycleReplay:
             return exact
         carried = self._latest_market.get(symbol)
         if carried is not None:
-            self._market_context_carry_forward_count += 1
             return carried
-        self._market_context_carry_forward_count += 1
         return ReplayMarketConditions()
 
     def _authorize(self, intent: ReplayEntryIntent) -> None:
@@ -898,6 +896,24 @@ class PaperLifecycleReplay:
         from trade_manager.models import PositionStatus
         from trade_manager.risk_manager import PositionExitReason
 
+        had_active_position = any(
+            position.status.name in {
+                "OPEN", "PARTIALLY_CLOSED", "HOLD", "REVIEW_REQUIRED"
+            }
+            for position in self.runtime.repository.get_by_symbol(candle.symbol)
+        )
+        if (
+            had_active_position
+            and (candle.symbol, candle.close_time_ms) not in self._market_conditions
+        ):
+            self._market_context_carry_forward_count += 1
+            self._events.append({
+                "event": "MARKET_CONTEXT_CARRIED_FORWARD",
+                "venue": self.venue,
+                "symbol": candle.symbol,
+                "close_time_ms": candle.close_time_ms,
+                "reason": "NO_EXACT_MARKET_CONDITIONS_FOR_THIS_BAR",
+            })
         conditions = self._conditions_at_close(candle.symbol, candle.close_time_ms)
         self._apply_market(candle.symbol, candle.close, conditions)
         active = [
@@ -912,23 +928,38 @@ class PaperLifecycleReplay:
         for position in active:
             # Resolve the already-active hard stop before this bar's high can
             # activate break-even/trailing state. OHLC path ambiguity is resolved stop-first.
-            initial_trigger = resolve_long_exit(candle, stop_price=position.stop_loss)
+            initial_trigger = resolve_long_exit(
+                candle,
+                stop_price=position.stop_loss,
+                take_profit_price=(
+                    position.take_profit
+                    if not self.runtime.position_risk.trailing_take_profit_enabled
+                    else None
+                ),
+            )
             if initial_trigger is not None:
-                reason = (
-                    PositionExitReason.BREAK_EVEN
-                    if position.metadata.get("break_even_activated")
-                    else PositionExitReason.STOP_LOSS
-                )
+                if initial_trigger.reason == "TAKE_PROFIT":
+                    reason = PositionExitReason.TAKE_PROFIT
+                    protected = False
+                else:
+                    reason = (
+                        PositionExitReason.BREAK_EVEN
+                        if position.metadata.get("break_even_activated")
+                        else PositionExitReason.STOP_LOSS
+                    )
+                    protected = True
                 self._close_position(
                     position,
                     reason=reason,
                     reference_price=initial_trigger.reference_price,
                     conditions=conditions,
                     gap_through_stop=initial_trigger.gap_through_stop,
-                    protected_stop=True,
+                    protected_stop=protected,
                 )
                 continue
 
+            prior_highest = float(position.highest_price)
+            prior_trailing = self._trailing_stop_level(position)
             position.update_highest_price(candle.high)
             position.update_lowest_price(candle.low)
             position.update_max_profit(candle.high)
@@ -979,13 +1010,35 @@ class PaperLifecycleReplay:
                         stop_price=position.stop_loss,
                         trailing_stop_price=trailing,
                     )
-                    if trigger is not None and trigger.reason == "TRAILING_STOP":
+                    if trigger is not None:
+                        if trigger.reason == "TRAILING_STOP":
+                            exit_reason = PositionExitReason.TRAILING_STOP
+                            protected = False
+                        else:
+                            exit_reason = (
+                                PositionExitReason.BREAK_EVEN
+                                if position.metadata.get("break_even_activated")
+                                else PositionExitReason.STOP_LOSS
+                            )
+                            protected = True
+                        # If this bar itself raised the high-water mark and its
+                        # low also crossed the newly raised stop, OHLC cannot
+                        # prove that the peak came first. Keep the stop-first
+                        # fill and disclose the intrabar ambiguity.
+                        raised_trailing_in_bar = (
+                            candle.high > prior_highest
+                            and trailing is not None
+                            and (prior_trailing is None or trailing > prior_trailing)
+                            and candle.low <= trailing
+                        )
                         self._close_position(
                             position,
-                            reason=PositionExitReason.TRAILING_STOP,
+                            reason=exit_reason,
                             reference_price=trigger.reference_price,
                             conditions=conditions,
                             gap_through_stop=trigger.gap_through_stop,
+                            intrabar_ambiguity=raised_trailing_in_bar,
+                            protected_stop=protected,
                         )
                         continue
             self.runtime.repository.update(position)
