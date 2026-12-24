@@ -83,6 +83,42 @@
         },
         "interpretation": { "type": "string" }
       },
+      "allOf": [
+        {
+          "if": { "properties": { "trade_mode": { "const": "SCALP" } } },
+          "then": {
+            "properties": {
+              "entry_threshold": { "const": 65 },
+              "horizons": {
+                "prefixItems": [
+                  { "properties": { "label": { "const": "5M" }, "bars": { "const": 1 } } },
+                  { "properties": { "label": { "const": "15M" }, "bars": { "const": 3 } } },
+                  { "properties": { "label": { "const": "30M" }, "bars": { "const": 6 } } }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "trade_mode": { "const": "SWING" } } },
+          "then": {
+            "properties": {
+              "entry_threshold": { "const": 80 },
+              "horizons": {
+                "prefixItems": [
+                  { "properties": { "label": { "const": "60M" }, "bars": { "const": 12 } } },
+                  { "properties": { "label": { "const": "120M" }, "bars": { "const": 24 } } },
+                  { "properties": { "label": { "const": "240M" }, "bars": { "const": 48 } } }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "selection_status": { "const": "SELECTED_BY_LEGACY_SIGNAL" } } },
+          "then": { "properties": { "score_band": { "const": "LEGACY_BUY_CANDIDATE" } } }
+        }
+      ],
       "additionalProperties": false
     },
     "forwardMarkout": {
