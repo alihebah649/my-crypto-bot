@@ -125,3 +125,50 @@
 المراقب يتطلب حقن Ledger وPositionRepository صراحةً، ووسيط `enabled=False` افتراضيًا. في حالة التعطيل يرجع قبل استدعاء `get_all()` أو لمس مخزن الأدلة. لا يحتوي على متغيرات بيئة أو مصنع اتصال أو ربط بـNeon، ولم تتم إضافته إلى `shadow_main.py` أو دورة Render.
 
 التحقق الجديد يستخدم `ShadowTradeManagerRuntime` وملفات Paper محلية مع مخزن أدلة في الذاكرة. إنه اختبار دورة محلية حقيقية لمستودع المراكز وإعادة تحميله، لكنه ليس تشغيلًا مستضافًا ولا اتصالًا بـNeon.
+
+
+## عقد ربط مراقب BTC Recovery بدورة MAIN — معطل افتراضيًا
+
+أضيف ملف مستقل `core/paper_btc_recovery_cycle_binding.py` لتعريف واجهة الربط المستقبلية بين دورة MAIN ومراقب BTC Recovery. هذا العقد لا ينشئ Observer أو Ledger أو Evidence Store، ولا يقرأ متغيرات البيئة أو يتصل بقاعدة البيانات.
+
+### نقطة الربط الصحيحة
+
+في `shadow_main.py` توجد الدالة `_run_exit_watchdog_with_overlays()`، وترتيبها الحالي:
+
+1. استدعاء `_apply_paper_exit_protection()`، وداخلها يُطبّق BTC Recovery الحالي على مركز BTC عند تحقق الشروط.
+2. استدعاء `_paper_original_run_exit_watchdog()` لمتابعة قرارات Trade Manager الأصلية.
+
+نقطة الرصد المقترحة مستقبلًا هي بين الخطوتين، بعد اكتمال `_apply_paper_exit_protection()` مباشرةً؛ حتى يقرأ المراقب لقطة المركز بعد تطبيق HOLD والوقف الموجودين أصلًا، وقبل أن يبدأ Exit Watchdog الأصلي. لم تتم إضافة هذا الاستدعاء إلى `shadow_main.py` في هذا التغيير.
+
+### حواجز التفعيل
+
+يتطلب الوصول إلى قراءة المراكز وكتابة الأحداث تشغيل مفتاحين مستقلين معًا:
+
+- `PaperBtcRecoveryCycleBinding(enabled=True)`
+- إنشاء Observer محقون صراحةً مع `enabled=True`، وإعطاؤه Ledger ومخزن أدلة تم اختيارهما خارج هذا الموديول.
+
+القيم الافتراضية تبقي الربط معطلًا. إذا كان الربط معطلًا، يرجع قبل لمس Repository أو Observer أو Evidence Store. وإذا كان الربط مفعّلًا بينما Observer معطل، يعيد Observer حالة `DISABLED` قبل قراءة المراكز. كما يرفض الربط المفعّل إذا لم يُحقن Observer.
+
+يجب الاحتفاظ بنفس كائن Binding وObserver بين دورات السوق؛ لأن كشف انتقال OPEN إلى HOLD يعتمد على مقارنة لقطة الدورة الحالية بالسابقة.
+
+### عقد الاستدعاء المستقبلي
+
+عند اعتماد التوصيل لاحقًا، تُمرر التبعيات واللقطات من MAIN صراحةً:
+
+- `repository=runtime.repository`
+- `score_by_symbol` من لقطة الدرجات الحالية، مع تطبيق نفس مصدر fallback المستخدم حاليًا: `_legacy.latest_scores.get("BTCUSDT") or _legacy.market_state.get("BTCUSDT", {})`.
+- `btc_crashing=bool(_last_btc_guard["crashing"])`.
+- `observed_at` بطابع UTC عند نقطة الرصد.
+
+يُستدعى `observe_after_exit_protection(...)` بعد تطبيق الحماية الحالية. ويجب أن يظل استدعاؤ المراقب معزولًا بـ`try/except` في نقطة الربط المستقبلية حتى لا يؤدي تعطل التسجيل البحثي إلى تعطيل Exit Watchdog أو دورة Paper.
+
+### الاختبارات وحدود هذا التغيير
+
+يختبر `tests/test_paper_btc_recovery_cycle_binding.py`:
+- الربط الافتراضي لا يقرأ Repository أو مخزن الأدلة.
+- مفتاح الربط وحده لا يتجاوز مفتاح Observer المستقل.
+- لا يمكن تشغيل الربط دون Observer محقون.
+- عند تمكين المفتاحين، يمرر الربط لقطة ما بعد الحماية إلى Observer وسجل الأحداث.
+- رفض قيم التفعيل غير المنطقية.
+
+هذه اختبارات محلية لعقد الربط، وليست اختبارًا لدورة Render مستضافة. لا يتضمن التغيير أي Wiring في `shadow_main.py`، ولا إنشاء Evidence Store أو اتصال Neon، ولا تعديل محافظ MAIN/BYBIT/OKX أو منطق التداول.
