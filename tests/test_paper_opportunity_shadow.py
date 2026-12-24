@@ -115,7 +115,7 @@ def test_capture_identity_is_stable_within_one_venue_symbol_lane_5m_window():
     second = _opportunity(captured_at=BASE + INTERVAL_MS + 20_000, score=61.0)
     assert first["capture_id"] == second["capture_id"]
     assert first["capture_id"] != _opportunity(
-        signal="BUY", captured_at=BASE + INTERVAL_MS + 1_000
+        signal="BUY", score=65.0, captured_at=BASE + INTERVAL_MS + 1_000
     )["capture_id"]
     assert first["capture_id"] != _opportunity(
         venue="BYBIT", captured_at=BASE + INTERVAL_MS + 1_000
