@@ -391,6 +391,99 @@ class ReplayMarketConditions:
 
 
 @dataclass(frozen=True, slots=True)
+class ReplayDecisionSnapshot:
+    """Point-in-time ticker / feed evidence used to reconstruct a scan decision."""
+
+    symbol: str
+    decision_time_ms: int
+    snapshot_captured_at_ms: int
+    price: float
+    bid: float
+    ask: float
+    quote_volume_usdt: float
+    spread_percent: float
+    market_data_source: str
+    feed_received_at_ms: Mapping[str, int] | None = None
+    market_breadth_snapshot: Mapping[str, Any] | None = None
+    market_data_alignment: Mapping[str, Any] | None = None
+    reference_position_id: str | None = None
+
+    def __post_init__(self) -> None:
+        symbol = str(self.symbol or "").strip().upper()
+        if not symbol:
+            raise ReplayDataError("decision snapshot symbol must not be empty")
+        decision = _timestamp(self.decision_time_ms, "decision_time_ms")
+        captured = _timestamp(
+            self.snapshot_captured_at_ms,
+            "snapshot_captured_at_ms",
+        )
+        if captured > decision:
+            raise ReplayDataError(
+                "decision snapshot cannot be captured after decision_time_ms"
+            )
+        numeric = {
+            "price": _finite(self.price, "decision_snapshot.price"),
+            "bid": _finite(self.bid, "decision_snapshot.bid"),
+            "ask": _finite(self.ask, "decision_snapshot.ask"),
+            "quote_volume_usdt": _finite(
+                self.quote_volume_usdt, "decision_snapshot.quote_volume_usdt"
+            ),
+            "spread_percent": _finite(
+                self.spread_percent, "decision_snapshot.spread_percent"
+            ),
+        }
+        if (
+            numeric["price"] <= 0
+            or numeric["bid"] <= 0
+            or numeric["ask"] <= 0
+            or numeric["bid"] > numeric["ask"]
+            or numeric["quote_volume_usdt"] < 0
+            or numeric["spread_percent"] < 0
+            or numeric["spread_percent"] >= 200
+        ):
+            raise ReplayDataError("decision snapshot quote fields are outside their valid ranges")
+        source = str(self.market_data_source or "").strip().upper()
+        if source not in {"BINANCE", "BYBIT", "OKX"}:
+            raise ReplayDataError("decision snapshot requires BINANCE, BYBIT or OKX source")
+        object.__setattr__(self, "symbol", symbol)
+        object.__setattr__(self, "decision_time_ms", decision)
+        object.__setattr__(self, "snapshot_captured_at_ms", captured)
+        for field_name, value in numeric.items():
+            object.__setattr__(self, field_name, value)
+        object.__setattr__(self, "market_data_source", source)
+
+        if self.feed_received_at_ms is not None:
+            if not isinstance(self.feed_received_at_ms, Mapping):
+                raise ReplayDataError("feed_received_at_ms must be a mapping")
+            receipts: dict[str, int] = {}
+            for raw_name, raw_time in self.feed_received_at_ms.items():
+                name = str(raw_name or "").strip().lower()
+                if not name:
+                    raise ReplayDataError("feed receipt name must not be empty")
+                received = _timestamp(raw_time, f"feed receipt {name}")
+                if received > decision:
+                    raise ReplayDataError(
+                        f"feed receipt {name} cannot be after decision_time_ms"
+                    )
+                receipts[name] = received
+            object.__setattr__(self, "feed_received_at_ms", receipts)
+
+        if self.market_breadth_snapshot is not None and not isinstance(
+            self.market_breadth_snapshot, Mapping
+        ):
+            raise ReplayDataError("market_breadth_snapshot must be a mapping")
+        if self.market_data_alignment is not None and not isinstance(
+            self.market_data_alignment, Mapping
+        ):
+            raise ReplayDataError("market_data_alignment must be a mapping")
+        if self.reference_position_id is not None:
+            reference = str(self.reference_position_id).strip()
+            if not reference:
+                raise ReplayDataError("reference_position_id must not be empty when supplied")
+            object.__setattr__(self, "reference_position_id", reference)
+
+
+@dataclass(frozen=True, slots=True)
 class ReplayEntryIntent:
     """Candidate decision plus a later, explicit next-bar execution timestamp."""
 
@@ -480,6 +573,209 @@ class ReplayEntryIntent:
         object.__setattr__(self, "stop_loss", stop)
 
 
+
+
+def generate_replay_entry_intents(
+    book: HistoricalCandleBook,
+    *,
+    venue: str,
+    decision_snapshots: Sequence[ReplayDecisionSnapshot],
+    execution_market_conditions: Mapping[tuple[str, int], ReplayMarketConditions],
+    minimum_history: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Scan point-in-time decisions and build next-bar Paper replay intents.
+
+    The generator performs no execution and no database/network I/O. Each
+    decision snapshot is paired only with candles already closed before its
+    decision timestamp. An intent is emitted only for a BUY lane selected by
+    the existing strategy. A later next-5m-open market context is required
+    separately for Part-6/execution.
+    """
+    from dual_mode_strategy import score_symbol
+
+    normalized_venue = str(venue or "").strip().upper()
+    if normalized_venue not in {"MAIN", "BINANCE", "BYBIT", "OKX"}:
+        raise ReplayDataError("venue must be MAIN, BINANCE, BYBIT or OKX")
+    expected_source = "BINANCE" if normalized_venue in {"MAIN", "BINANCE"} else normalized_venue
+    if not isinstance(book, HistoricalCandleBook):
+        raise TypeError("book must be a HistoricalCandleBook")
+    if not isinstance(decision_snapshots, Sequence):
+        raise TypeError("decision_snapshots must be a sequence")
+    if not isinstance(execution_market_conditions, Mapping):
+        raise TypeError("execution_market_conditions must be a mapping")
+
+    required = dict(minimum_history or {"5m": 20, "15m": 100, "1h": 30, "4h": 30})
+    if set(required) != {"5m", "15m", "1h", "4h"}:
+        raise ReplayDataError("minimum_history must specify 5m, 15m, 1h and 4h")
+    for timeframe, amount in required.items():
+        if isinstance(amount, bool) or int(amount) < 1:
+            raise ReplayDataError(f"minimum history for {timeframe} must be positive")
+        required[timeframe] = int(amount)
+
+    ordered = sorted(
+        decision_snapshots,
+        key=lambda snap: (
+            getattr(snap, "decision_time_ms", 0),
+            str(getattr(snap, "symbol", "")).upper(),
+        ),
+    )
+    if any(not isinstance(snap, ReplayDecisionSnapshot) for snap in ordered):
+        raise TypeError("all decision_snapshots must be ReplayDecisionSnapshot instances")
+    identities = [(snap.symbol, snap.decision_time_ms) for snap in ordered]
+    if len(identities) != len(set(identities)):
+        raise ReplayDataError("duplicate symbol/decision-time snapshot identity")
+
+    counts: dict[str, int] = {
+        "snapshots_seen": len(ordered),
+        "source_mismatch": 0,
+        "insufficient_history": 0,
+        "strategy_errors": 0,
+        "invalid_strategy_result": 0,
+        "no_buy_signal": 0,
+        "invalid_lane_score": 0,
+        "invalid_atr_or_stop": 0,
+        "no_next_5m_bar": 0,
+        "execution_market_context_missing": 0,
+        "intents_created": 0,
+    }
+    intents: list[ReplayEntryIntent] = []
+    for snapshot in ordered:
+        if snapshot.market_data_source != expected_source:
+            counts["source_mismatch"] += 1
+            continue
+        view = HistoricalCandleView(book, snapshot.decision_time_ms)
+        frames = {
+            timeframe: _rows
+            for timeframe in ()
+        }
+        # Keep the production strategy's timeframe ordering explicit.
+        candles = {
+            timeframe: [
+                {
+                    "open_time": candle.open_time_ms,
+                    "close_time": candle.close_time_ms,
+                    "open": candle.open,
+                    "high": candle.high,
+                    "low": candle.low,
+                    "close": candle.close,
+                    "volume": candle.volume,
+                    "is_closed": True,
+                }
+                for candle in view.get(snapshot.symbol, timeframe)
+            ]
+            for timeframe in ("5m", "15m", "1h", "4h")
+        }
+        if any(len(candles[timeframe]) < required[timeframe] for timeframe in required):
+            counts["insufficient_history"] += 1
+            continue
+
+        ticker = {
+            "lastPrice": snapshot.price,
+            "bidPrice": snapshot.bid,
+            "askPrice": snapshot.ask,
+            "quoteVolume": snapshot.quote_volume_usdt,
+            "volume": snapshot.quote_volume_usdt,
+            "market_data_source": snapshot.market_data_source,
+        }
+        try:
+            score = score_symbol(
+                snapshot.symbol,
+                ticker,
+                candles["15m"],
+                candles["5m"],
+                candles["1h"],
+                candles["4h"],
+            )
+        except Exception:
+            counts["strategy_errors"] += 1
+            continue
+        if not isinstance(score, dict):
+            counts["invalid_strategy_result"] += 1
+            continue
+
+        score = dict(score)
+        score["market_data_source"] = snapshot.market_data_source
+        score["market_data_alignment"] = (
+            dict(snapshot.market_data_alignment)
+            if snapshot.market_data_alignment is not None else None
+        )
+        score["price"] = snapshot.price
+        score["decision_spread_percent"] = snapshot.spread_percent
+        score["snapshot_captured_at_ms"] = snapshot.snapshot_captured_at_ms
+
+        scalp_buy = str(score.get("scalp_signal") or "").upper() == "BUY"
+        swing_buy = str(score.get("swing_signal") or "").upper() == "BUY"
+        if not scalp_buy and not swing_buy:
+            counts["no_buy_signal"] += 1
+            continue
+        if scalp_buy and swing_buy:
+            selected = str(score.get("trade_mode") or "").upper()
+            if selected not in {"SCALP", "SWING"}:
+                scalp_score = _finite(score.get("scalp_score"), "scalp_score")
+                swing_score = _finite(score.get("swing_score"), "swing_score")
+                if scalp_score is None or swing_score is None:
+                    counts["invalid_lane_score"] += 1
+                    continue
+                selected = "SCALP" if scalp_score >= swing_score else "SWING"
+        else:
+            selected = "SCALP" if scalp_buy else "SWING"
+        lane_score = _finite(
+            score.get("scalp_score") if selected == "SCALP" else score.get("swing_score"),
+            f"{selected.lower()}_score",
+        )
+        if lane_score is None:
+            counts["invalid_lane_score"] += 1
+            continue
+
+        atr = _finite(score.get("atr"), "atr")
+        if atr is None or atr <= 0:
+            counts["invalid_atr_or_stop"] += 1
+            continue
+        stop_loss = snapshot.price - 2.0 * atr
+        if stop_loss <= 0 or stop_loss >= snapshot.price:
+            counts["invalid_atr_or_stop"] += 1
+            continue
+
+        next_bar = next(
+            (
+                candle
+                for candle in book.get(snapshot.symbol, "5m")
+                if candle.open_time_ms > snapshot.decision_time_ms
+            ),
+            None,
+        )
+        if next_bar is None:
+            counts["no_next_5m_bar"] += 1
+            continue
+        market = execution_market_conditions.get(
+            (snapshot.symbol, next_bar.open_time_ms)
+        )
+        if not isinstance(market, ReplayMarketConditions):
+            counts["execution_market_context_missing"] += 1
+            continue
+
+        intents.append(ReplayEntryIntent(
+            decision_time_ms=snapshot.decision_time_ms,
+            execution_time_ms=next_bar.open_time_ms,
+            symbol=snapshot.symbol,
+            trade_mode=selected,
+            score=lane_score,
+            stop_loss=stop_loss,
+            decision_snapshot_captured_at_ms=snapshot.snapshot_captured_at_ms,
+            market=market,
+            strategy_snapshot=score,
+            decision_feed_received_at_ms=snapshot.feed_received_at_ms,
+            market_breadth_snapshot=snapshot.market_breadth_snapshot,
+            reference_position_id=snapshot.reference_position_id,
+        ))
+        counts["intents_created"] += 1
+
+    return {
+        "venue": normalized_venue,
+        "expected_market_data_source": expected_source,
+        "counts": counts,
+        "intents": tuple(intents),
+    }
 
 
 @dataclass(frozen=True, slots=True)
