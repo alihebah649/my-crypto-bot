@@ -82,6 +82,7 @@ def _book_and_candidate(*, venue="BINANCE", score=70.0, mode="SCALP"):
     for breadth_symbol in expected_symbols:
         record = _scored()
         record["market_data_source"] = venue
+        record["captured_at_ms"] = decision - 500
         breadth_strategies[breadth_symbol] = record
     market_breadth_snapshot = {
         "captured_at_ms": decision - 500,
