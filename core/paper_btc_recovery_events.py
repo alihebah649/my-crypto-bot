@@ -388,16 +388,23 @@ class PaperBtcRecoveryEventLedger:
         validated["event_sequence"] = sequence
         return validated
 
-    def _set_phase(self, event: Mapping[str, Any]) -> None:
+    def _set_phase(
+        self,
+        event: Mapping[str, Any],
+        *,
+        phases: dict[str, str] | None = None,
+    ) -> None:
         """Validate and apply one lifecycle transition for its position.
 
         This runs both while restoring persisted history and after a successful
         append, so a self-consistent but semantically impossible event sequence
-        cannot become the reconstructed runtime state.
+        cannot become the reconstructed runtime state. Restore passes a temporary
+        map so a failed restore never leaves partially reconstructed state behind.
         """
+        phase_map = self._phase_by_position if phases is None else phases
         kind = str(event["event_type"])
         position_id = str(event["position_id"])
-        phase = self._phase_by_position.get(position_id)
+        phase = phase_map.get(position_id)
 
         if kind == "ELIGIBILITY_CONFIRMED":
             if phase not in {None, "INELIGIBLE"}:
@@ -422,7 +429,7 @@ class PaperBtcRecoveryEventLedger:
         else:  # Stored events are validated before reaching this method.
             raise ValueError("unsupported BTC recovery lifecycle transition")
 
-        self._phase_by_position[position_id] = next_phase
+        phase_map[position_id] = next_phase
 
     def _load(self) -> None:
         if self._loaded:
@@ -438,13 +445,19 @@ class PaperBtcRecoveryEventLedger:
         timestamps = [int(event["event_at_ms"]) for event in validated]
         if timestamps != sorted(timestamps):
             raise ValueError("BTC recovery event timestamps are not chronological")
+        restored_by_id: dict[str, dict[str, Any]] = {}
+        restored_phases: dict[str, str] = {}
         for event in validated:
             event_id = event["event_id"]
-            if event_id in self._by_id:
+            if event_id in restored_by_id:
                 raise ValueError("duplicate BTC recovery event identity in stored history")
-            self._events.append(event)
-            self._by_id[event_id] = event
-            self._set_phase(event)
+            self._set_phase(event, phases=restored_phases)
+            restored_by_id[event_id] = event
+
+        # Commit the reconstructed state only after the entire history passes.
+        self._events = validated
+        self._by_id = restored_by_id
+        self._phase_by_position = restored_phases
         self._last_sequence = len(validated)
         self._loaded = True
 
