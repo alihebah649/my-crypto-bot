@@ -103,3 +103,29 @@ The next integration stage must create separate MAIN and hosted profile adapters
 7. Only after parity: Walk-forward, lookahead/recursive analysis and Monte Carlo.
 
 No replay finding authorizes a production strategy, risk, exit or execution change by itself.
+
+
+## Lifecycle runner added
+
+The next implementation slice now includes `PaperLifecycleReplay`, which composes the real `ShadowTradeManagerRuntime`, Part-6 `CoreRiskGateway`, `PositionManagementFacade`, `PositionController`, `ExitPolicyPositionRiskManager`, and the concrete in-memory `PaperExecutionAdapter`.
+
+Its boundary is deliberately explicit:
+
+- One runner represents one portfolio only: MAIN, BINANCE, BYBIT or OKX. Create separate runner instances and separate inputs for each venue.
+- Strategy / Brain / Entry-v2 authorization is supplied by a required callback. That callback receives a time-restricted `HistoricalCandleView`, not the unfiltered candle book. A missing, failing or negative authorization blocks the entry.
+- The runner enforces the fixed SCALP=65 and SWING=80 minimum scores, then lets the real Part-6 risk gate make its decision. Missing quote-volume data is not substituted with base volume; Part-6 can reject it.
+- Entries execute at the next requested 5m bar open. BUY fill price includes the configured half-spread and adverse slippage; the real Paper adapter charges the actual fee and owns the asset balance.
+- Every bar close updates the live Trade Manager position. Existing hard stops are resolved before same-bar high-water changes; gap-through-stop exits use the bar open, with adverse spread/slippage applied. The real controller and Paper adapter execute the close, and their position / fee / net-PnL accounting is reported.
+- The existing Part-6 correlation provider is attached to the replay runtime and reads only this runner's historical 5m candles. It remains fail-closed when the history needed to compare an already-open position is missing.
+- Runtime state is memory-only. The runner asserts the concrete Paper adapter, Paper execution source/profile, no persistent account path and no attached database.
+
+### Exact limitations that remain
+
+This is a genuine Trade Manager / Paper execution lifecycle runner, but it is not yet proof that the entire historical Strategy / Brain / Entry-v2 decision chain is identical to the production orchestration:
+
+1. The authorization callback must still be implemented separately for MAIN and hosted BYBIT/OKX. Those production entry paths differ (including dual-lane resolution and hosted-lab economics/freshness gates); the runner intentionally does not pretend they are interchangeable.
+2. MAIN profit-protection and BTC-recovery overlays, and the hosted-lab overlay composition, still need separate parity adapters and fixtures before results can be called full production-profile parity.
+3. Intrabar OHLC cannot reveal tick order. A same-bar collision must be treated conservatively and counted; a final parity-grade implementation should consume finer-grained candles/trades when available.
+4. Open positions at the end of the historical window remain open and are reported with marked equity. The runner does not force-close them to improve the sample's realized result.
+
+Therefore use this implementation to validate Trade Manager lifecycle behavior for explicitly authorized candidates first. Do not use its PnL output yet to rank Strategy changes or to claim production-equivalent results until the four limitations above are closed and fixture parity passes.
