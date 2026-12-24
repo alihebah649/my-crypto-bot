@@ -11,6 +11,7 @@ trades.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from statistics import mean, median
 import hashlib
@@ -615,16 +616,410 @@ def build_opportunity_markout_comparison(markouts: Iterable[Mapping[str, Any]]) 
     }
 
 
+@dataclass(frozen=True)
+class OpportunityShadowLimits:
+    """Explicit per-venue daily quotas and retention ceilings.
+
+    Quotas are mandatory; no guessed production defaults are provided.
+    Markout capacity is sized to retain all three horizons for every retained
+    observation, including after a process restart.
+    """
+
+    max_observations_per_utc_day: int
+    max_markouts_per_utc_day: int
+    max_observation_records: int
+    max_markout_records: int
+
+    def __post_init__(self) -> None:
+        values = (
+            self.max_observations_per_utc_day,
+            self.max_markouts_per_utc_day,
+            self.max_observation_records,
+            self.max_markout_records,
+        )
+        if any(isinstance(value, bool) or int(value) <= 0 for value in values):
+            raise ValueError("all opportunity shadow limits must be positive integers")
+        if self.max_observation_records < self.max_observations_per_utc_day:
+            raise ValueError("observation retention must cover at least one full UTC day")
+        if self.max_markouts_per_utc_day < self.max_observations_per_utc_day * 3:
+            raise ValueError("daily markout quota must cover three horizons per observation")
+        if self.max_markout_records < self.max_observation_records * 3:
+            raise ValueError("markout retention must cover three horizons for retained observations")
+
+
+def create_postgres_opportunity_stores(
+    database_url: str,
+    *,
+    venue: str,
+    limits: OpportunityShadowLimits,
+    connect_factory: Any = None,
+) -> tuple[Any, Any]:
+    """Construct isolated Postgres evidence stores without connecting to them.
+
+    Callers must supply an explicit database URL and limits. No environment
+    lookup or database operation occurs until the returned store is used.
+    """
+    normalized_venue = str(venue or "").strip().upper()
+    if normalized_venue not in VALID_VENUES:
+        raise ValueError("unsupported opportunity shadow venue")
+    if not str(database_url or "").strip():
+        raise ValueError("database_url is required")
+    if not isinstance(limits, OpportunityShadowLimits):
+        raise TypeError("limits must be OpportunityShadowLimits")
+
+    from .postgres_evidence_store import PostgresEvidenceStore
+
+    observation_store = PostgresEvidenceStore(
+        database_url,
+        evidence_type=f"PAPER_OPPORTUNITY_OBSERVATION_{normalized_venue}",
+        max_records=limits.max_observation_records,
+        connect_factory=connect_factory,
+        retention_check_interval=32,
+    )
+    markout_store = PostgresEvidenceStore(
+        database_url,
+        evidence_type=f"PAPER_OPPORTUNITY_MARKOUT_{normalized_venue}",
+        max_records=limits.max_markout_records,
+        connect_factory=connect_factory,
+        retention_check_interval=32,
+    )
+    return observation_store, markout_store
+
+
+class PaperOpportunityShadowLedger:
+    """Quota-bounded, append-only ledger with restart-safe markout completion.
+
+    The ledger receives stores through dependency injection. A durable store
+    such as PostgresEvidenceStore can be supplied by a separately approved
+    runtime integration; tests use a shared fake store. This class never reads
+    environment variables and never creates exchange clients or positions.
+    """
+
+    def __init__(
+        self,
+        *,
+        venue: str,
+        observation_store: Any,
+        markout_store: Any,
+        limits: OpportunityShadowLimits,
+    ) -> None:
+        normalized_venue = str(venue or "").strip().upper()
+        if normalized_venue not in VALID_VENUES:
+            raise ValueError("unsupported opportunity shadow venue")
+        if observation_store is None or markout_store is None:
+            raise ValueError("both evidence stores are required")
+        if not isinstance(limits, OpportunityShadowLimits):
+            raise TypeError("limits must be OpportunityShadowLimits")
+        self.venue = normalized_venue
+        self.observation_store = observation_store
+        self.markout_store = markout_store
+        self.limits = limits
+        self._observations: list[dict[str, Any]] | None = None
+        self._markouts: list[dict[str, Any]] | None = None
+
+    @staticmethod
+    def _utc_day(timestamp_ms: Any) -> str | None:
+        value = _timestamp_ms(timestamp_ms)
+        if value is None:
+            return None
+        return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc).date().isoformat()
+
+    @staticmethod
+    def _read_store(store: Any, label: str) -> list[dict[str, Any]]:
+        reader = getattr(store, "read_all", None)
+        if not callable(reader):
+            raise RuntimeError(f"{label}_STORE_READ_UNAVAILABLE")
+        rows = reader()
+        error = getattr(store, "last_error", None)
+        if error:
+            raise RuntimeError(f"{label}_STORE_READ_FAILED")
+        if not isinstance(rows, list):
+            raise RuntimeError(f"{label}_STORE_INVALID_READ_RESULT")
+        return [dict(row) for row in rows if isinstance(row, Mapping)]
+
+    def _load_observations(self) -> list[dict[str, Any]]:
+        if self._observations is None:
+            self._observations = self._read_store(self.observation_store, "OBSERVATION")
+            for record in self._observations:
+                if str(record.get("venue") or "").upper() != self.venue:
+                    raise RuntimeError("OBSERVATION_STORE_VENUE_MISMATCH")
+        return self._observations
+
+    def _load_markouts(self) -> list[dict[str, Any]]:
+        if self._markouts is None:
+            self._markouts = self._read_store(self.markout_store, "MARKOUT")
+            for record in self._markouts:
+                if str(record.get("venue") or "").upper() != self.venue:
+                    raise RuntimeError("MARKOUT_STORE_VENUE_MISMATCH")
+        return self._markouts
+
+    @staticmethod
+    def _record_map(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
+        for record in records:
+            identity = str(record.get("capture_id") or "").strip()
+            if identity:
+                result[identity] = record
+        return result
+
+    def _daily_count(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        utc_day: str,
+        timestamp_field: str,
+    ) -> int:
+        return sum(
+            1
+            for record in records
+            if str(record.get("venue") or "").upper() == self.venue
+            and self._utc_day(record.get(timestamp_field)) == utc_day
+        )
+
+    @staticmethod
+    def _append_idempotent(
+        store: Any,
+        records: list[dict[str, Any]],
+        record: dict[str, Any],
+        *,
+        label: str,
+    ) -> str:
+        identity = str(record.get("capture_id") or "").strip()
+        if not identity:
+            return "INVALID_IDENTITY"
+        existing = PaperOpportunityShadowLedger._record_map(records).get(identity)
+        if existing is not None:
+            return "DUPLICATE" if existing == record else "IDENTITY_CONFLICT"
+
+        append = getattr(store, "append", None)
+        if not callable(append):
+            return f"{label}_STORE_APPEND_UNAVAILABLE"
+        inserted = append(record)
+        if inserted:
+            records.append(dict(record))
+            return "STORED"
+        if getattr(store, "last_error", None):
+            return f"{label}_STORE_WRITE_FAILED"
+
+        lookup = getattr(store, "get_by_identity", None)
+        if callable(lookup):
+            existing = lookup(identity)
+            if getattr(store, "last_error", None):
+                return f"{label}_STORE_LOOKUP_FAILED"
+            if isinstance(existing, Mapping):
+                if dict(existing) == record:
+                    records.append(dict(existing))
+                    return "DUPLICATE"
+                return "IDENTITY_CONFLICT"
+
+        return f"{label}_STORE_WRITE_UNCONFIRMED"
+
+    def capture_opportunity(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """Append one valid observation subject to its venue's UTC daily quota."""
+        if not isinstance(record, Mapping):
+            return {"status": "REJECTED_INVALID", "reason": "RECORD_NOT_OBJECT"}
+        prepared = dict(record)
+        if (
+            prepared.get("record_type") != "OPPORTUNITY_OBSERVATION"
+            or str(prepared.get("venue") or "").upper() != self.venue
+            or str(prepared.get("capture_policy_version") or "") != POLICY_VERSION
+            or not str(prepared.get("capture_id") or "").strip()
+            or str(prepared.get("market_data_source") or "").upper()
+            != EXPECTED_MARKET_DATA_SOURCE[self.venue]
+        ):
+            return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_IDENTITY_OR_VENUE_INVALID"}
+
+        observed_day = self._utc_day(prepared.get("observed_at_ms"))
+        if observed_day is None:
+            return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_TIME_INVALID"}
+
+        try:
+            records = self._load_observations()
+        except Exception:
+            return {"status": "STORE_ERROR", "reason": "OBSERVATION_STORE_READ_FAILED"}
+
+        identity = str(prepared["capture_id"])
+        existing = self._record_map(records).get(identity)
+        if existing is not None:
+            return {
+                "status": "DUPLICATE" if existing == prepared else "IDENTITY_CONFLICT",
+                "capture_id": identity,
+            }
+
+        used = self._daily_count(
+            records,
+            utc_day=observed_day,
+            timestamp_field="observed_at_ms",
+        )
+        if used >= self.limits.max_observations_per_utc_day:
+            return {
+                "status": "DAILY_QUOTA_REACHED",
+                "used": used,
+                "limit": self.limits.max_observations_per_utc_day,
+                "utc_day": observed_day,
+            }
+
+        status = self._append_idempotent(
+            self.observation_store,
+            records,
+            prepared,
+            label="OBSERVATION",
+        )
+        return {
+            "status": status,
+            "capture_id": identity,
+            "used": used + (1 if status == "STORED" else 0),
+            "limit": self.limits.max_observations_per_utc_day,
+            "utc_day": observed_day,
+        }
+
+    def resume_due_markouts(
+        self,
+        candle_provider: Any,
+        *,
+        as_of_ms: Any,
+    ) -> dict[str, Any]:
+        """Resume every retained observation's due horizons with idempotent writes.
+
+        candle_provider is called as provider(venue, symbol, start_ms, end_ms)
+        and must return that venue's 5m candle sequence. The provider is injected;
+        no network or exchange client is created here.
+        """
+        if not callable(candle_provider):
+            return {"status": "REJECTED_INVALID", "reason": "CANDLE_PROVIDER_REQUIRED"}
+        normalized_as_of = _timestamp_ms(as_of_ms)
+        current_day = self._utc_day(normalized_as_of)
+        if normalized_as_of is None or current_day is None:
+            return {"status": "REJECTED_INVALID", "reason": "AS_OF_TIME_INVALID"}
+        try:
+            observations = self._load_observations()
+            markouts = self._load_markouts()
+        except Exception:
+            return {"status": "STORE_ERROR", "reason": "EVIDENCE_STORE_READ_FAILED"}
+
+        existing_markouts = self._record_map(markouts)
+        summary = {
+            "status": "OK",
+            "venue": self.venue,
+            "observations_scanned": 0,
+            "markouts_stored": 0,
+            "markouts_already_present": 0,
+            "markout_data_gaps": 0,
+            "markout_data_quality_errors": 0,
+            "daily_quota_reached": False,
+            "store_errors": 0,
+        }
+
+        for opportunity in observations:
+            summary["observations_scanned"] += 1
+            if opportunity.get("record_type") != "OPPORTUNITY_OBSERVATION":
+                continue
+            if str(opportunity.get("venue") or "").upper() != self.venue:
+                summary["store_errors"] += 1
+                continue
+            if str(opportunity.get("market_data_source") or "").upper() != EXPECTED_MARKET_DATA_SOURCE[self.venue]:
+                summary["store_errors"] += 1
+                continue
+
+            source_id = str(opportunity.get("capture_id") or "").strip()
+            if not source_id:
+                continue
+            decision_open = _timestamp_ms(opportunity.get("decision_5m_open_time_ms"))
+            mode = str(opportunity.get("trade_mode") or "").upper()
+            if decision_open is None or mode not in HORIZONS_BY_MODE:
+                continue
+
+            due_horizons = [
+                (label, bars)
+                for label, bars in HORIZONS_BY_MODE[mode]
+                if normalized_as_of >= decision_open + (bars + 1) * INTERVAL_MS
+            ]
+            if not due_horizons:
+                continue
+
+            pending_horizons = [
+                (label, bars)
+                for label, bars in due_horizons
+                if _hash_id(source_id, "FORWARD_MARKOUT", label) not in existing_markouts
+            ]
+            if not pending_horizons:
+                continue
+
+            last_bar_count = max(bars for _, bars in pending_horizons)
+            start_ms = decision_open + INTERVAL_MS
+            end_ms = decision_open + (last_bar_count + 1) * INTERVAL_MS
+            try:
+                candles = candle_provider(
+                    self.venue,
+                    str(opportunity.get("symbol") or "").upper(),
+                    start_ms,
+                    end_ms,
+                )
+                rows = build_due_forward_markouts(
+                    opportunity,
+                    candles or [],
+                    as_of_ms=normalized_as_of,
+                )
+            except Exception:
+                summary["store_errors"] += 1
+                continue
+
+            for markout in rows:
+                identity = str(markout.get("capture_id") or "")
+                if not identity or identity in existing_markouts:
+                    continue
+                if markout.get("horizon") not in {label for label, _ in pending_horizons}:
+                    continue
+
+                used = self._daily_count(
+                    markouts,
+                    utc_day=current_day,
+                    timestamp_field="computed_at_ms",
+                )
+                if used >= self.limits.max_markouts_per_utc_day:
+                    summary["daily_quota_reached"] = True
+                    break
+
+                status = self._append_idempotent(
+                    self.markout_store,
+                    markouts,
+                    markout,
+                    label="MARKOUT",
+                )
+                if status == "STORED":
+                    existing_markouts[identity] = markout
+                    summary["markouts_stored"] += 1
+                    if markout.get("status") == "DATA_GAP":
+                        summary["markout_data_gaps"] += 1
+                    elif markout.get("status") == "DATA_QUALITY_ERROR":
+                        summary["markout_data_quality_errors"] += 1
+                elif status == "DUPLICATE":
+                    existing_markouts[identity] = markout
+                    summary["markouts_already_present"] += 1
+                else:
+                    summary["store_errors"] += 1
+
+            if summary["daily_quota_reached"]:
+                break
+
+        if summary["store_errors"] > 0:
+            summary["status"] = "PARTIAL_STORE_ERRORS"
+        return summary
+
+
 __all__ = [
     "DEFAULT_FINALIZATION_GRACE_MS",
     "DEFAULT_FEE_RATE_PER_SIDE",
     "HORIZONS_BY_MODE",
     "INTERVAL_MS",
     "NEAR_MISS_MARGIN_POINTS",
+    "OpportunityShadowLimits",
+    "PaperOpportunityShadowLedger",
     "POLICY_VERSION",
     "SCALP_THRESHOLD",
     "SWING_THRESHOLD",
     "build_due_forward_markouts",
     "build_near_threshold_opportunity",
     "build_opportunity_markout_comparison",
+    "create_postgres_opportunity_stores",
 ]
