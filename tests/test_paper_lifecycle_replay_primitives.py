@@ -621,7 +621,7 @@ def test_historical_candidate_generator_uses_closed_bars_and_next_5m_open(monkey
     book = HistoricalCandleBook(data)
     seen = []
 
-    def fake_score(symbol, ticker, candles_15m, candles_5m, candles_1h, candles_4h):
+    def fake_score(symbol, ticker, candles_15m, candles_5m, candles_1h, candles_4h, **kwargs):
         seen.append((
             symbol,
             ticker["lastPrice"],
