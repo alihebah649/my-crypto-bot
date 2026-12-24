@@ -496,6 +496,12 @@ class PaperBtcRecoveryEventLedger:
         if existing is not None:
             return {"status": "DUPLICATE", "event": self._copy_event(existing)}
 
+        # Validate the next phase before touching the evidence store. This is
+        # deliberately performed on a copy so a rejected transition cannot
+        # leave a durable bad row or partially mutate the in-memory phase map.
+        prospective_phases = dict(self._phase_by_position)
+        self._set_phase(event, phases=prospective_phases)
+
         event["event_sequence"] = self._last_sequence + 1
         appended = self.store.append(event)
         if not appended:
@@ -519,7 +525,7 @@ class PaperBtcRecoveryEventLedger:
         self._events.append(event)
         self._by_id[event["event_id"]] = event
         self._last_sequence = int(event["event_sequence"])
-        self._set_phase(event)
+        self._phase_by_position = prospective_phases
         return {"status": "STORED", "event": self._copy_event(event)}
 
     def phase(self, position_id: str) -> str | None:
