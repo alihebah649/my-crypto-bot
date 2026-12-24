@@ -251,6 +251,7 @@ def build_entry_scenario(facts: EntryV2MarketFacts) -> dict[str, Any]:
         trade_mode=mode,
         entry_price=entry_price,
         candles_by_timeframe=raw_candles_by_timeframe,
+        candles_are_closed=facts.candles_are_closed,
     )
     atr15 = float(legacy.get("atr", 0.0) or 0.0)
     atr_stop = entry_price - (2.0 * atr15) if entry_price > 0.0 and atr15 > 0.0 else None
