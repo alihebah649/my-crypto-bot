@@ -638,3 +638,81 @@ def test_restart_rejects_noncanonical_or_tampered_stored_payloads(mutate):
     restarted = PaperBtcRecoveryEventLedger(store)
     with pytest.raises(ValueError):
         restarted.timeline()
+
+
+def _stored_history(event_specs):
+    """Seed validly hashed rows so restore tests isolate lifecycle-order checks."""
+    store = MemoryEvidenceStore()
+    for sequence, (position_id, event_type, minute, context) in enumerate(event_specs, start=1):
+        event = build_btc_recovery_event(
+            position_id=position_id,
+            event_type=event_type,
+            event_at=f"2026-12-24T09:{minute:02d}:00+00:00",
+            context=context,
+        )
+        event["event_sequence"] = sequence
+        store.rows.append(deepcopy(event))
+    return store
+
+
+@pytest.mark.parametrize(
+    "event_specs",
+    [
+        [
+            ("btc-order-1", "ELIGIBILITY_REVOKED", 0,
+             {"eligible": False, "pnl_percent": -1.4, "btc_crashing": True}),
+        ],
+        [
+            ("btc-order-2", "OVERLAY_ACTIVATED", 0, _activation_context()),
+        ],
+        [
+            ("btc-order-3", "POSITION_CLOSED", 0,
+             {"position_status_after": "CLOSED", "realized_pnl": -0.2}),
+        ],
+        [
+            ("btc-order-4", "ELIGIBILITY_CONFIRMED", 0,
+             {**_eligibility_context(), "eligible": True}),
+            ("btc-order-4", "ELIGIBILITY_REVOKED", 1,
+             {"eligible": False, "pnl_percent": -1.4, "btc_crashing": True}),
+            ("btc-order-4", "OVERLAY_ACTIVATED", 2, _activation_context()),
+        ],
+        [
+            ("btc-order-5", "ELIGIBILITY_CONFIRMED", 0,
+             {**_eligibility_context(), "eligible": True}),
+            ("btc-order-5", "POSITION_CLOSED", 1,
+             {"position_status_after": "CLOSED", "realized_pnl": -0.2}),
+            ("btc-order-5", "ELIGIBILITY_CONFIRMED", 2,
+             {**_eligibility_context(), "eligible": True}),
+        ],
+        [
+            ("btc-order-6", "ELIGIBILITY_CONFIRMED", 0,
+             {**_eligibility_context(), "eligible": True}),
+            ("btc-order-6", "ELIGIBILITY_CONFIRMED", 1,
+             {**_eligibility_context(), "eligible": True}),
+        ],
+    ],
+)
+def test_restore_rejects_semantically_impossible_lifecycle_order(event_specs):
+    store = _stored_history(event_specs)
+    with pytest.raises(ValueError, match="BTC recovery"):
+        PaperBtcRecoveryEventLedger(store).timeline()
+
+
+def test_restore_accepts_interleaved_valid_lifecycles_for_distinct_positions():
+    store = _stored_history([
+        ("btc-position-a", "ELIGIBILITY_CONFIRMED", 0,
+         {**_eligibility_context(), "eligible": True}),
+        ("btc-position-b", "ELIGIBILITY_CONFIRMED", 1,
+         {**_eligibility_context(), "eligible": True}),
+        ("btc-position-a", "ELIGIBILITY_REVOKED", 2,
+         {"eligible": False, "pnl_percent": -1.4, "btc_crashing": True}),
+        ("btc-position-b", "OVERLAY_ACTIVATED", 3, _activation_context()),
+        ("btc-position-a", "POSITION_CLOSED", 4,
+         {"position_status_after": "CLOSED", "realized_pnl": -0.3}),
+        ("btc-position-b", "POSITION_CLOSED", 5,
+         {"position_status_after": "CLOSED", "realized_pnl": -0.1}),
+    ])
+    ledger = PaperBtcRecoveryEventLedger(store)
+    assert ledger.phase("btc-position-a") == "CLOSED"
+    assert ledger.phase("btc-position-b") == "CLOSED"
+    assert [row["event_sequence"] for row in ledger.timeline()] == [1, 2, 3, 4, 5, 6]
