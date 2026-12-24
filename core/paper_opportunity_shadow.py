@@ -5,8 +5,9 @@ or estimate executable fills. It records both legacy-selected BUY candidates
 and comparable near-threshold non-BUY observations so their forward price paths
 can be compared using the same fixed horizons.
 
-One observation is allowed per venue/symbol/lane/closed-5m-candle. Forward
-markouts are fixed-horizon price-path measurements, not simulated trades.
+One observation is allowed per venue/symbol/lane/closed-5m-candle and selection
+status. Forward markouts are fixed-horizon price-path measurements, not simulated
+trades.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from typing import Any, Iterable, Mapping
 
 
 SCHEMA_VERSION = 1
-POLICY_VERSION = "NON_BUY_NEAR_THRESHOLD_V1"
+POLICY_VERSION = "NEAR_THRESHOLD_MARKOUT_V1"
 INTERVAL_MS = 5 * 60 * 1000
 NEAR_MISS_MARGIN_POINTS = 10.0
 SCALP_THRESHOLD = 65.0
@@ -158,11 +159,11 @@ def build_near_threshold_opportunity(
     threshold = SCALP_THRESHOLD if mode == "SCALP" else SWING_THRESHOLD
     if observed_score is None or not 0.0 <= observed_score <= 100.0:
         return None
-    if observed_score < threshold - (margin if margin is not None else -1.0):
+    if margin is None or margin <= 0.0 or margin > 20.0:
+        return None
+    if observed_score < threshold - margin:
         return None
     if observed_price is None or observed_price <= 0.0 or observed_at_ms is None:
-        return None
-    if margin is None or margin <= 0.0 or margin > 20.0:
         return None
     if fee_rate is None or fee_rate < 0.0 or fee_rate > 0.02:
         return None
@@ -236,8 +237,9 @@ def build_near_threshold_opportunity(
             for label, bars in HORIZONS_BY_MODE[mode]
         ],
         "interpretation": (
-            "Research-only observation of a high-scoring non-BUY evaluation. "
-            "It is not a trade, order, fill, rejected-order record, or executable entry."
+            "Research-only observation of a high-scoring legacy BUY candidate or "
+            "non-BUY evaluation. It is not a trade, order, fill, rejected-order record, "
+            "or executable entry."
         ),
     }
 
@@ -273,7 +275,8 @@ def _validated_closed_candles(
             continue
         high = float(values["high"])
         low = float(values["low"])
-        if high < low:
+        close = float(values["close"])
+        if high < low or close < low or close > high:
             continue
         normalized = {key: float(value) for key, value in values.items()}
         if open_ms in valid and valid[open_ms] != normalized:
@@ -308,6 +311,12 @@ def build_due_forward_markouts(
     decision_open_ms = _timestamp_ms(opportunity.get("decision_5m_open_time_ms"))
     observed_as_of_ms = _timestamp_ms(as_of_ms)
     fee_rate = _number(opportunity.get("fee_rate_per_side"))
+    selection_status = str(opportunity.get("selection_status") or "").upper()
+    legacy_signal = str(opportunity.get("legacy_signal") or "").upper()
+    score = _number(opportunity.get("score"))
+    entry_threshold = _number(opportunity.get("entry_threshold"))
+    score_gap = _number(opportunity.get("score_gap_to_threshold"))
+    score_band = str(opportunity.get("score_band") or "").upper()
     if (
         not source_capture_id
         or venue not in VALID_VENUES
@@ -319,6 +328,15 @@ def build_due_forward_markouts(
         or observed_as_of_ms is None
         or fee_rate is None
         or fee_rate < 0.0
+        or selection_status not in {
+            "SELECTED_BY_LEGACY_SIGNAL",
+            "NOT_SELECTED_BY_LEGACY_SIGNAL",
+        }
+        or not legacy_signal
+        or score is None
+        or entry_threshold not in {SCALP_THRESHOLD, SWING_THRESHOLD}
+        or score_gap is None
+        or not score_band
     ):
         return []
     try:
@@ -361,6 +379,12 @@ def build_due_forward_markouts(
             "venue": venue,
             "symbol": symbol,
             "trade_mode": mode,
+            "selection_status": selection_status,
+            "legacy_signal": legacy_signal,
+            "score": score,
+            "entry_threshold": entry_threshold,
+            "score_gap_to_threshold": score_gap,
+            "score_band": score_band,
             "horizon": label,
             "horizon_bars": bar_count,
             "horizon_end_time_ms": horizon_end_ms,
