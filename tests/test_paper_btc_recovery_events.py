@@ -882,3 +882,203 @@ def test_reconciliation_conflict_is_rejected_before_any_evidence_append():
         "ELIGIBILITY_CONFIRMED",
         "ELIGIBILITY_REVOKED",
     ]
+
+
+class FaultInjectingEvidenceStore(MemoryEvidenceStore):
+    """Deterministic store faults for interrupted reads and ambiguous appends."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_next_read = False
+        self.partial_read_once = False
+        self.fail_next_append_before_commit = False
+        self.commit_then_return_false_once = False
+        self.commit_then_raise_once = False
+
+    def read_all(self):
+        self.read_calls += 1
+        if self.fail_next_read:
+            self.fail_next_read = False
+            self.last_error = "simulated evidence read outage"
+            return []
+        if self.partial_read_once:
+            self.partial_read_once = False
+            self.last_error = "simulated interrupted partial evidence read"
+            return deepcopy(self.rows[:1])
+        self.last_error = None
+        return deepcopy(self.rows)
+
+    def append(self, record):
+        self.append_calls += 1
+        if self.fail_next_append_before_commit:
+            self.fail_next_append_before_commit = False
+            self.last_error = "simulated evidence write outage before commit"
+            return False
+
+        identity = record.get("capture_id")
+        inserted = not any(
+            row.get("capture_id") == identity
+            for row in self.rows
+        )
+        if inserted:
+            self.rows.append(deepcopy(dict(record)))
+
+        if self.commit_then_raise_once:
+            self.commit_then_raise_once = False
+            self.last_error = "simulated lost acknowledgement after commit"
+            raise OSError("simulated connection lost after durable commit")
+
+        if self.commit_then_return_false_once:
+            self.commit_then_return_false_once = False
+            # The record is durable, but the store cannot confirm insertion.
+            self.last_error = None
+            return False
+
+        self.last_error = None
+        return inserted
+
+
+def test_partial_read_does_not_cache_a_prefix_of_the_event_history():
+    store = FaultInjectingEvidenceStore()
+    writer = PaperBtcRecoveryEventLedger(store)
+    writer.record_eligibility(
+        position_id="btc-partial-read",
+        eligible=True,
+        event_at="2026-12-24T10:30:00+00:00",
+        context={**_eligibility_context(), "eligible": True},
+    )
+    writer.record_eligibility(
+        position_id="btc-partial-read",
+        eligible=False,
+        event_at="2026-12-24T10:31:00+00:00",
+        context={
+            **_eligibility_context(pnl_percent=-1.3, btc_crashing=True),
+            "eligible": False,
+        },
+    )
+    assert len(store.rows) == 2
+
+    store.partial_read_once = True
+    reader = PaperBtcRecoveryEventLedger(store)
+    with pytest.raises(RuntimeError, match="history read failed"):
+        reader.timeline()
+
+    assert reader._loaded is False
+    assert reader._events == []
+    assert reader.phase("btc-partial-read") == "INELIGIBLE"
+    assert [event["event_type"] for event in reader.timeline()] == [
+        "ELIGIBILITY_CONFIRMED",
+        "ELIGIBILITY_REVOKED",
+    ]
+
+
+def test_read_outage_before_restore_can_retry_on_the_same_ledger_instance():
+    store = FaultInjectingEvidenceStore()
+    store.fail_next_read = True
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    with pytest.raises(RuntimeError, match="history read failed"):
+        ledger.timeline()
+
+    assert ledger._loaded is False
+    assert ledger._events == []
+
+    assert ledger.timeline() == []
+    assert ledger._loaded is True
+
+
+def test_append_failure_before_commit_leaves_ledger_reloadable_for_retry():
+    store = FaultInjectingEvidenceStore()
+    store.fail_next_append_before_commit = True
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    with pytest.raises(RuntimeError, match="append failed"):
+        ledger.record_eligibility(
+            position_id="btc-write-before-commit",
+            eligible=True,
+            event_at="2026-12-24T10:40:00+00:00",
+            context={**_eligibility_context(), "eligible": True},
+        )
+
+    assert store.rows == []
+    assert ledger._loaded is False
+    assert ledger._events == []
+
+    recovered = ledger.record_eligibility(
+        position_id="btc-write-before-commit",
+        eligible=True,
+        event_at="2026-12-24T10:41:00+00:00",
+        context={**_eligibility_context(), "eligible": True},
+    )
+    assert recovered["status"] == "STORED"
+    assert ledger.phase("btc-write-before-commit") == "ELIGIBLE"
+    assert [event["event_sequence"] for event in ledger.timeline()] == [1]
+    assert len(store.rows) == 1
+
+
+def test_committed_append_with_lost_ack_and_read_outage_is_reconciled_before_retry():
+    store = FaultInjectingEvidenceStore()
+    store.commit_then_return_false_once = True
+    store.fail_next_read = True
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    with pytest.raises(RuntimeError, match="could not be re-read"):
+        ledger.record_eligibility(
+            position_id="btc-lost-ack",
+            eligible=True,
+            event_at="2026-12-24T10:50:00+00:00",
+            context={**_eligibility_context(), "eligible": True},
+        )
+
+    # The store committed the event, but its acknowledgement and the immediate
+    # reconciliation read were both unavailable. The Ledger must discard its
+    # cached phase/sequence and reload before allowing another transition.
+    assert len(store.rows) == 1
+    assert store.rows[0]["event_sequence"] == 1
+    assert ledger._loaded is False
+    assert ledger._events == []
+
+    retry = ledger.record_eligibility(
+        position_id="btc-lost-ack",
+        eligible=True,
+        event_at="2026-12-24T10:51:00+00:00",
+        context={**_eligibility_context(), "eligible": True},
+    )
+
+    assert retry["status"] == "UNCHANGED"
+    assert ledger.phase("btc-lost-ack") == "ELIGIBLE"
+    assert len(store.rows) == 1
+    timeline = ledger.timeline(position_id="btc-lost-ack")
+    assert len(timeline) == 1
+    assert timeline[0]["event_sequence"] == 1
+    assert timeline[0]["event_type"] == "ELIGIBILITY_CONFIRMED"
+    assert store.append_calls == 1
+
+
+def test_append_exception_after_durable_commit_invalidates_stale_ledger_cache():
+    store = FaultInjectingEvidenceStore()
+    store.commit_then_raise_once = True
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    with pytest.raises(RuntimeError, match="append raised"):
+        ledger.record_eligibility(
+            position_id="btc-commit-then-raise",
+            eligible=True,
+            event_at="2026-12-24T11:00:00+00:00",
+            context={**_eligibility_context(), "eligible": True},
+        )
+
+    assert len(store.rows) == 1
+    assert ledger._loaded is False
+    assert ledger._events == []
+
+    retry = ledger.record_eligibility(
+        position_id="btc-commit-then-raise",
+        eligible=True,
+        event_at="2026-12-24T11:01:00+00:00",
+        context={**_eligibility_context(), "eligible": True},
+    )
+    assert retry["status"] == "UNCHANGED"
+    assert len(store.rows) == 1
+    assert [event["event_sequence"] for event in ledger.timeline()] == [1]
+    assert store.append_calls == 1
