@@ -156,7 +156,7 @@ def test_eligibility_revocation_and_reconfirmation_are_recorded_only_on_transiti
         position_id="btc-paper-2",
         eligible=False,
         event_at="2026-12-24T09:00:00+00:00",
-        context={"pnl_percent": -1.5, "btc_crashing": True},
+        context={**_eligibility_context(pnl_percent=-1.5, btc_crashing=True), "eligible": False},
     )["status"] == "UNCHANGED"
     ledger.record_eligibility(
         position_id="btc-paper-2",
@@ -168,13 +168,13 @@ def test_eligibility_revocation_and_reconfirmation_are_recorded_only_on_transiti
         position_id="btc-paper-2",
         eligible=False,
         event_at="2026-12-24T09:02:00+00:00",
-        context={"pnl_percent": -1.3, "btc_crashing": True},
+        context={**_eligibility_context(pnl_percent=-1.3, btc_crashing=True), "eligible": False},
     )["status"] == "STORED"
     assert ledger.record_eligibility(
         position_id="btc-paper-2",
         eligible=False,
         event_at="2026-12-24T09:03:00+00:00",
-        context={"pnl_percent": -1.4, "btc_crashing": True},
+        context={**_eligibility_context(pnl_percent=-1.4, btc_crashing=True), "eligible": False},
     )["status"] == "UNCHANGED"
     ledger.record_eligibility(
         position_id="btc-paper-2",
@@ -268,7 +268,7 @@ def test_closed_or_active_position_cannot_be_reopened_in_event_lifecycle():
         position_id="btc-paper-4",
         eligible=False,
         event_at="2026-12-24T09:02:00+00:00",
-        context={"pnl_percent": -1.4, "btc_crashing": True},
+        context={**_eligibility_context(pnl_percent=-1.4, btc_crashing=True), "eligible": False},
     )["status"] == "IGNORED_TERMINAL_PHASE"
 
     ledger.record_position_closed(
@@ -580,7 +580,7 @@ def test_event_timestamp_cannot_move_backwards_after_a_newer_sequence():
             position_id="btc-clock",
             eligible=False,
             event_at="2026-12-24T08:59:59+00:00",
-            context={"pnl_percent": -1.3, "btc_crashing": True},
+            context={**_eligibility_context(pnl_percent=-1.3, btc_crashing=True), "eligible": False},
         )
 
 
@@ -596,7 +596,7 @@ def test_position_close_is_kept_after_recovery_eligibility_is_revoked():
         position_id="btc-revoked-close",
         eligible=False,
         event_at="2026-12-24T09:01:00+00:00",
-        context={"pnl_percent": -1.4, "btc_crashing": True},
+        context={**_eligibility_context(pnl_percent=-1.4, btc_crashing=True), "eligible": False},
     )
     closed = ledger.record_position_closed(
         position_id="btc-revoked-close",
@@ -737,3 +737,39 @@ def test_failed_restore_does_not_leave_partial_reconstructed_state():
     assert len(restored) == 1
     assert ledger.phase("btc-restore-good") == "ELIGIBLE"
     assert ledger.phase("btc-restore-bad") is None
+
+
+def test_eligibility_revocation_must_match_existing_ineligible_criteria():
+    valid_context = _eligibility_context()
+    with pytest.raises(ValueError, match="still satisfies"):
+        build_btc_recovery_event(
+            position_id="btc-false-revocation",
+            event_type="ELIGIBILITY_REVOKED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={**valid_context, "eligible": False},
+        )
+
+    revoked = build_btc_recovery_event(
+        position_id="btc-real-revocation",
+        event_type="ELIGIBILITY_REVOKED",
+        event_at="2026-12-24T09:00:00+00:00",
+        context={
+            **_eligibility_context(pnl_percent=-1.3, btc_crashing=True),
+            "eligible": False,
+        },
+    )
+    assert revoked["event_type"] == "ELIGIBILITY_REVOKED"
+
+
+def test_active_overlay_reconciliation_requires_restored_hold_status():
+    with pytest.raises(ValueError, match="remain HOLD"):
+        build_btc_recovery_event(
+            position_id="btc-reconcile-open",
+            event_type="OVERLAY_ACTIVE_RECONCILED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={
+                "overlay_active": True,
+                "observation_source": "POSITION_METADATA",
+                "position_status_after": "OPEN",
+            },
+        )
