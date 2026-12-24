@@ -8,6 +8,12 @@ on:
       - "tests/test_paper_candle_pattern_capture_replay.py"
       - ".github/workflows/paper-candle-pattern-capture-replay.yml"
   workflow_dispatch:
+    inputs:
+      run_database_replay:
+        description: "Run the read-only Neon evidence replay (leave off for offline tests)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,14 +34,14 @@ jobs:
       - name: Run unit tests
         run: python -m pytest -q tests/test_paper_candle_pattern_capture_replay.py
       - name: Replay exact frozen captures against actual Paper outcomes
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.run_database_replay
         env:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           PAPER_EVIDENCE_DATABASE_URL: ${{ secrets.PAPER_EVIDENCE_DATABASE_URL }}
         run: |
           python scripts/paper_candle_pattern_capture_replay.py --days 30 --output "${RUNNER_TEMP}/paper-candle-pattern-replay.json"
       - name: Publish concise findings
-        if: github.event_name == 'workflow_dispatch' && always()
+        if: github.event_name == 'workflow_dispatch' && inputs.run_database_replay && always()
         run: |
           python - <<'PY'
           import json, os
