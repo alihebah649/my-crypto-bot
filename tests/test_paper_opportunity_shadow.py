@@ -6,6 +6,7 @@ from core.paper_opportunity_shadow import (
     OpportunityShadowLimits,
     OpportunityShadowSamplingPolicy,
     PaperOpportunityShadowLedger,
+    PaperOpportunityShadowRouter,
     build_due_forward_markouts,
     build_near_threshold_opportunity,
     build_opportunity_markout_comparison,
@@ -931,4 +932,144 @@ def test_sampling_policy_fails_closed_for_unsupported_venue():
     record = _opportunity_at()
     result = policy.evaluate(record, venue="UNKNOWN")
     assert result == {"selected": False, "reason": "INVALID_VENUE"}
+
+def test_disabled_router_performs_no_store_io_and_never_calls_candle_provider():
+    stores = {}
+    ledgers = {}
+    for venue in ("MAIN", "BYBIT", "OKX"):
+        observations = _RestartableFakeEvidenceStore()
+        markouts = _RestartableFakeEvidenceStore()
+        stores[venue] = (observations, markouts)
+        ledgers[venue] = _ledger(
+            venue=venue,
+            observations=observations,
+            markouts=markouts,
+        )
+
+    router = PaperOpportunityShadowRouter(ledgers=ledgers)
+    paper_account_state = {
+        venue: {"cash": 1_000.0, "open_positions": [f"{venue}-existing-position"]}
+        for venue in ("MAIN", "BYBIT", "OKX")
+    }
+    account_state_before = {
+        venue: {"cash": row["cash"], "open_positions": list(row["open_positions"])}
+        for venue, row in paper_account_state.items()
+    }
+    provider_calls = []
+
+    for venue in ("MAIN", "BYBIT", "OKX"):
+        observation = _opportunity_at(venue=venue)
+        assert router.capture_opportunity(observation)["status"] == "DISABLED"
+        result = router.resume_due_markouts(
+            venue,
+            lambda *args: provider_calls.append(args) or [],
+            as_of_ms=BASE + 2 * INTERVAL_MS,
+        )
+        assert result["status"] == "DISABLED"
+
+    assert provider_calls == []
+    for venue, (observations, markouts) in stores.items():
+        assert observations.read_calls == 0
+        assert observations.append_calls == 0
+        assert observations.shared.rows == []
+        assert markouts.read_calls == 0
+        assert markouts.append_calls == 0
+        assert markouts.shared.rows == []
+
+    assert paper_account_state == account_state_before
+
+
+def test_enabled_router_keeps_main_bybit_and_okx_evidence_fully_isolated():
+    limits = OpportunityShadowLimits(2, 6, 14, 42)
+    stores = {}
+    ledgers = {}
+    for venue in ("MAIN", "BYBIT", "OKX"):
+        observations = _RestartableFakeEvidenceStore()
+        markouts = _RestartableFakeEvidenceStore()
+        stores[venue] = (observations, markouts)
+        ledgers[venue] = _ledger(
+            venue=venue,
+            observations=observations,
+            markouts=markouts,
+            limits=limits,
+        )
+
+    router = PaperOpportunityShadowRouter(ledgers=ledgers, enabled=True)
+    paper_account_state = {
+        venue: {"cash": 1_000.0, "open_positions": [f"{venue}-existing-position"]}
+        for venue in ("MAIN", "BYBIT", "OKX")
+    }
+    account_state_before = {
+        venue: {"cash": row["cash"], "open_positions": list(row["open_positions"])}
+        for venue, row in paper_account_state.items()
+    }
+
+    for venue in ("MAIN", "BYBIT", "OKX"):
+        outcome = router.capture_opportunity(_opportunity_at(venue=venue))
+        assert outcome["status"] == "STORED"
+        assert outcome["capture_id"]
+        observations, markouts = stores[venue]
+        assert len(observations.shared.rows) == 1
+        assert observations.shared.rows[0]["venue"] == venue
+        assert markouts.shared.rows == []
+
+    provider_venues = []
+
+    def provider(venue, symbol, start_ms, end_ms):
+        provider_venues.append((venue, symbol, start_ms, end_ms))
+        return [
+            _closed_candle(
+                BASE + INTERVAL_MS,
+                high=101.0,
+                low=99.0,
+                close=100.5,
+            )
+        ]
+
+    for venue in ("MAIN", "BYBIT", "OKX"):
+        outcome = router.resume_due_markouts(
+            venue,
+            provider,
+            as_of_ms=BASE + 2 * INTERVAL_MS,
+        )
+        assert outcome["status"] == "OK"
+        assert outcome["markouts_stored"] == 1
+        assert outcome["venue"] == venue
+
+    assert [call[0] for call in provider_venues] == ["MAIN", "BYBIT", "OKX"]
+    for venue, (observations, markouts) in stores.items():
+        assert {row["venue"] for row in observations.shared.rows} == {venue}
+        assert {row["venue"] for row in markouts.shared.rows} == {venue}
+        assert len(markouts.shared.rows) == 1
+        assert markouts.shared.rows[0]["source_capture_id"] == observations.shared.rows[0]["capture_id"]
+
+    # This integration boundary has no account or position API. The synthetic
+    # Paper state remains unchanged when all three evidence routes are exercised.
+    assert paper_account_state == account_state_before
+
+
+def test_router_never_falls_back_to_another_venue_when_one_is_not_configured():
+    main_store = _RestartableFakeEvidenceStore()
+    main_ledger = _ledger(venue="MAIN", observations=main_store)
+    router = PaperOpportunityShadowRouter(
+        ledgers={"MAIN": main_ledger},
+        enabled=True,
+    )
+
+    outcome = router.capture_opportunity(_opportunity_at(venue="BYBIT"))
+    assert outcome == {"status": "VENUE_NOT_CONFIGURED", "venue": "BYBIT"}
+    assert main_store.read_calls == 0
+    assert main_store.append_calls == 0
+    assert main_store.shared.rows == []
+
+
+def test_router_rejects_ledger_venue_key_mismatch():
+    import pytest
+
+    main_ledger = _ledger(venue="MAIN")
+    with pytest.raises(ValueError):
+        PaperOpportunityShadowRouter(
+            ledgers={"BYBIT": main_ledger},
+            enabled=True,
+        )
 
