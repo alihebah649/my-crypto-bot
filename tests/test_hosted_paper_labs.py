@@ -1577,12 +1577,16 @@ def test_bybit_and_okx_persist_isolated_btc_recovery_scan_events():
             assert recovered.hold_reason == "BTC_RECOVERY_OVERLAY"
             assert recovered.stop_loss == pytest.approx(98.8)
 
+            # The same position must produce a new, separately keyed scan event
+            # on the next cycle rather than being deduplicated by position_id.
+            lab._update_positions(now + 1.0)
             evidence_type = f"PAPER_LAB_SCAN_EVENT_{venue}_HOSTED_LAB"
             event_keys = [
                 key for (kind, key) in database.rows if kind == evidence_type
             ]
-            assert len(event_keys) == 1
-            event = lab.scan_events.get_by_identity(event_keys[0])
+            assert len(event_keys) == 2
+            events = [lab.scan_events.get_by_identity(key) for key in event_keys]
+            event = next(item for item in events if item["btc_recovery"]["applied"])
             assert event["venue"] == venue
             assert event["evaluation_status"] == "EVALUATED"
             assert event["position_id"] == position.position_id
