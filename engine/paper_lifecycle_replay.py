@@ -1236,11 +1236,25 @@ class PaperLifecycleReplay:
             spread_percent=conditions.spread_percent,
         )
         original_stop = position.stop_loss
+        gateway = self.runtime.execution_gateway
+        original_close_spot = gateway.close_spot
         if protected_stop:
-            # The production controller sends protected exits at position.stop_loss.
-            # Set only the isolated replay level to the gap/spread/slippage-adjusted fill.
+            # Preserve the actual protected stop level so Part-8 / Controller
+            # can validate Break-Even against its fee-aware floor. Only the
+            # final Paper fill is replaced with the adverse historical fill.
+            # This override exists only on this isolated replay runtime and is
+            # restored immediately after the synchronous Paper close attempt.
             position.metadata["replay_triggered_stop_level"] = original_stop
-            position.stop_loss = fill.fill_price
+
+            def close_at_historical_fill(**kwargs: Any):
+                return original_close_spot(
+                    **{
+                        **kwargs,
+                        "execution_price": fill.fill_price,
+                    }
+                )
+
+            gateway.close_spot = close_at_historical_fill
         else:
             self.adapter.set_market_price(position.symbol, fill.fill_price)
 
@@ -1250,9 +1264,12 @@ class PaperLifecycleReplay:
             exit_price=reference_price,
             message="Historical Paper lifecycle replay",
         )
-        closed = self.runtime.facade.execute_decision(position.position_id, decision)
+        try:
+            closed = self.runtime.facade.execute_decision(position.position_id, decision)
+        finally:
+            if protected_stop:
+                gateway.close_spot = original_close_spot
         if closed is None or getattr(closed.status, "name", "") != "CLOSED":
-            position.stop_loss = original_stop
             self.runtime.repository.update(position)
             self._events.append({
                 "event": "EXIT_EXECUTION_FAILED",
