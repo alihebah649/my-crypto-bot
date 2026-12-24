@@ -609,3 +609,32 @@ def test_position_close_is_kept_after_recovery_eligibility_is_revoked():
         "ELIGIBILITY_REVOKED",
         "POSITION_CLOSED",
     ]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda row: row.update(is_trade_outcome=True),
+        lambda row: row.update(order_fill_simulated=True),
+        lambda row: row.update(interpretation="untrusted"),
+        lambda row: row.update(event_sequence="1"),
+        lambda row: row.update(event_sequence=1.5),
+        lambda row: row.update(event_at_ms=str(row["event_at_ms"])),
+        lambda row: row.update(event_at_ms=row["event_at_ms"] + 0.5),
+        lambda row: row["context"].update(swing_signal="buy"),
+        lambda row: row["context"].update(unexpected_field="value"),
+    ],
+)
+def test_restart_rejects_noncanonical_or_tampered_stored_payloads(mutate):
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+    ledger.record_eligibility(
+        position_id="btc-strict-integrity",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    mutate(store.rows[0])
+    restarted = PaperBtcRecoveryEventLedger(store)
+    with pytest.raises(ValueError):
+        restarted.timeline()
