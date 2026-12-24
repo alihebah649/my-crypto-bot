@@ -192,7 +192,7 @@ python scripts/run_paper_lifecycle_replay.py --input replay_bundle.json --output
 The accepted JSON contract is documented in `schemas/paper_lifecycle_replay_bundle.v1.schema.json`. It has separate collections for the two different market-clock boundaries:
 
 - `market_history`: complete, venue-local OHLCV series by symbol and timeframe. Do not combine MAIN/Binance candles with BYBIT or OKX venue histories. Include BTCUSDT 1h candles for the BTC crash guard.
-- `decision_snapshots`: the ticker quote captured at each actual scan decision (price, bid, ask, quote-currency volume, spread, data source and capture timestamp). MAIN additionally needs an eligible Binance execution-reference alignment record. Hosted candidates additionally need ticker, 5m/15m/1h/4h and BTC ticker / BTC 1h receipt timestamps.
+- `decision_snapshots`: the ticker quote captured at each actual scan decision (price, bid, ask, quote-currency volume, spread, data source and capture timestamp). MAIN candidates must identify the Binance-only source. Hosted candidates additionally need ticker, 5m/15m/1h/4h and BTC ticker / BTC 1h receipt timestamps.
 - `market_breadth_snapshot`: one complete timestamped MTF record for every expected symbol, including BTCUSDT, with each symbol's own capture timestamp and source. It must describe one aligned scan cycle, not a mixture of old scores.
 - `execution_market_conditions`: market context at the next 5m bar OPEN, used for Part-6 entry approval and modeled BUY fills.
 - `bar_market_conditions`: market context at each 5m bar CLOSE while a position is open, used for Trade Manager mark/exit evaluation. It is separate from entry-open context.
