@@ -196,6 +196,8 @@ class ReplayExecutionModel:
         slippage = _finite(self.slippage_rate, "slippage_rate")
         if not 0 <= fee < 1 or not 0 <= slippage < 1:
             raise ValueError("fee_rate and slippage_rate must be in [0, 1)")
+        object.__setattr__(self, "fee_rate", fee)
+        object.__setattr__(self, "slippage_rate", slippage)
 
     def fill(
         self,
@@ -263,6 +265,8 @@ def resolve_long_exit(
     if trailing is not None:
         stop_levels.append((trailing, "TRAILING_STOP"))
     effective_stop, stop_reason = max(stop_levels, key=lambda item: item[0])
+    if target is not None and target <= effective_stop:
+        raise ValueError("take-profit level must be above the effective long stop")
 
     if candle.open <= effective_stop:
         return LongExitTrigger(stop_reason, candle.open, True, False)
