@@ -389,3 +389,62 @@ def test_full_replay_rejects_duplicate_authorization_identity_before_running():
         replay.run([intent, intent])
     assert replay.adapter.balance.cash == pytest.approx(1000.0)
     assert replay.adapter.balance.assets == {}
+
+
+def test_full_replay_applies_active_paper_profit_protection_before_part8_exit():
+    base = 1_700_000_000_000
+    book = HistoricalCandleBook({
+        "BTCUSDT": {
+            "5m": [
+                _row(base, base + 299_998, opening=100, high=101, low=99, close=100.5),
+                _row(
+                    base + 300_000,
+                    base + 599_998,
+                    opening=100,
+                    high=102.0,
+                    low=99.0,
+                    close=101.2,
+                ),
+                _row(
+                    base + 600_000,
+                    base + 899_998,
+                    opening=101.2,
+                    high=101.5,
+                    low=100.9,
+                    close=101.3,
+                ),
+            ]
+        }
+    })
+    market = ReplayMarketConditions(
+        atr=2.0,
+        quote_volume_usdt=1_000_000.0,
+        spread_percent=0.1,
+        ema100=99.0,
+        volatility=0.0,
+    )
+    bars = book.get("BTCUSDT", "5m")
+    replay = PaperLifecycleReplay(
+        book,
+        venue="MAIN",
+        entry_authorizer=lambda candidate, view: True,
+        fee_rate=0.001,
+        slippage_rate=0.0005,
+        market_conditions={
+            ("BTCUSDT", bars[1].close_time_ms): market,
+            ("BTCUSDT", bars[2].close_time_ms): market,
+        },
+    )
+
+    report = replay.run([_lifecycle_intent()])
+
+    closed = next(event for event in report["events"] if event["event"] == "POSITION_CLOSED")
+    position = report["positions"][0]
+    assert report["closed_trades"] == 1
+    assert closed["reason"] == "TRAILING_STOP"
+    assert closed["fill_price"] < closed["reference_price"]
+    assert position["status"] == "CLOSED"
+    archived = replay.runtime.repository.get(position["position_id"])
+    assert archived.exit_metadata["paper_profit_protection"] is True
+    assert archived.exit_metadata["paper_profit_protection_detail"]["triggered"] is True
+    assert archived.realized_pnl > 0
