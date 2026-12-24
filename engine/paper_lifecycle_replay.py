@@ -766,6 +766,11 @@ class PaperLifecycleReplay:
         if not risk.trailing_take_profit_enabled or not risk._is_profitable(position):
             return None
         required_net = risk._required_net_profit_percent(position)
+        current_net = risk.calculator.calculate(position).net_pnl_percent
+        # Part-8 does not arm the trailing stop until the current position
+        # already clears its fee-aware net-profit requirement.
+        if current_net < required_net:
+            return None
         minimum_price = risk._minimum_profitable_exit_price(position)
         atr_percent = risk._get_atr_percent(position.symbol)
         if atr_percent is None or atr_percent <= 0:
