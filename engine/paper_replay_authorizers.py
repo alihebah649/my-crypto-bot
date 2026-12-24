@@ -493,114 +493,124 @@ class _ProfileReplayAuthorizer:
             return self._block("BTC_CRASH_GUARD", btc_guard=btc_guard)
 
         market_breadth_evidence: dict[str, Any] | None = None
-        try:
-            if callable(self.market_regime_provider):
-                market_regime = self.market_regime_provider(candidate, view, scored)
-                market_regime_source = "EXTERNAL_TIMESTAMP_ALIGNED_PROVIDER"
-            else:
-                breadth = candidate.market_breadth_snapshot
-                if not isinstance(breadth, Mapping):
-                    return self._block(
-                        "MARKET_BREADTH_UNAVAILABLE",
-                        reason_detail="TIMESTAMPED_MARKET_BREADTH_SNAPSHOT_REQUIRED",
-                    )
-                captured_at = _finite(breadth.get("captured_at_ms"))
-                if captured_at is None or not captured_at.is_integer():
-                    return self._block("MARKET_BREADTH_CAPTURE_TIME_INVALID")
-                age_ms = int(candidate.decision_time_ms) - int(captured_at)
-                if age_ms < 0 or age_ms > 180_000:
-                    return self._block(
-                        "MARKET_BREADTH_SNAPSHOT_STALE_OR_FUTURE",
-                        age_ms=age_ms,
-                        maximum_age_ms=180_000,
-                    )
-                strategies = breadth.get("strategies")
-                expected_symbols_raw = breadth.get("expected_symbols")
-                if not isinstance(strategies, Mapping) or not isinstance(
-                    expected_symbols_raw, (list, tuple)
-                ):
-                    return self._block("MARKET_BREADTH_SNAPSHOT_INVALID")
-                expected_symbols = [
-                    str(symbol or "").strip().upper()
-                    for symbol in expected_symbols_raw
-                ]
-                if (
-                    not expected_symbols
-                    or "BTCUSDT" not in expected_symbols
-                    or any(not symbol for symbol in expected_symbols)
-                    or len(expected_symbols) != len(set(expected_symbols))
-                ):
-                    return self._block("MARKET_BREADTH_EXPECTED_UNIVERSE_INVALID")
-                normalized_strategies = {
-                    str(symbol or "").strip().upper(): record
-                    for symbol, record in strategies.items()
-                }
-                if set(normalized_strategies) != set(expected_symbols):
-                    return self._block(
-                        "MARKET_BREADTH_UNIVERSE_INCOMPLETE",
-                        expected_symbols=len(expected_symbols),
-                        received_symbols=len(normalized_strategies),
-                    )
-                for symbol in expected_symbols:
-                    record = normalized_strategies.get(symbol)
-                    if not isinstance(record, Mapping):
+        if main_brain_context_bypass:
+            market_regime = "UNKNOWN"
+            market_regime_source = "BRAIN_CONTEXT_BYPASS"
+            market_breadth_evidence = {
+                "available": False,
+                "reason": "BRAIN_CONTEXT_INCOMPLETE",
+                "decision": "BYPASS_INCOMPLETE_CONTEXT",
+            }
+        else:
+            try:
+                if callable(self.market_regime_provider):
+                    market_regime = self.market_regime_provider(candidate, view, scored)
+                    market_regime_source = "EXTERNAL_TIMESTAMP_ALIGNED_PROVIDER"
+                else:
+                    breadth = candidate.market_breadth_snapshot
+                    if not isinstance(breadth, Mapping):
                         return self._block(
-                            "MARKET_BREADTH_SYMBOL_CONTEXT_INVALID",
-                            symbol=symbol,
+                            "MARKET_BREADTH_UNAVAILABLE",
+                            reason_detail="TIMESTAMPED_MARKET_BREADTH_SNAPSHOT_REQUIRED",
                         )
-                    record_captured_at = _finite(record.get("captured_at_ms"))
-                    if record_captured_at is None or not record_captured_at.is_integer():
+                    captured_at = _finite(breadth.get("captured_at_ms"))
+                    if captured_at is None or not captured_at.is_integer():
+                        return self._block("MARKET_BREADTH_CAPTURE_TIME_INVALID")
+                    age_ms = int(candidate.decision_time_ms) - int(captured_at)
+                    if age_ms < 0 or age_ms > 180_000:
                         return self._block(
-                            "MARKET_BREADTH_SYMBOL_CAPTURE_TIME_INVALID",
-                            symbol=symbol,
-                        )
-                    record_age_ms = int(candidate.decision_time_ms) - int(record_captured_at)
-                    if record_age_ms < 0 or record_age_ms > 180_000:
-                        return self._block(
-                            "MARKET_BREADTH_SYMBOL_SNAPSHOT_STALE_OR_FUTURE",
-                            symbol=symbol,
-                            age_ms=record_age_ms,
+                            "MARKET_BREADTH_SNAPSHOT_STALE_OR_FUTURE",
+                            age_ms=age_ms,
                             maximum_age_ms=180_000,
                         )
-                    if str(record.get("market_data_source") or "").upper() != self.config.expected_source:
-                        return self._block(
-                            "MARKET_BREADTH_SOURCE_MISMATCH",
-                            symbol=symbol,
-                        )
-                    bull = _finite(record.get("mtf_weighted_bull"))
-                    bear = _finite(record.get("mtf_weighted_bear"))
-                    if (
-                        bull is None or bear is None
-                        or bull < 0 or bear < 0
-                        or not str(record.get("mtf_bias") or "").strip()
+                    strategies = breadth.get("strategies")
+                    expected_symbols_raw = breadth.get("expected_symbols")
+                    if not isinstance(strategies, Mapping) or not isinstance(
+                        expected_symbols_raw, (list, tuple)
                     ):
+                        return self._block("MARKET_BREADTH_SNAPSHOT_INVALID")
+                    expected_symbols = [
+                        str(symbol or "").strip().upper()
+                        for symbol in expected_symbols_raw
+                    ]
+                    if (
+                        not expected_symbols
+                        or "BTCUSDT" not in expected_symbols
+                        or any(not symbol for symbol in expected_symbols)
+                        or len(expected_symbols) != len(set(expected_symbols))
+                    ):
+                        return self._block("MARKET_BREADTH_EXPECTED_UNIVERSE_INVALID")
+                    normalized_strategies = {
+                        str(symbol or "").strip().upper(): record
+                        for symbol, record in strategies.items()
+                    }
+                    if set(normalized_strategies) != set(expected_symbols):
                         return self._block(
-                            "MARKET_BREADTH_SYMBOL_CONTEXT_INVALID",
-                            symbol=symbol,
+                            "MARKET_BREADTH_UNIVERSE_INCOMPLETE",
+                            expected_symbols=len(expected_symbols),
+                            received_symbols=len(normalized_strategies),
                         )
-                snapshot_btc_crashing = breadth.get("btc_crashing")
-                if not isinstance(snapshot_btc_crashing, bool):
-                    return self._block("MARKET_BREADTH_BTC_GUARD_MISSING")
-                if snapshot_btc_crashing != bool(btc_guard["crashing"]):
-                    return self._block("MARKET_BREADTH_BTC_GUARD_MISMATCH")
-                derived = derive_market_breadth(
-                    normalized_strategies,
-                    btc_crashing=bool(btc_guard["crashing"]),
+                    for symbol in expected_symbols:
+                        record = normalized_strategies.get(symbol)
+                        if not isinstance(record, Mapping):
+                            return self._block(
+                                "MARKET_BREADTH_SYMBOL_CONTEXT_INVALID",
+                                symbol=symbol,
+                            )
+                        record_captured_at = _finite(record.get("captured_at_ms"))
+                        if record_captured_at is None or not record_captured_at.is_integer():
+                            return self._block(
+                                "MARKET_BREADTH_SYMBOL_CAPTURE_TIME_INVALID",
+                                symbol=symbol,
+                            )
+                        record_age_ms = int(candidate.decision_time_ms) - int(record_captured_at)
+                        if record_age_ms < 0 or record_age_ms > 180_000:
+                            return self._block(
+                                "MARKET_BREADTH_SYMBOL_SNAPSHOT_STALE_OR_FUTURE",
+                                symbol=symbol,
+                                age_ms=record_age_ms,
+                                maximum_age_ms=180_000,
+                            )
+                        if str(record.get("market_data_source") or "").upper() != self.config.expected_source:
+                            return self._block(
+                                "MARKET_BREADTH_SOURCE_MISMATCH",
+                                symbol=symbol,
+                            )
+                        bull = _finite(record.get("mtf_weighted_bull"))
+                        bear = _finite(record.get("mtf_weighted_bear"))
+                        if (
+                            bull is None or bear is None
+                            or bull < 0 or bear < 0
+                            or not str(record.get("mtf_bias") or "").strip()
+                        ):
+                            return self._block(
+                                "MARKET_BREADTH_SYMBOL_CONTEXT_INVALID",
+                                symbol=symbol,
+                            )
+                    snapshot_btc_crashing = breadth.get("btc_crashing")
+                    if not isinstance(snapshot_btc_crashing, bool):
+                        return self._block("MARKET_BREADTH_BTC_GUARD_MISSING")
+                    if snapshot_btc_crashing != bool(btc_guard["crashing"]):
+                        return self._block("MARKET_BREADTH_BTC_GUARD_MISMATCH")
+                    derived = derive_market_breadth(
+                        normalized_strategies,
+                        btc_crashing=bool(btc_guard["crashing"]),
+                    )
+                    market_regime = derived.regime
+                    market_regime_source = "DERIVED_TIMESTAMPED_FULL_UNIVERSE"
+                    market_breadth_evidence = {
+                        **derived.to_dict(),
+                        "captured_at_ms": int(captured_at),
+                        "age_ms": age_ms,
+                        "symbols": len(expected_symbols),
+                        "source": market_regime_source,
+                    }
+            except Exception as exc:
+                return self._block(
+                    "MARKET_BREADTH_UNAVAILABLE",
+                    reason_detail=f"{type(exc).__name__}:{str(exc)[:200]}",
                 )
-                market_regime = derived.regime
-                market_regime_source = "DERIVED_TIMESTAMPED_FULL_UNIVERSE"
-                market_breadth_evidence = {
-                    **derived.to_dict(),
-                    "captured_at_ms": int(captured_at),
-                    "age_ms": age_ms,
-                    "symbols": len(expected_symbols),
-                    "source": market_regime_source,
-                }
-        except Exception as exc:
-            return self._block(
-                "MARKET_BREADTH_UNAVAILABLE",
-                reason_detail=f"{type(exc).__name__}:{str(exc)[:200]}",
-            )
+    
         market_regime = str(market_regime or "").strip().upper()
         if market_regime not in {"BULL", "BEAR", "NEUTRAL", "TRANSITION"}:
             return self._block("MARKET_REGIME_UNAVAILABLE")
