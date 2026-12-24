@@ -13,6 +13,7 @@ from engine.paper_lifecycle_replay import (
     ReplayDecisionSnapshot,
     compare_replay_to_actual_paper_outcomes,
     generate_replay_entry_intents,
+    run_historical_paper_replay,
     resolve_long_exit,
 )
 
@@ -735,3 +736,38 @@ def test_historical_candidate_generator_keeps_main_binance_source_isolated(monke
 
     assert result["intents"] == ()
     assert result["counts"]["source_mismatch"] == 1
+
+
+def test_combined_replay_runner_reports_scan_rejections_without_opening_positions():
+    base = 1_700_000_000_000
+    book = HistoricalCandleBook({
+        "BTCUSDT": {
+            "5m": [_row(base, base + 299_998)],
+        }
+    })
+    snapshot = ReplayDecisionSnapshot(
+        symbol="BTCUSDT",
+        decision_time_ms=base + 299_999,
+        snapshot_captured_at_ms=base + 299_998,
+        price=100.0,
+        bid=99.95,
+        ask=100.05,
+        quote_volume_usdt=1_000_000.0,
+        spread_percent=0.1,
+        market_data_source="BYBIT",
+    )
+
+    report = run_historical_paper_replay(
+        book,
+        venue="MAIN",
+        decision_snapshots=[snapshot],
+        execution_market_conditions={},
+        entry_authorizer=lambda candidate, view: True,
+    )
+
+    assert report["candidate_scan"]["snapshots_seen"] == 1
+    assert report["candidate_scan"]["source_mismatch"] == 1
+    assert report["candidate_scan"]["intents_created"] == 0
+    assert report["closed_trades"] == 0
+    assert report["open_positions"] == 0
+    assert report["cash"] == pytest.approx(1000.0)
