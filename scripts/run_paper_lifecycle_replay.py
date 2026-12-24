@@ -139,6 +139,51 @@ def _build_execution_market_conditions(
     return result
 
 
+def _build_bar_market_conditions(
+    payload: Mapping[str, Any],
+) -> dict[tuple[str, int], ReplayMarketConditions]:
+    """Load exact market context for each closed-bar lifecycle evaluation."""
+    rows = payload.get("bar_market_conditions")
+    if not isinstance(rows, list):
+        raise ReplayDataError("bar_market_conditions must be a JSON array")
+    result: dict[tuple[str, int], ReplayMarketConditions] = {}
+    for index, item in enumerate(rows):
+        if not isinstance(item, Mapping):
+            raise ReplayDataError(f"bar_market_conditions[{index}] must be an object")
+        symbol = str(item.get("symbol") or "").strip().upper()
+        try:
+            close_time_ms = int(item.get("close_time_ms"))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ReplayDataError(
+                f"bar_market_conditions[{index}].close_time_ms must be integer milliseconds"
+            ) from exc
+        key = (symbol, close_time_ms)
+        if not symbol or close_time_ms <= 0 or key in result:
+            raise ReplayDataError(
+                f"invalid or duplicate bar market condition identity: {key}"
+            )
+        result[key] = ReplayMarketConditions(
+            atr=_finite(item.get("atr", 0.0), f"bar_market_conditions[{index}].atr"),
+            quote_volume_usdt=_finite(
+                item.get("quote_volume_usdt"),
+                f"bar_market_conditions[{index}].quote_volume_usdt",
+            ),
+            spread_percent=_finite(
+                item.get("spread_percent", 0.0),
+                f"bar_market_conditions[{index}].spread_percent",
+            ),
+            ema100=_finite(
+                item.get("ema100", 0.0),
+                f"bar_market_conditions[{index}].ema100",
+            ),
+            volatility=_finite(
+                item.get("volatility", 0.0),
+                f"bar_market_conditions[{index}].volatility",
+            ),
+        )
+    return result
+
+
 def _build_authorizer(venue: str, fee_rate: float):
     normalized = venue.strip().upper()
     if normalized in {"MAIN", "BINANCE"}:
@@ -163,6 +208,7 @@ def run_bundle(input_path: Path) -> dict[str, Any]:
     book = _build_book(payload)
     snapshots = _build_decision_snapshots(payload)
     execution_conditions = _build_execution_market_conditions(payload)
+    bar_conditions = _build_bar_market_conditions(payload)
     authorizer = _build_authorizer(venue, fee_rate)
 
     report = run_historical_paper_replay(
@@ -171,6 +217,7 @@ def run_bundle(input_path: Path) -> dict[str, Any]:
         decision_snapshots=snapshots,
         execution_market_conditions=execution_conditions,
         entry_authorizer=authorizer,
+        bar_market_conditions=bar_conditions,
         initial_cash=initial_cash,
         fee_rate=fee_rate,
         slippage_rate=slippage_rate,
@@ -194,6 +241,7 @@ def run_bundle(input_path: Path) -> dict[str, Any]:
             symbol: list(book.timeframes(symbol)) for symbol in book.symbols()
         },
         "execution_market_conditions": len(execution_conditions),
+        "bar_market_conditions": len(bar_conditions),
         "actual_paper_outcomes_supplied": actual_outcomes is not None,
     }
     return report
