@@ -58,7 +58,9 @@ def _bounded_key(value: str, *, max_length: int = 120) -> str:
 
 def _bump(counter: Counter[str], key: str, amount: int) -> None:
     normalized = _bounded_key(key)
-    if normalized not in counter and len(counter) >= 40:
+    # Leave headroom for independently namespaced hosted Paper venue evidence
+    # types while keeping the process-local telemetry cardinality bounded.
+    if normalized not in counter and len(counter) >= 80:
         normalized = "OTHER"
     counter[normalized] += int(amount)
 
