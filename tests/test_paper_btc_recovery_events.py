@@ -516,3 +516,96 @@ def test_actual_paper_runtime_btc_recovery_lifecycle_is_recorded_across_restart(
         "POSITION_CLOSED",
     ]
     assert events[-1]["context"]["realized_pnl"] == pytest.approx(closed.realized_pnl)
+
+
+
+def test_eligibility_event_cannot_claim_confirmation_when_existing_criteria_fail():
+    context = _eligibility_context(swing_score=79.0)
+    with pytest.raises(ValueError, match="does not satisfy"):
+        build_btc_recovery_event(
+            position_id="btc-weak-score",
+            event_type="ELIGIBILITY_CONFIRMED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={**context, "eligible": True},
+        )
+
+
+def test_activation_is_idempotent_and_must_match_existing_emergency_stop():
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+    ledger.record_eligibility(
+        position_id="btc-activation",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    ledger.record_overlay_activation(
+        position_id="btc-activation",
+        event_at="2026-12-24T09:01:00+00:00",
+        context=_activation_context(),
+    )
+    repeated = ledger.record_overlay_activation(
+        position_id="btc-activation",
+        event_at="2026-12-24T09:02:00+00:00",
+        context=_activation_context(),
+    )
+    assert repeated["status"] == "UNCHANGED"
+    assert len(ledger.timeline()) == 2
+
+    wrong_stop = PaperBtcRecoveryEventLedger(MemoryEvidenceStore())
+    wrong_stop.record_eligibility(
+        position_id="btc-wrong-stop",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    with pytest.raises(ValueError, match="emergency stop differs"):
+        wrong_stop.record_overlay_activation(
+            position_id="btc-wrong-stop",
+            event_at="2026-12-24T09:01:00+00:00",
+            context=_activation_context(stop_loss_after=98.0),
+        )
+
+
+def test_event_timestamp_cannot_move_backwards_after_a_newer_sequence():
+    ledger = PaperBtcRecoveryEventLedger(MemoryEvidenceStore())
+    ledger.record_eligibility(
+        position_id="btc-clock",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    with pytest.raises(ValueError, match="precedes the latest ledger event"):
+        ledger.record_eligibility(
+            position_id="btc-clock",
+            eligible=False,
+            event_at="2026-12-24T08:59:59+00:00",
+            context={"pnl_percent": -1.3, "btc_crashing": True},
+        )
+
+
+def test_position_close_is_kept_after_recovery_eligibility_is_revoked():
+    ledger = PaperBtcRecoveryEventLedger(MemoryEvidenceStore())
+    ledger.record_eligibility(
+        position_id="btc-revoked-close",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    ledger.record_eligibility(
+        position_id="btc-revoked-close",
+        eligible=False,
+        event_at="2026-12-24T09:01:00+00:00",
+        context={"pnl_percent": -1.4, "btc_crashing": True},
+    )
+    closed = ledger.record_position_closed(
+        position_id="btc-revoked-close",
+        event_at="2026-12-24T09:02:00+00:00",
+        context={"realized_pnl": -1.4, "exit_price": 98.6},
+    )
+    assert closed["status"] == "STORED"
+    assert [row["event_type"] for row in ledger.timeline()] == [
+        "ELIGIBILITY_CONFIRMED",
+        "ELIGIBILITY_REVOKED",
+        "POSITION_CLOSED",
+    ]
