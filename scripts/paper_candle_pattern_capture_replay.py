@@ -35,6 +35,12 @@ CAPTURE_TYPES = {
     "OKX": "ENTRY_V2_CAPTURE_OKX_HOSTED_LAB",
 }
 VENUES = ("MAIN", "BYBIT", "OKX")
+
+# Pre-registered prospective 7C validation starts after the Neon restoration
+# window. This date is a fixed research boundary, not a trading activation date.
+PROSPECTIVE_7C_HOLDOUT_START_UTC = "2027-01-02T00:00:00Z"
+PROSPECTIVE_7C_HOLDOUT_START_EPOCH = datetime(2027, 1, 2, tzinfo=timezone.utc).timestamp()
+PROSPECTIVE_7C_MIN_PRESENT_AND_ABSENT_SAMPLES = 50
 PATTERNS = (
     "8C_SELL_OFF_TO_RECOVERY",
     "8C_RALLY_TO_PULLBACK",
@@ -625,6 +631,161 @@ def _seven_candle_structure_diagnostic(
         ],
         "sample_targets": sample_targets,
     }
+
+def _prospective_7c_holdout_diagnostic(
+    rows: list[Mapping[str, Any]],
+    cutoff_epoch: float = PROSPECTIVE_7C_HOLDOUT_START_EPOCH,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate pre-registered 7C hypotheses on a strictly later outcome cohort.
+
+    Samples remain venue-isolated. This is an observational test of positions
+    actually opened by the existing Paper bot, not a counterfactual test of
+    rejected entry opportunities and not a production-rule approval.
+    """
+    if not math.isfinite(cutoff_epoch):
+        raise ValueError("cutoff_epoch must be finite")
+    current_epoch = (
+        datetime.now(timezone.utc).timestamp()
+        if now_epoch is None else float(now_epoch)
+    )
+    if not math.isfinite(current_epoch):
+        raise ValueError("now_epoch must be finite")
+
+    target_specs = (
+        {
+            "target_id": "HIGHER_LOW_5M_SCALP",
+            "timeframe": "5m",
+            "trade_mode": "SCALP",
+        },
+        {
+            "target_id": "HIGHER_LOW_1H_SWING",
+            "timeframe": "1h",
+            "trade_mode": "SWING",
+        },
+    )
+    output_targets = []
+    any_holdout_samples = False
+    any_review_eligible = False
+
+    for spec in target_specs:
+        venue_reports = {}
+        for venue in VENUES:
+            buckets: dict[str, dict[str, Any]] = {
+                "DEVELOPMENT_BEFORE_CUTOFF": {
+                    "present": [],
+                    "absent": [],
+                    "unknown_pattern": 0,
+                    "missing_pnl": 0,
+                    "missing_open_timestamp": 0,
+                },
+                "PROSPECTIVE_HOLDOUT": {
+                    "present": [],
+                    "absent": [],
+                    "unknown_pattern": 0,
+                    "missing_pnl": 0,
+                    "missing_open_timestamp": 0,
+                },
+            }
+
+            for record in rows:
+                if str(record.get("venue") or "UNKNOWN").upper() != venue:
+                    continue
+                if str(record.get("trade_mode") or "UNKNOWN").upper() != spec["trade_mode"]:
+                    continue
+
+                opened_at = _number(record.get("opened_at"))
+                if opened_at is None:
+                    # Cannot assign an outcome to either chronological period.
+                    buckets["PROSPECTIVE_HOLDOUT"]["missing_open_timestamp"] += 1
+                    continue
+
+                period = (
+                    "PROSPECTIVE_HOLDOUT"
+                    if opened_at >= cutoff_epoch
+                    else "DEVELOPMENT_BEFORE_CUTOFF"
+                )
+                bucket = buckets[period]
+                frames = _mapping(record.get("seven_candle_structure_by_timeframe"))
+                frame = frames.get(spec["timeframe"])
+                if not isinstance(frame, Mapping) or not isinstance(
+                    frame.get("candidate_higher_low"), bool
+                ):
+                    bucket["unknown_pattern"] += 1
+                    continue
+
+                pnl = _number(record.get("realized_pnl"))
+                if pnl is None:
+                    bucket["missing_pnl"] += 1
+                    continue
+
+                bucket[
+                    "present" if frame["candidate_higher_low"] else "absent"
+                ].append(record)
+
+            period_reports = {}
+            for period_name, bucket in buckets.items():
+                present = bucket["present"]
+                absent = bucket["absent"]
+                if period_name == "PROSPECTIVE_HOLDOUT" and present or (
+                    period_name == "PROSPECTIVE_HOLDOUT" and absent
+                ):
+                    any_holdout_samples = True
+                stats = _cohort_comparison_statistics(present, absent)
+                eligible = (
+                    period_name == "PROSPECTIVE_HOLDOUT"
+                    and current_epoch >= cutoff_epoch
+                    and len(present) >= PROSPECTIVE_7C_MIN_PRESENT_AND_ABSENT_SAMPLES
+                    and len(absent) >= PROSPECTIVE_7C_MIN_PRESENT_AND_ABSENT_SAMPLES
+                )
+                any_review_eligible = any_review_eligible or eligible
+                period_reports[period_name] = {
+                    "candidate_present": _rollup(present),
+                    "candidate_absent": _rollup(absent),
+                    "present_vs_absent_statistics": stats,
+                    "unknown_pattern_rows": bucket["unknown_pattern"],
+                    "missing_pnl_rows": bucket["missing_pnl"],
+                    "missing_open_timestamp_rows": bucket["missing_open_timestamp"],
+                    "minimum_present_and_absent_samples_for_review": (
+                        PROSPECTIVE_7C_MIN_PRESENT_AND_ABSENT_SAMPLES
+                    ),
+                    "eligible_for_review": eligible,
+                }
+            venue_reports[venue] = period_reports
+
+        output_targets.append({
+            **spec,
+            "venue_results": venue_reports,
+        })
+
+    if current_epoch < cutoff_epoch:
+        status = "NOT_STARTED_CUTOFF_IN_FUTURE"
+    elif any_review_eligible:
+        status = "REVIEW_ELIGIBLE_AT_LEAST_ONE_VENUE"
+    elif any_holdout_samples:
+        status = "COLLECTING_POST_CUTOFF_OUTCOMES"
+    else:
+        status = "AWAITING_POST_CUTOFF_CLOSED_OUTCOMES"
+
+    return {
+        "status": status,
+        "cutoff_utc": PROSPECTIVE_7C_HOLDOUT_START_UTC,
+        "cutoff_epoch": cutoff_epoch,
+        "sample_policy": (
+            "Each venue is analyzed independently. Review eligibility requires at least "
+            f"{PROSPECTIVE_7C_MIN_PRESENT_AND_ABSENT_SAMPLES} valid-PnL positions with the "
+            "candidate present and the same number with it absent, in the prospective period. "
+            "Eligibility is for manual review only, never production approval."
+        ),
+        "limitations": (
+            "This uses only actually opened Paper positions with exact frozen entry captures and "
+            "closed outcomes. It cannot measure rejected/unselected opportunities or establish that "
+            "adding the pattern would improve entry selection. Venue cohorts are not pooled and "
+            "no approximate cross-venue deduplication is used."
+        ),
+        "hypotheses": output_targets,
+    }
+
 
 def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]]) -> dict[str, Any]:
     actual_rows: list[dict[str, Any]] = []
