@@ -68,8 +68,8 @@ def _load_bundle(path: Path) -> dict[str, Any]:
         ) from exc
     if not isinstance(payload, dict):
         raise ReplayDataError("replay bundle root must be a JSON object")
-    if payload.get("schema_version") != 1:
-        raise ReplayDataError("replay bundle schema_version must be 1")
+    if type(payload.get("schema_version")) is not int or payload.get("schema_version") != 1:
+        raise ReplayDataError("replay bundle schema_version must be integer 1")
     return payload
 
 
@@ -88,6 +88,45 @@ def _build_decision_snapshots(payload: Mapping[str, Any]) -> list[ReplayDecision
     for index, item in enumerate(raw_snapshots):
         if not isinstance(item, Mapping):
             raise ReplayDataError(f"decision_snapshots[{index}] must be an object")
+        required_fields = (
+            "symbol",
+            "decision_time_ms",
+            "snapshot_captured_at_ms",
+            "price",
+            "bid",
+            "ask",
+            "quote_volume_usdt",
+            "spread_percent",
+            "market_data_source",
+            "market_breadth_snapshot",
+        )
+        missing_fields = [
+            field for field in required_fields
+            if field not in item or item.get(field) is None
+        ]
+        if missing_fields:
+            raise ReplayDataError(
+                f"decision_snapshots[{index}] missing required fields: "
+                + ",".join(missing_fields)
+            )
+        source = str(item.get("market_data_source") or "").strip().upper()
+        if source == "BINANCE" and not isinstance(item.get("market_data_alignment"), Mapping):
+            raise ReplayDataError(
+                f"decision_snapshots[{index}] requires market_data_alignment for BINANCE"
+            )
+        if source in {"BYBIT", "OKX"}:
+            receipts = item.get("feed_received_at_ms")
+            required_receipts = {
+                "ticker", "5m", "15m", "1h", "4h", "btc_ticker", "btc_1h"
+            }
+            if not isinstance(receipts, Mapping) or not required_receipts.issubset(receipts):
+                raise ReplayDataError(
+                    f"decision_snapshots[{index}] requires complete {source} feed receipt timestamps"
+                )
+        if not isinstance(item.get("market_breadth_snapshot"), Mapping):
+            raise ReplayDataError(
+                f"decision_snapshots[{index}].market_breadth_snapshot must be an object"
+            )
         try:
             snapshots.append(ReplayDecisionSnapshot(
                 symbol=item.get("symbol"),
@@ -129,14 +168,19 @@ def _build_execution_market_conditions(
             raise ReplayDataError(
                 f"invalid or duplicate execution market condition identity: {key}"
             )
+        for required_field in ("atr", "quote_volume_usdt", "spread_percent"):
+            if required_field not in item or item.get(required_field) is None:
+                raise ReplayDataError(
+                    f"execution_market_conditions[{index}].{required_field} is required"
+                )
         result[key] = ReplayMarketConditions(
-            atr=_finite(item.get("atr", 0.0), f"execution_market_conditions[{index}].atr"),
+            atr=_finite(item.get("atr"), f"execution_market_conditions[{index}].atr"),
             quote_volume_usdt=_finite(
                 item.get("quote_volume_usdt"),
                 f"execution_market_conditions[{index}].quote_volume_usdt",
             ),
             spread_percent=_finite(
-                item.get("spread_percent", 0.0),
+                item.get("spread_percent"),
                 f"execution_market_conditions[{index}].spread_percent",
             ),
             ema100=_finite(
@@ -172,14 +216,19 @@ def _build_bar_market_conditions(
             raise ReplayDataError(
                 f"invalid or duplicate bar market condition identity: {key}"
             )
+        for required_field in ("atr", "quote_volume_usdt", "spread_percent"):
+            if required_field not in item or item.get(required_field) is None:
+                raise ReplayDataError(
+                    f"bar_market_conditions[{index}].{required_field} is required"
+                )
         result[key] = ReplayMarketConditions(
-            atr=_finite(item.get("atr", 0.0), f"bar_market_conditions[{index}].atr"),
+            atr=_finite(item.get("atr"), f"bar_market_conditions[{index}].atr"),
             quote_volume_usdt=_finite(
                 item.get("quote_volume_usdt"),
                 f"bar_market_conditions[{index}].quote_volume_usdt",
             ),
             spread_percent=_finite(
-                item.get("spread_percent", 0.0),
+                item.get("spread_percent"),
                 f"bar_market_conditions[{index}].spread_percent",
             ),
             ema100=_finite(
