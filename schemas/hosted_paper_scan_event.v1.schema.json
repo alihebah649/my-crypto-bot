@@ -23,7 +23,8 @@
     "btc_feed",
     "btc_score_snapshot",
     "paper_profit_protection",
-    "btc_recovery"
+    "btc_recovery",
+    "part8_exit_watchdog"
   ],
   "properties": {
     "schema_version": { "const": 1 },
@@ -177,6 +178,50 @@
         "skipped_due_profit_protection": { "type": "boolean" }
       },
       "additionalProperties": true
+    }
+    ,
+    "part8_exit_watchdog": {
+      "type": "object",
+      "required": [
+        "evaluated",
+        "position_status_after",
+        "closed",
+        "exit_reason",
+        "exit_price",
+        "closed_at",
+        "paper_stop_fill",
+        "paper_stop_price",
+        "paper_observed_price_at_trigger",
+        "paper_stop_reason",
+        "partial_exit_count",
+        "last_partial_exit",
+        "skip_reason"
+      ],
+      "properties": {
+        "evaluated": { "type": "boolean" },
+        "position_status_after": { "type": ["string", "null"] },
+        "closed": { "type": "boolean" },
+        "exit_reason": { "type": ["string", "null"] },
+        "exit_price": { "type": ["number", "null"] },
+        "closed_at": { "type": ["number", "null"] },
+        "paper_stop_fill": { "type": "boolean" },
+        "paper_stop_price": { "type": ["number", "null"] },
+        "paper_observed_price_at_trigger": { "type": ["number", "null"] },
+        "paper_stop_reason": { "type": ["string", "null"] },
+        "partial_exit_count": { "type": "integer", "minimum": 0 },
+        "last_partial_exit": {
+          "type": ["object", "null"],
+          "required": ["quantity", "price", "closed_at"],
+          "properties": {
+            "quantity": { "type": ["number", "null"] },
+            "price": { "type": ["number", "null"] },
+            "closed_at": { "type": ["number", "null"] }
+          },
+          "additionalProperties": false
+        },
+        "skip_reason": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": true
