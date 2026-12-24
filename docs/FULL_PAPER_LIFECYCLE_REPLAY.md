@@ -205,3 +205,28 @@ The runner reports `market_context_carry_forward_count` and `replay_data_warning
 The current Entry v2 capture format persists the scenario and only a short closed-candle window (8 bars per timeframe). It does not persist the full 100-bar 15m / decision-history needed to recompute the strategy score, the full-universe breadth snapshot, or all ticker / feed-receipt fields required by this replay contract. Therefore the existing Neon `ENTRY_V2_CAPTURE` rows and actual Paper outcomes are valuable for retrospective descriptive analysis and exact outcome joins, but they are not, by themselves, sufficient to reconstruct a full historical production decision. Do not fill those gaps with guessed prices, reconstructed current feeds, or time-proximity joins.
 
 The CLI is offline-only: it reads the supplied local JSON bundle and writes a local report. It does not query Neon, Render, Railway, exchange endpoints, or any Paper account.
+
+
+### BTC Recovery overlay — exact replay boundary still missing
+
+Production evaluates BTC Recovery for BTCUSDT only, after the active profit-protection check and before the Part-8 exit watchdog. Its eligibility conditions are all required:
+
+- latest BTC strategy snapshot has `swing_score >= 80`, `swing_signal == BUY`, and `rsi5m <= 45`;
+- either `EMA100_TREND` is present in `swing_reasons` or `mtf_aligned_bullish` is true;
+- the venue's BTC crash guard is not active;
+- the BTC position's current net mark is a loss, but no worse than the configured 1.20% drawdown limit;
+- the current BTC mark is at or below the position's existing stop.
+
+When eligible, production moves the stop to `entry_price * (1 - 1.20%)`, changes the position to `HOLD`, and records `BTC_RECOVERY_OVERLAY` metadata before invoking the normal Trade Manager exit watchdog. MAIN uses its latest BTC score and the most recent BTC 1h crash-guard result. Hosted labs use their own venue's latest BTC score, current BTC mark, and a BTC 1h receipt that must be no more than 180 seconds old; their BTC ticker must also be fresh.
+
+A 5m OHLC bar alone cannot safely reproduce this overlay. The overlay runs on a scan-time current mark before the exit watchdog, while the low/high fields summarize an unknown intrabar path. Resolving a historical low through the old stop before applying the overlay would force-close a position that production might have moved to the emergency stop; applying the overlay first without the scan-time mark could instead revive a stop that had already executed. Either shortcut can materially bias exits.
+
+A parity-grade BTC Recovery replay therefore needs an ordered scan-event tape, separate from entry candidates, with at least:
+
+1. the scan timestamp and captured BTC ticker price for that venue;
+2. the recomputed / captured BTC strategy fields (`swing_score`, `swing_signal`, `rsi5m`, `swing_reasons`, `mtf_aligned_bullish`);
+3. the BTC crash-guard result and the closed 1h candle window it was derived from;
+4. hosted BTC ticker and BTC 1h feed receipt timestamps (plus venue-local freshness evidence);
+5. the BTC position's mark and existing stop immediately before the overlay / watchdog sequence.
+
+The ordered event tape must be replayed between the finer-grained price observations that can trigger stops. Until that evidence exists, this implementation deliberately does not run BTC Recovery and reports `exit_overlay_coverage.btc_recovery = NOT_REPLAYED_REQUIRES_SCAN_EVENT_TAPE`. It must not be inferred from the nearest 5m candle or a later score snapshot.
