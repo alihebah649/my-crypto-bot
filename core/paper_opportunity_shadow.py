@@ -41,6 +41,8 @@ HORIZONS_BY_MODE = {
 
 
 def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -995,6 +997,7 @@ class PaperOpportunityShadowLedger:
             "markout_data_gaps": 0,
             "markout_data_quality_errors": 0,
             "daily_quota_reached": False,
+            "provider_errors": 0,
             "store_errors": 0,
         }
 
@@ -1044,7 +1047,7 @@ class PaperOpportunityShadowLedger:
                     as_of_ms=normalized_as_of,
                 )
             except Exception:
-                summary["store_errors"] += 1
+                summary["provider_errors"] += 1
                 continue
 
             for markout in rows:
@@ -1085,8 +1088,8 @@ class PaperOpportunityShadowLedger:
             if summary["daily_quota_reached"]:
                 break
 
-        if summary["store_errors"] > 0:
-            summary["status"] = "PARTIAL_STORE_ERRORS"
+        if summary["store_errors"] > 0 or summary["provider_errors"] > 0:
+            summary["status"] = "PARTIAL_ERRORS"
         return summary
 
 
