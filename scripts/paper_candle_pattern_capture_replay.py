@@ -705,6 +705,8 @@ def _prospective_7c_holdout_diagnostic(
                     if opened_at >= cutoff_epoch
                     else "DEVELOPMENT_BEFORE_CUTOFF"
                 )
+                if period == "PROSPECTIVE_HOLDOUT":
+                    any_holdout_samples = True
                 bucket = buckets[period]
                 frames = _mapping(record.get("seven_candle_structure_by_timeframe"))
                 frame = frames.get(spec["timeframe"])
@@ -727,8 +729,6 @@ def _prospective_7c_holdout_diagnostic(
             for period_name, bucket in buckets.items():
                 present = bucket["present"]
                 absent = bucket["absent"]
-                if period_name == "PROSPECTIVE_HOLDOUT" and (present or absent):
-                    any_holdout_samples = True
                 stats = _cohort_comparison_statistics(present, absent)
                 eligible = (
                     period_name == "PROSPECTIVE_HOLDOUT"
