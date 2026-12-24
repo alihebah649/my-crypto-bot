@@ -116,8 +116,8 @@ class _ProfileReplayAuthorizer:
         fee_rate: float,
         brain: GuardedBrainAuthority | None = None,
     ) -> None:
-        if not callable(market_regime_provider):
-            raise ValueError("market_regime_provider is required for replay authorization")
+        if market_regime_provider is not None and not callable(market_regime_provider):
+            raise ValueError("market_regime_provider must be callable when supplied")
         normalized_fee = _finite(fee_rate)
         if normalized_fee is None or normalized_fee < 0 or normalized_fee >= 0.5:
             raise ValueError("fee_rate must be finite and in [0, 0.5)")
