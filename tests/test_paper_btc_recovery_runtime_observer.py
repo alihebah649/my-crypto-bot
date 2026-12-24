@@ -1,12 +1,25 @@
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
+from dataclasses import asdict
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import time
 
 import pytest
 
 from core.paper_btc_recovery_events import PaperBtcRecoveryEventLedger
 from core.paper_btc_recovery_runtime_observer import PaperBtcRecoveryRuntimeObserver
-from core.paper_risk_overlay import BTC_RECOVERY_MAX_DRAWDOWN_PERCENT, btc_recovery_stop
+from core.paper_risk_overlay import (
+    BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+    btc_recovery_eligible,
+    btc_recovery_stop,
+    profit_protection_snapshot,
+    record_profit_protection_net_floor_shadow,
+)
+from trade_manager.risk_manager import PositionExitDecision, PositionExitReason
 from trade_manager.models import (
     Position,
     PositionCloseReason,
@@ -73,6 +86,46 @@ def _runtime(path):
     )
 
 
+
+
+def _production_paper_exit_protection(runtime, score):
+    """Compile only the deployed function body without importing its app entrypoint.
+
+    Importing shadow_main.py starts the full hosted Paper application. Extracting
+    this one function's AST lets the test execute the exact production body with
+    injected local Paper objects and no module-level startup side effects.
+    """
+    source_path = Path(__file__).resolve().parents[1] / "shadow_main.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    function_node = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_apply_paper_exit_protection"
+    )
+    isolated_module = ast.Module(body=[function_node], type_ignores=[])
+    namespace = {
+        "runtime": runtime,
+        "PositionStatus": PositionStatus,
+        "record_profit_protection_net_floor_shadow": record_profit_protection_net_floor_shadow,
+        "profit_protection_snapshot": profit_protection_snapshot,
+        "PositionExitDecision": PositionExitDecision,
+        "PositionExitReason": PositionExitReason,
+        "btc_recovery_eligible": btc_recovery_eligible,
+        "BTC_RECOVERY_MAX_DRAWDOWN_PERCENT": BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+        "btc_recovery_stop": btc_recovery_stop,
+        "_last_btc_guard": {"crashing": False},
+        "_legacy": SimpleNamespace(
+            latest_scores={"BTCUSDT": dict(score)},
+            market_state={},
+            logger=SimpleNamespace(info=lambda *args, **kwargs: None),
+        ),
+        "json": json,
+        "time": time,
+    }
+    exec(compile(isolated_module, str(source_path), "exec"), namespace)
+    return namespace["_apply_paper_exit_protection"]
+
+
 def test_disabled_observer_does_not_read_repository_or_ledger():
     store = MemoryEvidenceStore()
     ledger = PaperBtcRecoveryEventLedger(store)
@@ -122,21 +175,38 @@ def test_observer_records_actual_paper_open_hold_close_cycle_across_restart(tmp_
     assert ledger1.phase(position.position_id) == "ELIGIBLE"
     assert open_result["events_recorded"] == 1
 
-    # Reproduce the existing Paper overlay mutation outside the observer.
-    # The observer sees only the actual before/after PositionRepository states.
+    # Execute the exact _apply_paper_exit_protection() function body from
+    # shadow_main.py against this local Paper runtime. The production module
+    # itself is not imported, so no hosted startup or external store is touched.
+    account_before_protection = runtime1.execution_adapter.export_snapshot()
+    apply_existing_protection = _production_paper_exit_protection(
+        runtime1,
+        _score(),
+    )
+    apply_existing_protection()
+
+    protected_position = runtime1.repository.get(position.position_id)
+    assert protected_position is not None
     emergency_stop = btc_recovery_stop(
-        position.entry_price,
+        protected_position.entry_price,
         max_drawdown_percent=BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
     )
-    position.metadata["initial_stop_loss"] = initial_stop
-    position.stop_loss = emergency_stop
-    position.status = PositionStatus.HOLD
-    position.entered_hold_at = 1_798_118_400.0
-    position.hold_reason = "BTC_RECOVERY_OVERLAY"
-    position.metadata["paper_risk_overlay"] = "BTC_RECOVERY"
-    position.metadata["btc_recovery_emergency_stop"] = emergency_stop
-    runtime1.repository.update(position)
+    assert protected_position.status is PositionStatus.HOLD
+    assert protected_position.stop_loss == pytest.approx(emergency_stop)
+    assert protected_position.metadata["initial_stop_loss"] == pytest.approx(initial_stop)
+    assert protected_position.hold_reason == "BTC_RECOVERY_OVERLAY"
+    assert protected_position.metadata["paper_risk_overlay"] == "BTC_RECOVERY"
+    assert protected_position.metadata["btc_recovery_emergency_stop"] == pytest.approx(
+        emergency_stop
+    )
+    # Applying the existing HOLD overlay must not fill or close the position.
+    assert protected_position.closed_at is None
+    assert runtime1.execution_adapter.export_snapshot() == account_before_protection
 
+    # The observer receives the repository state produced by the real
+    # protection function; it may append evidence but may not alter Paper state.
+    position_before_observer = asdict(protected_position)
+    account_before_observer = runtime1.execution_adapter.export_snapshot()
     hold_result = observer1.observe_cycle(
         repository=runtime1.repository,
         score_by_symbol={"BTCUSDT": _score()},
@@ -144,6 +214,8 @@ def test_observer_records_actual_paper_open_hold_close_cycle_across_restart(tmp_
         observed_at="2026-12-24T09:01:00+00:00",
     )
     assert hold_result["events_recorded"] == 1
+    assert asdict(runtime1.repository.get(position.position_id)) == position_before_observer
+    assert runtime1.execution_adapter.export_snapshot() == account_before_observer
     assert ledger1.phase(position.position_id) == "OVERLAY_ACTIVE"
     activation = ledger1.timeline(position_id=position.position_id)[-1]
     assert activation["event_type"] == "OVERLAY_ACTIVATED"
