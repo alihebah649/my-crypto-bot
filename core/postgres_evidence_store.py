@@ -182,6 +182,20 @@ class PostgresEvidenceStore:
             ON paper_evidence (evidence_type, recorded_at, id)
             """
         )
+        # BTC Recovery event_sequence is assigned after each Ledger reads the
+        # current history. Independent Ledger instances can therefore race
+        # with the same next sequence. This partial unique index makes the
+        # ordered-history invariant atomic at the database boundary.
+        self._execute(
+            conn,
+            "create_btc_recovery_sequence_unique_index",
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_btc_recovery_event_sequence_unique
+            ON paper_evidence (((payload ->> 'event_sequence')::BIGINT))
+            WHERE evidence_type = 'PAPER_BTC_RECOVERY_EVENT'
+              AND payload ? 'event_sequence'
+            """
+        )
         conn.commit()
         self._initialized = True
 
