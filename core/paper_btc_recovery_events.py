@@ -389,16 +389,40 @@ class PaperBtcRecoveryEventLedger:
         return validated
 
     def _set_phase(self, event: Mapping[str, Any]) -> None:
+        """Validate and apply one lifecycle transition for its position.
+
+        This runs both while restoring persisted history and after a successful
+        append, so a self-consistent but semantically impossible event sequence
+        cannot become the reconstructed runtime state.
+        """
         kind = str(event["event_type"])
         position_id = str(event["position_id"])
+        phase = self._phase_by_position.get(position_id)
+
         if kind == "ELIGIBILITY_CONFIRMED":
-            self._phase_by_position[position_id] = "ELIGIBLE"
+            if phase not in {None, "INELIGIBLE"}:
+                raise ValueError("BTC recovery eligibility confirmation is out of order")
+            next_phase = "ELIGIBLE"
         elif kind == "ELIGIBILITY_REVOKED":
-            self._phase_by_position[position_id] = "INELIGIBLE"
-        elif kind in {"OVERLAY_ACTIVATED", "OVERLAY_ACTIVE_RECONCILED"}:
-            self._phase_by_position[position_id] = "OVERLAY_ACTIVE"
+            if phase != "ELIGIBLE":
+                raise ValueError("BTC recovery eligibility revocation has no eligible predecessor")
+            next_phase = "INELIGIBLE"
+        elif kind == "OVERLAY_ACTIVATED":
+            if phase != "ELIGIBLE":
+                raise ValueError("BTC recovery overlay activation has no eligible predecessor")
+            next_phase = "OVERLAY_ACTIVE"
+        elif kind == "OVERLAY_ACTIVE_RECONCILED":
+            if phase not in {None, "ELIGIBLE"}:
+                raise ValueError("BTC recovery overlay reconciliation conflicts with prior lifecycle")
+            next_phase = "OVERLAY_ACTIVE"
         elif kind == "POSITION_CLOSED":
-            self._phase_by_position[position_id] = "CLOSED"
+            if phase not in {"ELIGIBLE", "INELIGIBLE", "OVERLAY_ACTIVE"}:
+                raise ValueError("BTC recovery close event has no tracked lifecycle predecessor")
+            next_phase = "CLOSED"
+        else:  # Stored events are validated before reaching this method.
+            raise ValueError("unsupported BTC recovery lifecycle transition")
+
+        self._phase_by_position[position_id] = next_phase
 
     def _load(self) -> None:
         if self._loaded:
