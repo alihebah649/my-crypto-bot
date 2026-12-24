@@ -467,3 +467,71 @@ def test_authorizer_rejects_a_stale_per_symbol_market_breadth_record(monkeypatch
     assert result["allowed"] is False
     assert result["reason"] == "MARKET_BREADTH_SYMBOL_SNAPSHOT_STALE_OR_FUTURE"
     assert result["symbol"] == "ETHUSDT"
+
+
+def test_main_authorizer_mirrors_production_brain_incomplete_context_bypass(monkeypatch):
+    _book, candidate, view = _book_and_candidate(venue="BINANCE")
+    candidate = ReplayAuthorizationCandidate(
+        decision_time_ms=candidate.decision_time_ms,
+        symbol=candidate.symbol,
+        trade_mode=candidate.trade_mode,
+        score=candidate.score,
+        stop_loss=candidate.stop_loss,
+        snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
+        strategy_snapshot=candidate.strategy_snapshot,
+        decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
+        market_breadth_snapshot=None,
+    )
+    incomplete_score = _scored()
+    incomplete_score.pop("scalp_confirmed_reversal")
+    incomplete_score.pop("scalp_recovery_confirmation")
+
+    class NeverCallBrain:
+        def evaluate_entry(self, *args, **kwargs):
+            raise AssertionError("MAIN production bypass must not invoke Guarded Brain")
+
+    monkeypatch.setattr(
+        dual_mode_strategy,
+        "score_symbol",
+        lambda *args, **kwargs: dict(incomplete_score),
+    )
+    authorizer = MainPaperReplayAuthorizer(
+        market_regime_provider=lambda *args: pytest.fail(
+            "market breadth must not be required when MAIN bypasses incomplete Brain context"
+        ),
+        btc_guard_provider=lambda *_: {
+            "ready": True, "crashing": False, "drop_percent": 0.0, "reason": "PASS"
+        },
+        brain=NeverCallBrain(),
+    )
+
+    result = authorizer(candidate, view)
+
+    assert result["allowed"] is True
+    assert result["reason"] == "MAIN_AUTHORIZED"
+    assert result["market_regime_source"] == "BRAIN_CONTEXT_BYPASS"
+    assert result["market_breadth_evidence"]["available"] is False
+    assert result["brain"]["decision_state"] == "BYPASS_INCOMPLETE_CONTEXT"
+    assert result["brain"]["allowed"] is True
+
+
+def test_hosted_authorizer_still_blocks_incomplete_selected_lane_brain_context(monkeypatch):
+    _book, candidate, view = _book_and_candidate(venue="BYBIT")
+    incomplete_score = _scored()
+    incomplete_score.pop("scalp_confirmed_reversal")
+    incomplete_score.pop("scalp_recovery_confirmation")
+    monkeypatch.setattr(
+        dual_mode_strategy,
+        "score_symbol",
+        lambda *args, **kwargs: dict(incomplete_score),
+    )
+    authorizer = HostedPaperReplayAuthorizer(
+        "BYBIT",
+        **_base_callbacks(),
+        brain=_AllowBrain(),
+    )
+
+    result = authorizer(candidate, view)
+
+    assert result["allowed"] is False
+    assert result["reason"] == "BRAIN_CONTEXT_INCOMPLETE"
