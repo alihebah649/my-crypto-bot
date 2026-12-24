@@ -182,11 +182,41 @@ class PostgresEvidenceStore:
             ON paper_evidence (evidence_type, recorded_at, id)
             """
         )
-        # BTC Recovery event_sequence is assigned after each Ledger reads the
-        # current history. Independent Ledger instances can therefore race
-        # with the same next sequence. Keep the atomic sequence guard scoped to
-        # that append-only evidence type; other Paper stores remain unchanged.
+        # BTC Recovery index creation must not silently bless legacy history.
+        # Validate stored events before the unique index DDL; any problem aborts
+        # this transaction and leaves the old evidence rows untouched.
         if self.evidence_type == "PAPER_BTC_RECOVERY_EVENT":
+            preflight_rows = self._execute(
+                conn,
+                "btc_recovery_sequence_preflight",
+                """
+                SELECT payload
+                FROM paper_evidence
+                WHERE evidence_type = %s
+                ORDER BY id ASC
+                """,
+                (self.evidence_type,),
+            ).fetchall()
+            raw_records = [
+                dict(row[0]) for row in preflight_rows
+                if isinstance(row[0], Mapping)
+            ]
+            records = self._decode_rows(raw_records)
+            # Lazy import avoids coupling the general evidence-store module to
+            # the BTC Recovery observer at import time.
+            from core.paper_btc_recovery_preflight import (
+                READY_FOR_INDEX,
+                analyze_btc_recovery_sequence_records,
+            )
+            preflight = analyze_btc_recovery_sequence_records(records)
+            if preflight["status"] != READY_FOR_INDEX:
+                raise RuntimeError(
+                    "BTC Recovery sequence index preflight blocked: "
+                    + str(preflight["status"])
+                )
+
+            # Independent Ledger instances can assign the same next sequence.
+            # The unique index is only for this append-only evidence type.
             self._execute(
                 conn,
                 "create_btc_recovery_sequence_unique_index",
