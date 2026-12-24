@@ -773,3 +773,39 @@ def test_active_overlay_reconciliation_requires_restored_hold_status():
                 "position_status_after": "OPEN",
             },
         )
+
+
+def test_eligibility_revocation_must_match_existing_ineligible_criteria():
+    valid_context = _eligibility_context()
+    with pytest.raises(ValueError, match="still satisfies"):
+        build_btc_recovery_event(
+            position_id="btc-false-revocation",
+            event_type="ELIGIBILITY_REVOKED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={**valid_context, "eligible": False},
+        )
+
+    revoked = build_btc_recovery_event(
+        position_id="btc-real-revocation",
+        event_type="ELIGIBILITY_REVOKED",
+        event_at="2026-12-24T09:00:00+00:00",
+        context={
+            **_eligibility_context(pnl_percent=-1.3, btc_crashing=True),
+            "eligible": False,
+        },
+    )
+    assert revoked["event_type"] == "ELIGIBILITY_REVOKED"
+
+
+def test_active_overlay_reconciliation_requires_restored_hold_status():
+    with pytest.raises(ValueError, match="remain HOLD"):
+        build_btc_recovery_event(
+            position_id="btc-reconcile-open",
+            event_type="OVERLAY_ACTIVE_RECONCILED",
+            event_at="2026-12-24T09:00:00+00:00",
+            context={
+                "overlay_active": True,
+                "observation_source": "POSITION_METADATA",
+                "position_status_after": "OPEN",
+            },
+        )
