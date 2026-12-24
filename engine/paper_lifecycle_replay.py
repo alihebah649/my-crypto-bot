@@ -433,6 +433,22 @@ class ReplayEntryIntent:
                     )
                 normalized_receipts[name] = received_at
             object.__setattr__(self, "decision_feed_received_at_ms", normalized_receipts)
+        breadth_snapshot = self.market_breadth_snapshot
+        if breadth_snapshot is not None:
+            if not isinstance(breadth_snapshot, Mapping):
+                raise ReplayDataError("market_breadth_snapshot must be a mapping")
+            breadth_capture = _timestamp(
+                breadth_snapshot.get("captured_at_ms"),
+                "market_breadth_snapshot.captured_at_ms",
+            )
+            if breadth_capture > decision:
+                raise ReplayDataError(
+                    "market breadth snapshot cannot be captured after decision_time_ms"
+                )
+            if not isinstance(breadth_snapshot.get("strategies"), Mapping):
+                raise ReplayDataError("market breadth snapshot requires a strategies mapping")
+            if not isinstance(breadth_snapshot.get("expected_symbols"), (list, tuple)):
+                raise ReplayDataError("market breadth snapshot requires expected_symbols")
         if execution <= decision:
             raise ReplayDataError("execution_time_ms must be later than decision_time_ms")
         symbol = str(self.symbol or "").strip().upper()
