@@ -350,3 +350,714 @@ class ReplayClock:
 
 
 _REPLAY_CLOCK_LOCK = threading.Lock()
+
+class HistoricalCandleView:
+    """Callback-safe view that returns only bars closed before its decision time."""
+
+    def __init__(self, book: HistoricalCandleBook, decision_time_ms: int) -> None:
+        self._book = book
+        self.decision_time_ms = _timestamp(decision_time_ms, "decision_time_ms")
+
+    def symbols(self) -> tuple[str, ...]:
+        return self._book.symbols()
+
+    def timeframes(self, symbol: str) -> tuple[str, ...]:
+        return self._book.timeframes(symbol)
+
+    def get(self, symbol: str, timeframe: str) -> tuple[ReplayCandle, ...]:
+        return self._book.as_of(symbol, timeframe, self.decision_time_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayMarketConditions:
+    """Point-in-time quote/risk context; volume is quote-currency turnover."""
+
+    atr: float = 0.0
+    quote_volume_usdt: float = 0.0
+    spread_percent: float = 0.0
+    ema100: float = 0.0
+    volatility: float = 0.0
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "atr", "quote_volume_usdt", "spread_percent", "ema100", "volatility"
+        ):
+            value = _finite(getattr(self, field_name), field_name)
+            if value < 0:
+                raise ValueError(f"{field_name} must be non-negative")
+            object.__setattr__(self, field_name, value)
+        if self.spread_percent >= 200:
+            raise ValueError("spread_percent must be below 200")
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayEntryIntent:
+    """Candidate decision plus a later, explicit next-bar execution timestamp."""
+
+    decision_time_ms: int
+    execution_time_ms: int
+    symbol: str
+    trade_mode: str
+    score: float
+    stop_loss: float
+    market: ReplayMarketConditions
+    strategy_snapshot: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        decision = _timestamp(self.decision_time_ms, "decision_time_ms")
+        execution = _timestamp(self.execution_time_ms, "execution_time_ms")
+        if execution <= decision:
+            raise ReplayDataError("execution_time_ms must be later than decision_time_ms")
+        symbol = str(self.symbol or "").strip().upper()
+        mode = str(self.trade_mode or "").strip().upper()
+        if not symbol or mode not in {"SCALP", "SWING"}:
+            raise ReplayDataError("entry intent requires a symbol and SCALP or SWING mode")
+        score = _finite(self.score, "score")
+        stop = _finite(self.stop_loss, "stop_loss")
+        if score < 0 or stop <= 0:
+            raise ReplayDataError("score must be non-negative and stop_loss must be positive")
+        if not isinstance(self.market, ReplayMarketConditions):
+            raise ReplayDataError("entry intent requires point-in-time ReplayMarketConditions")
+        if self.strategy_snapshot is not None and not isinstance(self.strategy_snapshot, Mapping):
+            raise ReplayDataError("strategy_snapshot must be a mapping when supplied")
+        object.__setattr__(self, "decision_time_ms", decision)
+        object.__setattr__(self, "execution_time_ms", execution)
+        object.__setattr__(self, "symbol", symbol)
+        object.__setattr__(self, "trade_mode", mode)
+        object.__setattr__(self, "score", score)
+        object.__setattr__(self, "stop_loss", stop)
+
+
+class PaperLifecycleReplay:
+    """Offline, single-venue replay through the real Trade Manager and Paper adapter.
+
+    Strategy, Brain and Entry-v2 authorization are supplied by an explicit
+    callback. It receives only HistoricalCandleView, restricted to bars closed
+    strictly before the candidate decision time. Part-6, the Trade Manager,
+    accounting and the Paper adapter remain authoritative after that boundary.
+
+    Instantiate one runner per portfolio/venue. No service, database, or
+    exchange execution adapter is started or accepted.
+    """
+
+    SCALP_SCORE_THRESHOLD = 65.0
+    SWING_SCORE_THRESHOLD = 80.0
+
+    def __init__(
+        self,
+        book: HistoricalCandleBook,
+        *,
+        venue: str,
+        entry_authorizer: Any,
+        initial_cash: float = 1000.0,
+        fee_rate: float = 0.001,
+        slippage_rate: float = 0.0005,
+        risk_config: Any = None,
+        market_conditions: Mapping[tuple[str, int], ReplayMarketConditions] | None = None,
+    ) -> None:
+        if not isinstance(book, HistoricalCandleBook):
+            raise TypeError("book must be a HistoricalCandleBook")
+        if not callable(entry_authorizer):
+            raise ValueError("entry_authorizer is required; replay entries fail closed without it")
+        normalized_venue = str(venue or "").strip().upper()
+        if normalized_venue not in {"MAIN", "BINANCE", "BYBIT", "OKX"}:
+            raise ValueError("venue must be MAIN, BINANCE, BYBIT or OKX")
+
+        from core.paper_execution_adapter import PaperExecutionAdapter
+        from trade_manager.correlation_provider import KlineCorrelationProvider
+        from trade_manager.part6_risk import RiskConfig
+        from trade_manager.shadow_integration import ShadowTradeManagerRuntime
+
+        normalized_cash = _finite(initial_cash, "initial_cash")
+        normalized_fee = _finite(fee_rate, "fee_rate")
+        if normalized_cash < 0 or not 0 <= normalized_fee < 1:
+            raise ValueError("initial_cash must be non-negative and fee_rate must be in [0, 1)")
+        self.book = book
+        self.venue = normalized_venue
+        self.entry_authorizer = entry_authorizer
+        self.initial_cash = normalized_cash
+        self.execution_model = ReplayExecutionModel(
+            fee_rate=normalized_fee,
+            slippage_rate=slippage_rate,
+        )
+        self._market_conditions: dict[tuple[str, int], ReplayMarketConditions] = {}
+        for (raw_symbol, raw_time), conditions in (market_conditions or {}).items():
+            symbol = str(raw_symbol or "").strip().upper()
+            timestamp = _timestamp(raw_time, "market_conditions timestamp")
+            if not symbol or not isinstance(conditions, ReplayMarketConditions):
+                raise ReplayDataError(
+                    "market_conditions require (symbol, timestamp) and ReplayMarketConditions"
+                )
+            key = (symbol, timestamp)
+            if key in self._market_conditions:
+                raise ReplayDataError(f"duplicate normalized market_conditions key: {key}")
+            self._market_conditions[key] = conditions
+
+        self.adapter = PaperExecutionAdapter(
+            initial_cash=normalized_cash,
+            fee_rate=normalized_fee,
+            state_path=None,
+        )
+        self.runtime = ShadowTradeManagerRuntime(
+            initial_cash=normalized_cash,
+            fee_rate=normalized_fee,
+            execution_adapter=self.adapter,
+            risk_config=risk_config if risk_config is not None else RiskConfig(),
+            paper_state_store_enabled=False,
+            persistence_dir=None,
+        )
+        self._assert_paper_composition()
+        self._assert_fee_parity()
+
+        # Use the same correlation provider as the production Part-6 gate,
+        # sourced exclusively from this venue's historical closed 5m candles.
+        def load_correlation_candles(symbol: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "open_time": candle.open_time_ms,
+                    "close_time": candle.close_time_ms,
+                    "close": candle.close,
+                    "is_closed": True,
+                }
+                for candle in self.book.get(symbol, "5m")
+            ]
+
+        self.correlation_provider = KlineCorrelationProvider(
+            repository=self.runtime.repository,
+            candle_loader=load_correlation_candles,
+            lookback_candles=self.runtime.risk_config.correlation.lookback_candles,
+            minimum_observations=30,
+            maximum_latest_candle_age_seconds=330.0,
+        )
+        self.runtime.correlation_provider = self.correlation_provider
+        self.runtime.risk_gateway.correlation_provider = self.correlation_provider
+
+        all_times = [
+            timestamp
+            for symbol in self.book.symbols()
+            for candle in self.book.get(symbol, "5m")
+            for timestamp in (candle.open_time_ms, candle.close_time_ms)
+        ]
+        if not all_times:
+            raise ReplayDataError("at least one 5m candle is required for lifecycle replay")
+        self.clock = ReplayClock(min(all_times) / 1000.0)
+        self._used = False
+        self._events: list[dict[str, Any]] = []
+        self._latest_market: dict[str, ReplayMarketConditions] = {}
+        self._pending_authorizations: dict[tuple[str, int, str], bool] = {}
+        self._gap_exit_count = 0
+        self._ambiguous_exit_count = 0
+
+    @staticmethod
+    def _intent_key(intent: ReplayEntryIntent) -> tuple[str, int, str]:
+        return (intent.symbol, intent.execution_time_ms, intent.trade_mode)
+
+    def _assert_paper_composition(self) -> None:
+        from core.paper_execution_adapter import PaperExecutionAdapter
+        from core.execution_models import ExecutionSource
+
+        if type(self.runtime.execution_adapter) is not PaperExecutionAdapter:
+            raise RuntimeError("replay requires the concrete PaperExecutionAdapter")
+        if not self.runtime.execution_profile.is_paper or self.runtime.execution_profile.live_enabled:
+            raise RuntimeError("replay refuses a non-Paper execution profile")
+        if self.runtime.execution_gateway.source is not ExecutionSource.PAPER:
+            raise RuntimeError("replay refuses a non-Paper execution gateway")
+        if self.runtime.paper_state_store is not None or self.runtime._paper_state_store_required:
+            raise RuntimeError("replay must not attach a durable runtime database")
+        if self.adapter.state_path is not None:
+            raise RuntimeError("replay Paper adapter must be memory-only")
+
+    def _assert_fee_parity(self) -> None:
+        calculator = self.runtime.facade.calculator
+        if (
+            not math.isclose(calculator.entry_fee_rate, self.execution_model.fee_rate, abs_tol=1e-12)
+            or not math.isclose(calculator.exit_fee_rate, self.execution_model.fee_rate, abs_tol=1e-12)
+            or not math.isclose(self.adapter.fee_rate, self.execution_model.fee_rate, abs_tol=1e-12)
+        ):
+            raise ValueError(
+                "replay fee must match Paper adapter and Trade Manager calculator fee rates"
+            )
+
+    @staticmethod
+    def _market_bid_ask(price: float, spread_percent: float) -> tuple[float, float]:
+        half_spread = spread_percent / 200.0
+        return price * (1.0 - half_spread), price * (1.0 + half_spread)
+
+    def _apply_market(
+        self,
+        symbol: str,
+        price: float,
+        conditions: ReplayMarketConditions,
+    ) -> None:
+        bid, ask = self._market_bid_ask(price, conditions.spread_percent)
+        self.runtime.update_market(
+            symbol,
+            price=price,
+            bid=bid,
+            ask=ask,
+            spread_percent=conditions.spread_percent,
+            atr=conditions.atr,
+            volume_usdt=conditions.quote_volume_usdt,
+            volatility=conditions.volatility,
+            ema100=conditions.ema100,
+        )
+        self._latest_market[symbol] = conditions
+
+    def _conditions_at_close(
+        self,
+        symbol: str,
+        close_time_ms: int,
+    ) -> ReplayMarketConditions:
+        exact = self._market_conditions.get((symbol, close_time_ms))
+        if exact is not None:
+            return exact
+        return self._latest_market.get(symbol, ReplayMarketConditions())
+
+    def _authorize(self, intent: ReplayEntryIntent) -> None:
+        threshold = (
+            self.SCALP_SCORE_THRESHOLD
+            if intent.trade_mode == "SCALP"
+            else self.SWING_SCORE_THRESHOLD
+        )
+        key = self._intent_key(intent)
+        if intent.score < threshold:
+            self._pending_authorizations[key] = False
+            self._events.append({
+                "event": "ENTRY_BLOCKED",
+                "venue": self.venue,
+                "symbol": intent.symbol,
+                "trade_mode": intent.trade_mode,
+                "decision_time_ms": intent.decision_time_ms,
+                "execution_time_ms": intent.execution_time_ms,
+                "reason": "SCORE_BELOW_FIXED_LANE_THRESHOLD",
+                "score": intent.score,
+                "required_score": threshold,
+            })
+            return
+
+        view = HistoricalCandleView(self.book, intent.decision_time_ms)
+        try:
+            decision = self.entry_authorizer(intent, view)
+            if isinstance(decision, Mapping):
+                allowed = decision.get("allowed") is True
+                reason = str(
+                    decision.get("reason")
+                    or ("AUTHORIZED" if allowed else "ENTRY_AUTHORIZER_REJECTED")
+                )
+                evidence = dict(decision)
+            else:
+                allowed = decision is True
+                reason = "AUTHORIZED" if allowed else "ENTRY_AUTHORIZER_REJECTED"
+                evidence = {}
+        except Exception as exc:
+            allowed = False
+            reason = f"ENTRY_AUTHORIZER_ERROR:{type(exc).__name__}"
+            evidence = {"error": str(exc)[:300]}
+        self._pending_authorizations[key] = allowed
+        self._events.append({
+            "event": "ENTRY_AUTHORIZATION",
+            "venue": self.venue,
+            "symbol": intent.symbol,
+            "trade_mode": intent.trade_mode,
+            "decision_time_ms": intent.decision_time_ms,
+            "execution_time_ms": intent.execution_time_ms,
+            "allowed": allowed,
+            "reason": reason,
+            "score": intent.score,
+            "evidence": evidence,
+        })
+
+    def _execute_entry(
+        self,
+        intent: ReplayEntryIntent,
+        execution_candle: ReplayCandle,
+    ) -> None:
+        if not self._pending_authorizations.pop(self._intent_key(intent), False):
+            self._events.append({
+                "event": "ENTRY_SKIPPED",
+                "venue": self.venue,
+                "symbol": intent.symbol,
+                "trade_mode": intent.trade_mode,
+                "execution_time_ms": intent.execution_time_ms,
+                "reason": "ENTRY_NOT_AUTHORIZED",
+            })
+            return
+        if execution_candle.open_time_ms != intent.execution_time_ms:
+            raise ReplayDataError("entry execution must align with the next 5m candle open")
+        reference_price = execution_candle.open
+        if intent.stop_loss >= reference_price:
+            self._events.append({
+                "event": "ENTRY_BLOCKED",
+                "venue": self.venue,
+                "symbol": intent.symbol,
+                "trade_mode": intent.trade_mode,
+                "execution_time_ms": intent.execution_time_ms,
+                "reason": "STOP_NOT_BELOW_NEXT_BAR_OPEN",
+                "reference_price": reference_price,
+                "stop_loss": intent.stop_loss,
+            })
+            return
+
+        # Part-6 sees the point-in-time quote context at the next-bar open.
+        # The Paper adapter then receives the explicit adverse historical fill.
+        self._apply_market(intent.symbol, reference_price, intent.market)
+        fill = self.execution_model.fill(
+            side="BUY",
+            quantity=1.0,
+            reference_price=reference_price,
+            spread_percent=intent.market.spread_percent,
+        )
+        self.adapter.set_market_price(intent.symbol, fill.fill_price)
+        position = self.runtime.open_position(
+            intent.symbol,
+            fill.fill_price,
+            intent.stop_loss,
+            trade_mode=intent.trade_mode,
+            strategy_snapshot=dict(intent.strategy_snapshot or {}),
+            strategy_snapshot_captured_at=intent.decision_time_ms / 1000.0,
+        )
+        if position is None:
+            diagnostic = dict(self.runtime.last_entry_diagnostics.get(intent.symbol, {}) or {})
+            self._events.append({
+                "event": "ENTRY_RISK_OR_EXECUTION_REJECTED",
+                "venue": self.venue,
+                "symbol": intent.symbol,
+                "trade_mode": intent.trade_mode,
+                "execution_time_ms": intent.execution_time_ms,
+                "reason": diagnostic.get("risk_reason") or diagnostic.get("result") or "TRADE_MANAGER_REJECTED",
+                "diagnostics": diagnostic,
+            })
+            return
+
+        position.entry_metadata.update({
+            "replay_profile": self.venue,
+            "replay_decision_time_ms": intent.decision_time_ms,
+            "replay_execution_time_ms": intent.execution_time_ms,
+            "replay_entry_score": intent.score,
+            "replay_entry_fill": {
+                "reference_price": fill.reference_price,
+                "fill_price": fill.fill_price,
+                "fee": position.entry_fee,
+                "spread_percent": fill.spread_percent,
+                "slippage_percent": fill.slippage_percent,
+            },
+        })
+        position.metadata.update({
+            "replay_profile": self.venue,
+            "replay_entry_fill": dict(position.entry_metadata["replay_entry_fill"]),
+        })
+        self.runtime.repository.update(position)
+        self._events.append({
+            "event": "POSITION_OPENED",
+            "venue": self.venue,
+            "symbol": intent.symbol,
+            "trade_mode": intent.trade_mode,
+            "position_id": position.position_id,
+            "execution_time_ms": intent.execution_time_ms,
+            "reference_price": fill.reference_price,
+            "fill_price": fill.fill_price,
+            "quantity": position.quantity,
+            "entry_fee": position.entry_fee,
+            "stop_loss": position.stop_loss,
+        })
+
+    def _trailing_stop_level(self, position: Any) -> float | None:
+        risk = self.runtime.position_risk
+        if not risk.trailing_take_profit_enabled or not risk._is_profitable(position):
+            return None
+        required_net = risk._required_net_profit_percent(position)
+        minimum_price = risk._minimum_profitable_exit_price(position)
+        atr_percent = risk._get_atr_percent(position.symbol)
+        if atr_percent is None or atr_percent <= 0:
+            atr_percent = 0.40
+        distance = atr_percent * risk.trailing_atr_multiplier
+        raw_trailing_price = position.highest_price * (1.0 - distance / 100.0)
+        trailing_net = risk._trailing_take_profit_floor_percent(position, required_net)
+        trailing_target_price = risk._price_for_net_profit_percent(position, trailing_net)
+        if trailing_net > required_net:
+            level = max(minimum_price, min(raw_trailing_price, trailing_target_price))
+        else:
+            level = max(raw_trailing_price, minimum_price)
+        return level if math.isfinite(level) and level > 0 else None
+
+    def _close_position(
+        self,
+        position: Any,
+        *,
+        reason: Any,
+        reference_price: float,
+        conditions: ReplayMarketConditions,
+        gap_through_stop: bool = False,
+        intrabar_ambiguity: bool = False,
+        protected_stop: bool = False,
+    ) -> None:
+        from trade_manager.risk_manager import PositionExitDecision
+
+        fill = self.execution_model.fill(
+            side="SELL",
+            quantity=position.quantity,
+            reference_price=reference_price,
+            spread_percent=conditions.spread_percent,
+        )
+        original_stop = position.stop_loss
+        if protected_stop:
+            # The production controller sends protected exits at position.stop_loss.
+            # Set only the isolated replay level to the gap/spread/slippage-adjusted fill.
+            position.metadata["replay_triggered_stop_level"] = original_stop
+            position.stop_loss = fill.fill_price
+        else:
+            self.adapter.set_market_price(position.symbol, fill.fill_price)
+
+        decision = PositionExitDecision(
+            should_exit=True,
+            reason=reason,
+            exit_price=reference_price,
+            message="Historical Paper lifecycle replay",
+        )
+        closed = self.runtime.facade.execute_decision(position.position_id, decision)
+        if closed is None or getattr(closed.status, "name", "") != "CLOSED":
+            position.stop_loss = original_stop
+            self.runtime.repository.update(position)
+            self._events.append({
+                "event": "EXIT_EXECUTION_FAILED",
+                "venue": self.venue,
+                "symbol": position.symbol,
+                "position_id": position.position_id,
+                "reason": getattr(reason, "name", str(reason)),
+                "reference_price": reference_price,
+            })
+            return
+        if gap_through_stop:
+            self._gap_exit_count += 1
+        if intrabar_ambiguity:
+            self._ambiguous_exit_count += 1
+        closed.exit_metadata["replay_exit_fill"] = {
+            "reference_price": reference_price,
+            "fill_price": fill.fill_price,
+            "fee": closed.exit_fee,
+            "spread_percent": fill.spread_percent,
+            "slippage_percent": fill.slippage_percent,
+            "gap_through_stop": gap_through_stop,
+            "intrabar_ambiguity": intrabar_ambiguity,
+        }
+        closed.exit_metadata["replay_profile"] = self.venue
+        self.runtime.repository.update(closed)
+        self._events.append({
+            "event": "POSITION_CLOSED",
+            "venue": self.venue,
+            "symbol": closed.symbol,
+            "trade_mode": str(closed.entry_metadata.get("trade_mode", "UNKNOWN")).upper(),
+            "position_id": closed.position_id,
+            "reason": getattr(closed.close_reason, "name", str(closed.close_reason)),
+            "reference_price": reference_price,
+            "fill_price": fill.fill_price,
+            "gross_pnl": closed.gross_pnl,
+            "fees": closed.total_fees,
+            "net_pnl": closed.realized_pnl,
+            "gap_through_stop": gap_through_stop,
+            "intrabar_ambiguity": intrabar_ambiguity,
+        })
+
+    def _mark_and_manage(self, candle: ReplayCandle) -> None:
+        from trade_manager.models import PositionStatus
+        from trade_manager.risk_manager import PositionExitReason
+
+        conditions = self._conditions_at_close(candle.symbol, candle.close_time_ms)
+        self._apply_market(candle.symbol, candle.close, conditions)
+        active = [
+            position for position in self.runtime.repository.get_by_symbol(candle.symbol)
+            if position.status in {
+                PositionStatus.OPEN,
+                PositionStatus.PARTIALLY_CLOSED,
+                PositionStatus.HOLD,
+                PositionStatus.REVIEW_REQUIRED,
+            }
+        ]
+        for position in active:
+            # Resolve the already-active hard stop before this bar's high can
+            # activate break-even/trailing state. OHLC path ambiguity is resolved stop-first.
+            initial_trigger = resolve_long_exit(candle, stop_price=position.stop_loss)
+            if initial_trigger is not None:
+                reason = (
+                    PositionExitReason.BREAK_EVEN
+                    if position.metadata.get("break_even_activated")
+                    else PositionExitReason.STOP_LOSS
+                )
+                self._close_position(
+                    position,
+                    reason=reason,
+                    reference_price=initial_trigger.reference_price,
+                    conditions=conditions,
+                    gap_through_stop=initial_trigger.gap_through_stop,
+                    protected_stop=True,
+                )
+                continue
+
+            position.update_highest_price(candle.high)
+            position.update_lowest_price(candle.low)
+            position.update_max_profit(candle.high)
+            position.update_max_drawdown(candle.low)
+            decision = self.runtime.position_risk.evaluate(position)
+            self.runtime.repository.update(position)
+
+            if decision.review_required:
+                self.runtime.facade.execute_decision(position.position_id, decision)
+                continue
+            if decision.should_exit:
+                if decision.reason in {
+                    PositionExitReason.STOP_LOSS,
+                    PositionExitReason.BREAK_EVEN,
+                }:
+                    trigger = resolve_long_exit(candle, stop_price=position.stop_loss)
+                    if trigger is not None:
+                        self._close_position(
+                            position,
+                            reason=decision.reason,
+                            reference_price=trigger.reference_price,
+                            conditions=conditions,
+                            gap_through_stop=trigger.gap_through_stop,
+                            protected_stop=True,
+                        )
+                    else:
+                        self._close_position(
+                            position,
+                            reason=decision.reason,
+                            reference_price=candle.close,
+                            conditions=conditions,
+                            protected_stop=True,
+                        )
+                else:
+                    self._close_position(
+                        position,
+                        reason=decision.reason,
+                        reference_price=decision.exit_price or candle.close,
+                        conditions=conditions,
+                    )
+                continue
+
+            if position.status.name in {"OPEN", "HOLD"}:
+                trailing = self._trailing_stop_level(position)
+                if trailing is not None:
+                    trigger = resolve_long_exit(
+                        candle,
+                        stop_price=position.stop_loss,
+                        trailing_stop_price=trailing,
+                    )
+                    if trigger is not None and trigger.reason == "TRAILING_STOP":
+                        self._close_position(
+                            position,
+                            reason=PositionExitReason.TRAILING_STOP,
+                            reference_price=trigger.reference_price,
+                            conditions=conditions,
+                            gap_through_stop=trigger.gap_through_stop,
+                        )
+                        continue
+            self.runtime.repository.update(position)
+
+    def run(self, intents: Sequence[ReplayEntryIntent]) -> dict[str, Any]:
+        if self._used:
+            raise RuntimeError("a PaperLifecycleReplay instance can be run only once")
+        self._used = True
+        if not isinstance(intents, Sequence):
+            raise TypeError("intents must be a sequence of ReplayEntryIntent")
+        prepared_intents = list(intents)
+        if any(not isinstance(intent, ReplayEntryIntent) for intent in prepared_intents):
+            raise TypeError("all replay intents must be ReplayEntryIntent instances")
+        prepared_intents.sort(key=lambda item: (item.decision_time_ms, item.execution_time_ms))
+        for intent in prepared_intents:
+            execution_bars = [
+                candle for candle in self.book.get(intent.symbol, "5m")
+                if candle.open_time_ms == intent.execution_time_ms
+            ]
+            if len(execution_bars) != 1:
+                raise ReplayDataError(
+                    f"intent must match exactly one 5m candle open: {intent.symbol} {intent.execution_time_ms}"
+                )
+            if not self.book.as_of(intent.symbol, "5m", intent.decision_time_ms):
+                raise ReplayDataError(
+                    f"intent has no closed 5m history at decision time: {intent.symbol}"
+                )
+
+        timeline: list[tuple[int, int, str, Any]] = []
+        for symbol in self.book.symbols():
+            for candle in self.book.get(symbol, "5m"):
+                timeline.append((candle.close_time_ms, 0, "CLOSE", candle))
+        for index, intent in enumerate(prepared_intents):
+            timeline.append((intent.decision_time_ms, 1, "DECISION", (index, intent)))
+            timeline.append((intent.execution_time_ms, 2, "EXECUTION", (index, intent)))
+        timeline.sort(key=lambda item: (item[0], item[1]))
+
+        with self.clock.activate():
+            for timestamp_ms, _priority, event_type, payload in timeline:
+                self.clock.advance_to_ms(timestamp_ms)
+                if event_type == "DECISION":
+                    _index, intent = payload
+                    self._authorize(intent)
+                elif event_type == "EXECUTION":
+                    _index, intent = payload
+                    candle = next(
+                        candle for candle in self.book.get(intent.symbol, "5m")
+                        if candle.open_time_ms == intent.execution_time_ms
+                    )
+                    self._execute_entry(intent, candle)
+                else:
+                    self._mark_and_manage(payload)
+
+        closed_positions = self.runtime.repository.get_closed_positions()
+        open_positions = self.runtime.repository.get_open_positions()
+        closed_by_mode: dict[str, dict[str, float]] = {}
+        for position in closed_positions:
+            mode = str(position.entry_metadata.get("trade_mode", "UNKNOWN")).upper()
+            group = closed_by_mode.setdefault(
+                mode,
+                {"trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "fees": 0.0},
+            )
+            group["trades"] += 1
+            group["wins"] += int(position.realized_pnl > 0)
+            group["losses"] += int(position.realized_pnl < 0)
+            group["net_pnl"] += float(position.realized_pnl)
+            group["fees"] += float(position.total_fees)
+        open_by_mode: dict[str, int] = {}
+        for position in open_positions:
+            mode = str(position.entry_metadata.get("trade_mode", "UNKNOWN")).upper()
+            open_by_mode[mode] = open_by_mode.get(mode, 0) + 1
+        portfolio = self.runtime.portfolio_provider.snapshot()
+        return {
+            "schema_version": 1,
+            "venue": self.venue,
+            "execution_profile": "PAPER_ONLY",
+            "entry_thresholds": {
+                "SCALP": self.SCALP_SCORE_THRESHOLD,
+                "SWING": self.SWING_SCORE_THRESHOLD,
+            },
+            "initial_cash": self.initial_cash,
+            "cash": float(self.adapter.balance.cash),
+            "equity": float(portfolio.account_equity),
+            "closed_trades": len(closed_positions),
+            "open_positions": len(open_positions),
+            "open_by_mode": open_by_mode,
+            "closed_by_mode": closed_by_mode,
+            "realized_net_pnl": math.fsum(float(p.realized_pnl) for p in closed_positions),
+            "realized_fees": math.fsum(float(p.total_fees) for p in closed_positions),
+            "gap_through_stop_exits": self._gap_exit_count,
+            "intrabar_ambiguous_exits": self._ambiguous_exit_count,
+            "events": list(self._events),
+            "positions": [
+                {
+                    "position_id": position.position_id,
+                    "symbol": position.symbol,
+                    "trade_mode": str(position.entry_metadata.get("trade_mode", "UNKNOWN")).upper(),
+                    "status": position.status.name,
+                    "quantity": float(position.quantity),
+                    "entry_price": float(position.entry_price),
+                    "current_price": float(position.current_price),
+                    "gross_pnl": float(position.gross_pnl),
+                    "fees": float(position.total_fees),
+                    "realized_net_pnl": float(position.realized_pnl),
+                    "opened_at": float(position.opened_at),
+                    "closed_at": position.closed_at,
+                    "exit_reason": getattr(position.close_reason, "name", str(position.close_reason)),
+                }
+                for position in self.runtime.repository.get_all()
+            ],
+        }
