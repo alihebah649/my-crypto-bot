@@ -260,7 +260,7 @@ def test_authorizer_fails_closed_when_strategy_selects_the_other_lane(monkeypatc
     monkeypatch.setattr(
         dual_mode_strategy,
         "score_symbol",
-        lambda *args: _scored(
+        lambda *args, **kwargs: _scored(
             scalp_signal="BUY", swing_signal="HOLD", swing_score=80.0
         ),
     )
