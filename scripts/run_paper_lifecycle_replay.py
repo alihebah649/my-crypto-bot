@@ -310,6 +310,10 @@ def run_bundle(input_path: Path) -> dict[str, Any]:
     if actual_outcomes is None:
         parity_blockers.append("NO_ACTUAL_PAPER_OUTCOME_RECONCILIATION")
     report["replay_data_warnings"] = data_warnings
+    report["exit_overlay_coverage"] = {
+        "paper_profit_protection": "REPLAYED",
+        "btc_recovery": "NOT_REPLAYED_REQUIRES_SCAN_EVENT_TAPE",
+    }
     report["production_parity_status"] = "NOT_ESTABLISHED"
     report["strategy_conclusion_eligible"] = False
     report["strategy_conclusion_blockers"] = parity_blockers
