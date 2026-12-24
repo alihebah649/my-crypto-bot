@@ -404,6 +404,7 @@ class ReplayEntryIntent:
     market: ReplayMarketConditions
     strategy_snapshot: Mapping[str, Any] | None = None
     decision_feed_received_at_ms: Mapping[str, int] | None = None
+    market_breadth_snapshot: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         decision = _timestamp(self.decision_time_ms, "decision_time_ms")
@@ -469,6 +470,7 @@ class ReplayAuthorizationCandidate:
     snapshot_captured_at_ms: int
     strategy_snapshot: Mapping[str, Any] | None = None
     decision_feed_received_at_ms: Mapping[str, int] | None = None
+    market_breadth_snapshot: Mapping[str, Any] | None = None
     active_positions: tuple[Mapping[str, Any], ...] = ()
     closed_positions: tuple[Mapping[str, Any], ...] = ()
 
@@ -717,6 +719,7 @@ class PaperLifecycleReplay:
             snapshot_captured_at_ms=intent.decision_snapshot_captured_at_ms,
             strategy_snapshot=intent.strategy_snapshot,
             decision_feed_received_at_ms=intent.decision_feed_received_at_ms,
+            market_breadth_snapshot=intent.market_breadth_snapshot,
             active_positions=active_positions,
             closed_positions=closed_positions,
         )
