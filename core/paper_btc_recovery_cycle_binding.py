@@ -1,0 +1,79 @@
+"""Explicit, disabled-by-default cycle binding for MAIN BTC Recovery observation.
+
+This adapter defines where the existing read-only observer belongs in the
+MAIN Paper lifecycle. It deliberately does not construct an observer, ledger,
+or evidence store and performs no environment/database discovery.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from core.paper_btc_recovery_runtime_observer import (
+    PaperBtcRecoveryRuntimeObserver,
+)
+
+
+class PaperBtcRecoveryCycleBinding:
+    """Gate calls from MAIN's exit-protection pass to the BTC observer.
+
+    Two independent switches must be enabled before any repository or evidence
+    access can happen:
+      1. this cycle binding's `enabled` flag;
+      2. the injected observer's own `enabled` flag.
+
+    Keep one binding and one observer instance across cycles so the observer
+    can detect transitions between consecutive PositionRepository snapshots.
+    The caller should invoke `observe_after_exit_protection` immediately after
+    MAIN's existing `_apply_paper_exit_protection()` call and before the
+    original exit watchdog. This class is not wired into shadow_main.py.
+    """
+
+    def __init__(
+        self,
+        observer: PaperBtcRecoveryRuntimeObserver | None = None,
+        *,
+        enabled: bool = False,
+    ) -> None:
+        if not isinstance(enabled, bool):
+            raise ValueError("BTC Recovery cycle binding enabled must be boolean")
+        if observer is not None and not isinstance(
+            observer, PaperBtcRecoveryRuntimeObserver
+        ):
+            raise ValueError("an injected PaperBtcRecoveryRuntimeObserver is required")
+        if enabled and observer is None:
+            raise ValueError(
+                "an observer must be injected before enabling BTC Recovery cycle binding"
+            )
+        self.observer = observer
+        self.enabled = enabled
+
+    def observe_after_exit_protection(
+        self,
+        *,
+        repository: Any,
+        score_by_symbol: Mapping[str, Any],
+        btc_crashing: bool,
+        observed_at: Any,
+    ) -> dict[str, Any]:
+        """Observe the post-overlay Paper state; never changes trading state."""
+        if not self.enabled or self.observer is None:
+            return {
+                "status": "DISABLED",
+                "reason": "CYCLE_BINDING_DISABLED",
+                "observed_positions": 0,
+                "events_recorded": 0,
+                "results": [],
+            }
+
+        # The observer has a second independent enable switch. Its disabled
+        # path returns before calling repository.get_all() or touching storage.
+        return self.observer.observe_cycle(
+            repository=repository,
+            score_by_symbol=score_by_symbol,
+            btc_crashing=btc_crashing,
+            observed_at=observed_at,
+        )
+
+
+__all__ = ["PaperBtcRecoveryCycleBinding"]
