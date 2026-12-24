@@ -771,3 +771,59 @@ def test_combined_replay_runner_reports_scan_rejections_without_opening_position
     assert report["closed_trades"] == 0
     assert report["open_positions"] == 0
     assert report["cash"] == pytest.approx(1000.0)
+
+
+def test_break_even_stop_uses_protected_trigger_level_but_adverse_historical_fill():
+    base = 1_700_000_000_000
+    book = HistoricalCandleBook({
+        "BTCUSDT": {
+            "5m": [
+                _row(base, base + 299_998, opening=100, high=101, low=99, close=100.5),
+                _row(
+                    base + 300_000,
+                    base + 599_998,
+                    opening=100,
+                    high=103.0,
+                    low=99.8,
+                    close=102.5,
+                ),
+                _row(
+                    base + 600_000,
+                    base + 899_998,
+                    opening=100.4,
+                    high=100.5,
+                    low=100.1,
+                    close=100.2,
+                ),
+            ]
+        }
+    })
+    bars = book.get("BTCUSDT", "5m")
+    market = ReplayMarketConditions(
+        atr=2.0,
+        quote_volume_usdt=1_000_000.0,
+        spread_percent=0.1,
+        ema100=99.0,
+    )
+    replay = PaperLifecycleReplay(
+        book,
+        venue="MAIN",
+        entry_authorizer=lambda candidate, view: True,
+        fee_rate=0.001,
+        slippage_rate=0.0005,
+        market_conditions={
+            ("BTCUSDT", bars[1].close_time_ms): market,
+            ("BTCUSDT", bars[2].close_time_ms): market,
+        },
+    )
+
+    report = replay.run([_lifecycle_intent()])
+
+    closed = next(event for event in report["events"] if event["event"] == "POSITION_CLOSED")
+    position = replay.runtime.repository.get(report["positions"][0]["position_id"])
+    assert closed["reason"] == "BREAK_EVEN"
+    assert position.metadata["break_even_activated"] is True
+    assert position.exit_metadata["replay_triggered_stop_level"] >= replay.runtime.facade.calculator.break_even_price(position)
+    assert position.exit_metadata["replay_exit_fill"]["fill_price"] < position.exit_metadata["replay_exit_fill"]["reference_price"]
+    assert position.status.name == "CLOSED"
+    assert replay.adapter.balance.assets.get("BTCUSDT", 0.0) == pytest.approx(0.0)
