@@ -413,35 +413,37 @@ class PaperTradeManagerReplay:
         )
         results: list[dict[str, Any]] = []
         first_candle = next(iter(normalized_bars.values()))
-        for phase, price_field, clock_field in phases:
-            timestamp_ms = (
-                first_candle.open_time_ms
-                if clock_field == "open_time_ms"
-                else first_candle.close_time_ms
-            )
-            self.clock.advance_to_ms(timestamp_ms)
-            self._bar_contexts = {
-                symbol: {
-                    "candle": candle,
-                    "market_context": contexts[symbol],
-                    "gap_position_ids": gap_positions[symbol],
-                    "phase": phase,
+        try:
+            for phase, price_field, clock_field in phases:
+                timestamp_ms = (
+                    first_candle.open_time_ms
+                    if clock_field == "open_time_ms"
+                    else first_candle.close_time_ms
+                )
+                self.clock.advance_to_ms(timestamp_ms)
+                self._bar_contexts = {
+                    symbol: {
+                        "candle": candle,
+                        "market_context": contexts[symbol],
+                        "gap_position_ids": gap_positions[symbol],
+                        "phase": phase,
+                    }
+                    for symbol, candle in normalized_bars.items()
                 }
-                for symbol, candle in normalized_bars.items()
-            }
-            for symbol, candle in normalized_bars.items():
-                self._set_market_mark(symbol, float(getattr(candle, price_field)), contexts[symbol])
-            watchdog = self.runtime.run_exit_watchdog()
-            results.append({
-                "phase": phase,
-                "evaluated": int(getattr(watchdog, "evaluated", 0) or 0),
-                "exit_signals": int(getattr(watchdog, "exit_signals", 0) or 0),
-                "closed": int(getattr(watchdog, "closed", 0) or 0),
-                "failed": int(getattr(watchdog, "failed", 0) or 0),
-                "timestamp_ms": timestamp_ms,
-            })
-            self._watchdog_results.append(dict(results[-1]))
-        self._bar_contexts = {}
+                for symbol, candle in normalized_bars.items():
+                    self._set_market_mark(symbol, float(getattr(candle, price_field)), contexts[symbol])
+                watchdog = self.runtime.run_exit_watchdog()
+                results.append({
+                    "phase": phase,
+                    "evaluated": int(getattr(watchdog, "evaluated", 0) or 0),
+                    "exit_signals": int(getattr(watchdog, "exit_signals", 0) or 0),
+                    "closed": int(getattr(watchdog, "closed", 0) or 0),
+                    "failed": int(getattr(watchdog, "failed", 0) or 0),
+                    "timestamp_ms": timestamp_ms,
+                })
+                self._watchdog_results.append(dict(results[-1]))
+        finally:
+            self._bar_contexts = {}
         return tuple(results)
 
     def snapshot(self) -> dict[str, Any]:
