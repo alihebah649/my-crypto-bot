@@ -464,6 +464,12 @@ def build_opportunity_markout_comparison(markouts: Iterable[Mapping[str, Any]]) 
     invalid_rows = 0
 
     metric_keys = (
+        "selection_status",
+        "legacy_signal",
+        "score",
+        "entry_threshold",
+        "score_gap_to_threshold",
+        "score_band",
         "status",
         "forward_return_percent_after_estimated_fees",
         "max_favorable_excursion_percent",
