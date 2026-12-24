@@ -525,6 +525,7 @@ class _ProfileReplayAuthorizer:
                 ]
                 if (
                     not expected_symbols
+                    or "BTCUSDT" not in expected_symbols
                     or any(not symbol for symbol in expected_symbols)
                     or len(expected_symbols) != len(set(expected_symbols))
                 ):
@@ -545,6 +546,20 @@ class _ProfileReplayAuthorizer:
                         return self._block(
                             "MARKET_BREADTH_SYMBOL_CONTEXT_INVALID",
                             symbol=symbol,
+                        )
+                    record_captured_at = _finite(record.get("captured_at_ms"))
+                    if record_captured_at is None or not record_captured_at.is_integer():
+                        return self._block(
+                            "MARKET_BREADTH_SYMBOL_CAPTURE_TIME_INVALID",
+                            symbol=symbol,
+                        )
+                    record_age_ms = int(candidate.decision_time_ms) - int(record_captured_at)
+                    if record_age_ms < 0 or record_age_ms > 180_000:
+                        return self._block(
+                            "MARKET_BREADTH_SYMBOL_SNAPSHOT_STALE_OR_FUTURE",
+                            symbol=symbol,
+                            age_ms=record_age_ms,
+                            maximum_age_ms=180_000,
                         )
                     if str(record.get("market_data_source") or "").upper() != self.config.expected_source:
                         return self._block(
