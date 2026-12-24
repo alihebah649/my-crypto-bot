@@ -157,7 +157,7 @@ jobs:
                   )
           PY
       - name: Upload full JSON report
-        if: github.event_name == 'workflow_dispatch' && always()
+        if: github.event_name == 'workflow_dispatch' && inputs.run_database_replay && always()
         uses: actions/upload-artifact@v4
         with:
           name: paper-candle-pattern-capture-replay
