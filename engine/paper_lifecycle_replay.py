@@ -644,10 +644,6 @@ def generate_replay_entry_intents(
             counts["source_mismatch"] += 1
             continue
         view = HistoricalCandleView(book, snapshot.decision_time_ms)
-        frames = {
-            timeframe: _rows
-            for timeframe in ()
-        }
         # Keep the production strategy's timeframe ordering explicit.
         candles = {
             timeframe: [
