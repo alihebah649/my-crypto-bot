@@ -451,6 +451,8 @@ class ReplayAuthorizationCandidate:
     stop_loss: float
     snapshot_captured_at_ms: int
     strategy_snapshot: Mapping[str, Any] | None = None
+    active_positions: tuple[Mapping[str, Any], ...] = ()
+    closed_positions: tuple[Mapping[str, Any], ...] = ()
 
 
 class PaperLifecycleReplay:
@@ -665,6 +667,29 @@ class PaperLifecycleReplay:
             return
 
         view = HistoricalCandleView(self.book, intent.decision_time_ms)
+        active_positions = tuple(
+            {
+                "position_id": str(position.position_id),
+                "symbol": str(position.symbol).upper(),
+                "trade_mode": str(
+                    position.entry_metadata.get("trade_mode", "SWING")
+                ).upper(),
+                "status": str(position.status.name),
+            }
+            for position in self.runtime.repository.get_open_positions()
+        )
+        closed_positions = tuple(
+            {
+                "position_id": str(position.position_id),
+                "symbol": str(position.symbol).upper(),
+                "trade_mode": str(
+                    position.entry_metadata.get("trade_mode", "SWING")
+                ).upper(),
+                "realized_pnl": float(position.realized_pnl),
+                "closed_at": float(position.closed_at or 0.0),
+            }
+            for position in self.runtime.repository.get_closed_positions()
+        )
         candidate = ReplayAuthorizationCandidate(
             decision_time_ms=intent.decision_time_ms,
             symbol=intent.symbol,
@@ -673,6 +698,8 @@ class PaperLifecycleReplay:
             stop_loss=intent.stop_loss,
             snapshot_captured_at_ms=intent.decision_snapshot_captured_at_ms,
             strategy_snapshot=intent.strategy_snapshot,
+            active_positions=active_positions,
+            closed_positions=closed_positions,
         )
         try:
             # Never expose execution-time spread/quote conditions to the
