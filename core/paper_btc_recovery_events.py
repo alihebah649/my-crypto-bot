@@ -507,6 +507,8 @@ class PaperBtcRecoveryEventLedger:
         """Record the actual before/after position state after the overlay is applied."""
         self._load()
         phase = self._phase_by_position.get(str(position_id or "").strip())
+        if phase == "OVERLAY_ACTIVE":
+            return {"status": "UNCHANGED", "phase": phase, "event": None}
         if phase != "ELIGIBLE":
             raise ValueError("overlay activation requires a prior eligible event")
         return self._append_transition(
@@ -550,7 +552,7 @@ class PaperBtcRecoveryEventLedger:
         phase = self._phase_by_position.get(str(position_id or "").strip())
         if phase == "CLOSED":
             return {"status": "UNCHANGED", "phase": phase, "event": None}
-        if phase not in {"ELIGIBLE", "OVERLAY_ACTIVE"}:
+        if phase not in {"ELIGIBLE", "INELIGIBLE", "OVERLAY_ACTIVE"}:
             return {"status": "NOT_TRACKED", "phase": phase, "event": None}
         normalized_context = dict(context)
         normalized_context["position_status_after"] = "CLOSED"
