@@ -254,7 +254,11 @@ def build_btc_recovery_event(
                 f"OVERLAY_ACTIVATED is missing fields: {sorted(missing)}"
             )
         if (
-            safe_context.get("position_status_before") != "OPEN"
+            safe_context.get("position_status_before") not in {
+                "OPEN",
+                "PARTIALLY_CLOSED",
+                "REVIEW_REQUIRED",
+            }
             or safe_context.get("position_status_after") != "HOLD"
             or safe_context.get("hold_reason") != "BTC_RECOVERY_OVERLAY"
             or safe_context["current_price"] > safe_context["stop_loss_before"]
