@@ -779,6 +779,12 @@ class PaperLifecycleReplay:
             })
             return
 
+        # Position.opened_at uses a dataclass default_factory captured
+        # when trade_manager.models is imported. Replacing time.time during
+        # replay cannot change that already-captured callable, so explicitly
+        # anchor the lifecycle timestamp to the historical execution event.
+        position.opened_at = intent.execution_time_ms / 1000.0
+        position.entry_metadata["entry_time"] = position.opened_at
         position.entry_metadata.update({
             "replay_profile": self.venue,
             "replay_decision_time_ms": intent.decision_time_ms,
