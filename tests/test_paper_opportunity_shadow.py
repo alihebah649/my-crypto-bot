@@ -153,8 +153,8 @@ def test_scalp_markouts_use_only_the_expected_closed_future_bars_and_estimated_f
         as_of_ms=BASE + 13 * INTERVAL_MS,
     )
 
-    assert [row["horizon"] for row in records] == ["15M", "30M", "60M"]
-    fifteen = records[0]
+    assert [row["horizon"] for row in records] == ["5M", "15M", "30M"]
+    fifteen = next(row for row in records if row["horizon"] == "15M")
     assert fifteen["status"] == "COMPLETE"
     assert fifteen["bars_required"] == 3
     assert fifteen["bars_observed"] == 3
@@ -180,11 +180,13 @@ def test_markout_horizon_is_not_finalized_before_its_last_bar_closes():
         )
         for index in range(1, 4)
     ]
-    assert build_due_forward_markouts(
+    records = build_due_forward_markouts(
         opportunity,
         candles,
         as_of_ms=BASE + 4 * INTERVAL_MS - 1,
-    ) == []
+    )
+    assert all(row["horizon"] != "15M" for row in records)
+    assert any(row["horizon"] == "5M" for row in records)
 
 
 def test_missing_future_bar_waits_for_grace_then_becomes_data_gap():
