@@ -137,6 +137,46 @@ class _ProfileReplayAuthorizer:
         )
 
     @staticmethod
+    @staticmethod
+    def _hosted_feed_receipts(candidate: Any) -> dict[str, Any] | None:
+        receipts = candidate.decision_feed_received_at_ms
+        required_limits = {
+            "ticker": 60_000,
+            "5m": 180_000,
+            "15m": 180_000,
+            "1h": 180_000,
+            "4h": 180_000,
+        }
+        if not isinstance(receipts, Mapping):
+            return {
+                "reason": "DECISION_FEED_RECEIPT_TIMESTAMPS_REQUIRED",
+                "missing": sorted(required_limits),
+            }
+        ages: dict[str, int] = {}
+        for name, maximum_age in required_limits.items():
+            received_at = _finite(receipts.get(name))
+            if received_at is None or not received_at.is_integer():
+                return {
+                    "reason": "DECISION_FEED_RECEIPT_TIMESTAMP_INVALID",
+                    "feed": name,
+                }
+            received_ms = int(received_at)
+            age_ms = int(candidate.decision_time_ms) - received_ms
+            if age_ms < 0:
+                return {
+                    "reason": "DECISION_FEED_RECEIPT_FROM_FUTURE",
+                    "feed": name,
+                }
+            if age_ms > maximum_age:
+                return {
+                    "reason": "DECISION_FEED_RECEIPT_STALE",
+                    "feed": name,
+                    "age_ms": age_ms,
+                    "maximum_age_ms": maximum_age,
+                }
+            ages[name] = age_ms
+        return {"ages_ms": ages, "ready": True}
+
     def _active_modes(candidate: Any) -> set[str]:
         return {
             str(item.get("trade_mode") or "SWING").upper()
@@ -337,6 +377,13 @@ class _ProfileReplayAuthorizer:
     def _authorize(self, candidate: Any, view: Any) -> dict[str, Any]:
         if candidate.trade_mode not in {"SCALP", "SWING"}:
             return self._block("UNSUPPORTED_TRADE_MODE")
+        if self.config.hosted:
+            receipt_audit = self._hosted_feed_receipts(candidate)
+            if receipt_audit is None or receipt_audit.get("ready") is not True:
+                return self._block(
+                    str((receipt_audit or {}).get("reason") or "DECISION_FEED_RECEIPT_INVALID"),
+                    feed_receipt_audit=receipt_audit,
+                )
         threshold = 65.0 if candidate.trade_mode == "SCALP" else 80.0
         if candidate.score < threshold:
             return self._block(
