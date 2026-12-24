@@ -1635,6 +1635,7 @@ def run_historical_paper_replay(
     decision_snapshots: Sequence[ReplayDecisionSnapshot],
     execution_market_conditions: Mapping[tuple[str, int], ReplayMarketConditions],
     entry_authorizer: Any,
+    bar_market_conditions: Mapping[tuple[str, int], ReplayMarketConditions] | None = None,
     initial_cash: float = 1000.0,
     fee_rate: float = 0.001,
     slippage_rate: float = 0.0005,
@@ -1649,6 +1650,17 @@ def run_historical_paper_replay(
         execution_market_conditions=execution_market_conditions,
         minimum_history=minimum_history,
     )
+    if not isinstance(execution_market_conditions, Mapping):
+        raise TypeError("execution_market_conditions must be a mapping")
+    if bar_market_conditions is not None and not isinstance(bar_market_conditions, Mapping):
+        raise TypeError("bar_market_conditions must be a mapping when supplied")
+    combined_market_conditions = dict(execution_market_conditions)
+    for key, context in (bar_market_conditions or {}).items():
+        if key in combined_market_conditions and combined_market_conditions[key] != context:
+            raise ReplayDataError(
+                f"conflicting execution/bar market context for {key}"
+            )
+        combined_market_conditions[key] = context
     replay = PaperLifecycleReplay(
         book,
         venue=venue,
@@ -1657,7 +1669,7 @@ def run_historical_paper_replay(
         fee_rate=fee_rate,
         slippage_rate=slippage_rate,
         risk_config=risk_config,
-        market_conditions=execution_market_conditions,
+        market_conditions=combined_market_conditions,
     )
     report = replay.run(generated["intents"])
     report["candidate_scan"] = {
