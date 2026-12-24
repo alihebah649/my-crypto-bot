@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/alihebah649/my-crypto-bot/blob/main/schemas/paper_opportunity_shadow.v1.schema.json",
+  "title": "Paper Opportunity Shadow v1",
+  "oneOf": [
+    { "$ref": "#/$defs/opportunityObservation" },
+    { "$ref": "#/$defs/forwardMarkout" }
+  ],
+  "$defs": {
+    "venue": {
+      "type": "string",
+      "enum": ["MAIN", "BYBIT", "OKX"]
+    },
+    "tradeMode": {
+      "type": "string",
+      "enum": ["SCALP", "SWING"]
+    },
+    "opportunityObservation": {
+      "type": "object",
+      "required": [
+        "schema_version", "record_type", "capture_policy_version", "capture_id",
+        "venue", "symbol", "trade_mode", "legacy_signal", "selection_status",
+        "score", "entry_threshold", "score_margin_points", "score_gap_to_threshold",
+        "price_at_observation", "fee_rate_per_side", "estimated_round_trip_fee_percent",
+        "observed_at_utc", "observed_at_ms", "decision_5m_open_time_ms",
+        "decision_5m_close_time_ms", "market_data_source", "rejection_reasons",
+        "horizons", "interpretation"
+      ],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "record_type": { "const": "OPPORTUNITY_OBSERVATION" },
+        "capture_policy_version": { "const": "NON_BUY_NEAR_THRESHOLD_V1" },
+        "capture_id": { "type": "string", "minLength": 24, "maxLength": 24 },
+        "venue": { "$ref": "#/$defs/venue" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "trade_mode": { "$ref": "#/$defs/tradeMode" },
+        "legacy_signal": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "selection_status": { "const": "NOT_SELECTED_BY_LEGACY_SIGNAL" },
+        "score": { "type": "number", "minimum": 0, "maximum": 100 },
+        "entry_threshold": { "type": "number", "enum": [65, 80] },
+        "score_margin_points": { "type": "number", "exclusiveMinimum": 0, "maximum": 20 },
+        "score_gap_to_threshold": { "type": "number" },
+        "score_band": {
+          "type": "string",
+          "enum": ["WITHIN_NEAR_MISS_MARGIN", "AT_OR_ABOVE_THRESHOLD_NON_BUY"]
+        },
+        "price_at_observation": { "type": "number", "exclusiveMinimum": 0 },
+        "atr_at_observation": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "atr_percent_at_observation": { "type": ["number", "null"], "minimum": 0 },
+        "fee_rate_per_side": { "type": "number", "minimum": 0, "maximum": 0.02 },
+        "estimated_round_trip_fee_percent": { "type": "number", "minimum": 0 },
+        "observed_at_utc": { "type": "string", "format": "date-time" },
+        "observed_at_ms": { "type": "integer", "minimum": 1 },
+        "decision_5m_open_time_ms": { "type": "integer", "minimum": 1 },
+        "decision_5m_close_time_ms": { "type": "integer", "minimum": 1 },
+        "market_data_source": {
+          "type": "string",
+          "enum": ["BINANCE", "BYBIT", "OKX"]
+        },
+        "market_data_transport": { "type": "string", "maxLength": 40 },
+        "rejection_reasons": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "type": "string", "maxLength": 80 }
+        },
+        "related_entry_capture_id": { "type": ["string", "null"] },
+        "horizons": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": ["label", "bars"],
+            "properties": {
+              "label": { "type": "string" },
+              "bars": { "type": "integer", "minimum": 1, "maximum": 48 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "interpretation": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "forwardMarkout": {
+      "type": "object",
+      "required": [
+        "schema_version", "record_type", "capture_policy_version", "capture_id",
+        "source_capture_id", "venue", "symbol", "trade_mode", "horizon",
+        "horizon_bars", "horizon_end_time_ms", "computed_at_ms", "status",
+        "price_at_observation", "fee_rate_per_side", "estimated_round_trip_fee_percent",
+        "bars_required", "bars_observed", "is_trade_outcome", "order_fill_simulated",
+        "forward_close_price", "forward_return_percent",
+        "forward_return_percent_after_estimated_fees", "max_favorable_excursion_percent",
+        "max_adverse_excursion_percent", "data_gap_detected", "interpretation"
+      ],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "record_type": { "const": "OPPORTUNITY_FORWARD_MARKOUT" },
+        "capture_policy_version": { "const": "NON_BUY_NEAR_THRESHOLD_V1" },
+        "capture_id": { "type": "string", "minLength": 24, "maxLength": 24 },
+        "source_capture_id": { "type": "string", "minLength": 24, "maxLength": 24 },
+        "venue": { "$ref": "#/$defs/venue" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "trade_mode": { "$ref": "#/$defs/tradeMode" },
+        "horizon": {
+          "type": "string",
+          "enum": ["15M", "30M", "60M", "120M", "240M"]
+        },
+        "horizon_bars": { "type": "integer", "minimum": 3, "maximum": 48 },
+        "horizon_end_time_ms": { "type": "integer", "minimum": 1 },
+        "computed_at_ms": { "type": "integer", "minimum": 1 },
+        "status": {
+          "type": "string",
+          "enum": ["COMPLETE", "DATA_GAP", "DATA_QUALITY_ERROR"]
+        },
+        "price_at_observation": { "type": "number", "exclusiveMinimum": 0 },
+        "fee_rate_per_side": { "type": "number", "minimum": 0, "maximum": 0.02 },
+        "estimated_round_trip_fee_percent": { "type": "number", "minimum": 0 },
+        "bars_required": { "type": "integer", "minimum": 3, "maximum": 48 },
+        "bars_observed": { "type": "integer", "minimum": 0, "maximum": 48 },
+        "is_trade_outcome": { "const": false },
+        "order_fill_simulated": { "const": false },
+        "forward_close_price": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "forward_return_percent": { "type": ["number", "null"] },
+        "forward_return_percent_after_estimated_fees": { "type": ["number", "null"] },
+        "max_favorable_excursion_percent": { "type": ["number", "null"] },
+        "max_adverse_excursion_percent": { "type": ["number", "null"] },
+        "data_gap_detected": { "type": "boolean" },
+        "interpretation": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "COMPLETE" } } },
+          "then": {
+            "properties": {
+              "forward_close_price": { "type": "number", "exclusiveMinimum": 0 },
+              "forward_return_percent": { "type": "number" },
+              "forward_return_percent_after_estimated_fees": { "type": "number" },
+              "max_favorable_excursion_percent": { "type": "number" },
+              "max_adverse_excursion_percent": { "type": "number" },
+              "data_gap_detected": { "const": false }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "status": { "enum": ["DATA_GAP", "DATA_QUALITY_ERROR"] } } },
+          "then": {
+            "properties": {
+              "forward_close_price": { "type": "null" },
+              "forward_return_percent": { "type": "null" },
+              "forward_return_percent_after_estimated_fees": { "type": "null" },
+              "max_favorable_excursion_percent": { "type": "null" },
+              "max_adverse_excursion_percent": { "type": "null" },
+              "data_gap_detected": { "const": true }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    }
+  }
+}
