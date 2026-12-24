@@ -5,6 +5,7 @@ from core.paper_opportunity_shadow import (
     INTERVAL_MS,
     build_due_forward_markouts,
     build_near_threshold_opportunity,
+    build_opportunity_markout_comparison,
 )
 
 
@@ -377,4 +378,101 @@ def test_decision_candle_rejects_invalid_ohlc_or_unaligned_open_time():
     assert _opportunity(candle=invalid_close) is None
     unaligned = _closed_candle(BASE + 1, high=101.0, low=99.0, close=100.0)
     assert _opportunity(candle=unaligned, captured_at=BASE + INTERVAL_MS + 2) is None
+
+def _markout_row(
+    *,
+    venue="MAIN",
+    symbol="BTCUSDT",
+    mode="SCALP",
+    selection="SELECTED_BY_LEGACY_SIGNAL",
+    source_id="source-1",
+    status="COMPLETE",
+    result=1.0,
+    mfe=2.0,
+    mae=-1.0,
+):
+    return {
+        "record_type": "OPPORTUNITY_FORWARD_MARKOUT",
+        "venue": venue,
+        "symbol": symbol,
+        "trade_mode": mode,
+        "horizon": "15M",
+        "selection_status": selection,
+        "source_capture_id": source_id,
+        "status": status,
+        "forward_return_percent_after_estimated_fees": result if status == "COMPLETE" else None,
+        "max_favorable_excursion_percent": mfe if status == "COMPLETE" else None,
+        "max_adverse_excursion_percent": mae if status == "COMPLETE" else None,
+    }
+
+
+def test_comparison_is_isolated_by_venue_symbol_lane_and_horizon():
+    rows = [
+        _markout_row(source_id="main-selected", result=1.0),
+        _markout_row(source_id="main-not-selected", selection="NOT_SELECTED_BY_LEGACY_SIGNAL", result=-0.5),
+        _markout_row(venue="BYBIT", source_id="bybit-selected", result=0.4),
+        _markout_row(symbol="ETHUSDT", source_id="eth-selected", result=0.8),
+        _markout_row(mode="SWING", source_id="swing-selected", result=0.2),
+    ]
+
+    report = build_opportunity_markout_comparison(rows)
+
+    assert len(report["groups"]) == 4
+    main = next(
+        row for row in report["groups"]
+        if row["venue"] == "MAIN" and row["symbol"] == "BTCUSDT"
+        and row["trade_mode"] == "SCALP"
+    )
+    assert main["selected"]["complete_n"] == 1
+    assert main["selected"]["mean_forward_return_after_estimated_fees_pct"] == 1.0
+    assert main["not_selected"]["complete_n"] == 1
+    assert main["not_selected"]["mean_forward_return_after_estimated_fees_pct"] == -0.5
+    assert main["mean_return_difference_selected_minus_not_selected_pct"] == 1.5
+    assert not any(
+        row["venue"] == "BYBIT" and row["not_selected"]["complete_n"] > 0
+        for row in report["groups"]
+    )
+
+
+def test_comparison_ignores_exact_duplicates_and_excludes_conflicting_duplicate_sources():
+    rows = [
+        _markout_row(source_id="same", result=0.7),
+        _markout_row(source_id="same", result=0.7),
+        _markout_row(source_id="conflict", result=1.0),
+        _markout_row(source_id="conflict", result=-1.0),
+        _markout_row(
+            source_id="gap",
+            selection="NOT_SELECTED_BY_LEGACY_SIGNAL",
+            status="DATA_GAP",
+        ),
+    ]
+
+    report = build_opportunity_markout_comparison(rows)
+    assert report["duplicate_identical_rows_ignored"] == 1
+    assert report["conflicting_source_observations_excluded"] == 1
+    group = report["groups"][0]
+    assert group["selected"]["complete_n"] == 1
+    assert group["selected"]["mean_forward_return_after_estimated_fees_pct"] == 0.7
+    assert group["selected"]["data_gap_n"] == 0
+    assert group["not_selected"]["complete_n"] == 0
+    assert group["not_selected"]["data_gap_n"] == 1
+    assert group["conflicting_source_observations"] == 1
+
+
+def test_comparison_never_counts_incomplete_or_invalid_markout_as_a_win():
+    rows = [
+        _markout_row(source_id="complete", result=0.4),
+        _markout_row(
+            source_id="quality",
+            selection="NOT_SELECTED_BY_LEGACY_SIGNAL",
+            status="DATA_QUALITY_ERROR",
+        ),
+        {"venue": "MIXED", "source_capture_id": "invalid"},
+    ]
+    report = build_opportunity_markout_comparison(rows)
+    group = report["groups"][0]
+    assert group["selected"]["wins"] == 1
+    assert group["not_selected"]["complete_n"] == 0
+    assert group["not_selected"]["data_quality_error_n"] == 1
+    assert report["invalid_rows_ignored"] == 1
 
