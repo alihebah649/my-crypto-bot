@@ -1518,6 +1518,117 @@ def test_hosted_profit_protection_closes_position_before_exit_watchdog():
 
 
 
+def _prepare_btc_recovery_scan(lab, now):
+    lab.runtime.update_market(
+        "BTCUSDT",
+        price=100.0,
+        bid=99.99,
+        ask=100.01,
+        spread_percent=0.02,
+        atr=1.0,
+        volume_usdt=1_000_000.0,
+        ema100=95.0,
+    )
+    position = lab.runtime.open_position(
+        "BTCUSDT", 100.0, 95.0, trade_mode="SCALP"
+    )
+    assert position is not None
+    position.stop_loss = 99.5
+    lab.repository.update(position)
+    lab.stream.prices["BTCUSDT"] = 98.9
+    lab.stream.histories[("BTCUSDT", "1h")] = [
+        {
+            "open_time": int((now - age - 3600.0) * 1000),
+            "close_time": int((now - age) * 1000),
+            "open": close,
+            "high": close + 1.0,
+            "low": close - 1.0,
+            "close": close,
+            "volume": 100.0,
+            "is_closed": True,
+            "received_at": now,
+        }
+        for age, close in ((180.0, 100.0), (120.0, 100.0), (60.0, 100.0))
+    ]
+    lab.latest_scores["BTCUSDT"] = {
+        "swing_score": 85,
+        "swing_signal": "BUY",
+        "rsi5m": 40,
+        "swing_reasons": ["EMA100_TREND"],
+        "mtf_aligned_bullish": True,
+    }
+    lab.latest_score_observed_at["BTCUSDT"] = now - 5.0
+    lab.runtime.run_exit_watchdog = lambda: None
+    return position
+
+
+def test_bybit_and_okx_persist_isolated_btc_recovery_scan_events():
+    database = FakeDatabase()
+    runner = _runner(database)
+    try:
+        now = time.time()
+        for venue in ("BYBIT", "OKX"):
+            lab = runner.labs[venue]
+            position = _prepare_btc_recovery_scan(lab, now)
+            lab._update_positions(now)
+
+            recovered = lab.repository.get(position.position_id)
+            assert recovered.status is PositionStatus.HOLD
+            assert recovered.hold_reason == "BTC_RECOVERY_OVERLAY"
+            assert recovered.stop_loss == pytest.approx(98.8)
+
+            evidence_type = f"PAPER_LAB_SCAN_EVENT_{venue}_HOSTED_LAB"
+            event_keys = [
+                key for (kind, key) in database.rows if kind == evidence_type
+            ]
+            assert len(event_keys) == 1
+            event = lab.scan_events.get_by_identity(event_keys[0])
+            assert event["venue"] == venue
+            assert event["evaluation_status"] == "EVALUATED"
+            assert event["position_id"] == position.position_id
+            assert event["btc_score_age_seconds"] == pytest.approx(5.0)
+            assert event["btc_feed"]["context_ready"] is True
+            assert len(event["btc_feed"]["btc_1h_closed_candles"]) == 3
+            assert event["btc_recovery"]["eligible"] is True
+            assert event["btc_recovery"]["applied"] is True
+            assert event["btc_recovery"]["emergency_stop"] == pytest.approx(98.8)
+
+        bybit_events = [
+            payload for (kind, _key), payload in database.rows.items()
+            if kind == "PAPER_LAB_SCAN_EVENT_BYBIT_HOSTED_LAB"
+        ]
+        okx_events = [
+            payload for (kind, _key), payload in database.rows.items()
+            if kind == "PAPER_LAB_SCAN_EVENT_OKX_HOSTED_LAB"
+        ]
+        assert len(bybit_events) == len(okx_events) == 1
+        assert bybit_events[0]["venue"] == "BYBIT"
+        assert okx_events[0]["venue"] == "OKX"
+    finally:
+        runner.close()
+
+
+def test_scan_event_persistence_failure_never_blocks_btc_recovery():
+    runner = _runner(FakeDatabase())
+    lab = runner.labs["BYBIT"]
+    try:
+        now = time.time()
+        position = _prepare_btc_recovery_scan(lab, now)
+
+        def fail_event_write(_records):
+            raise OSError("diagnostic store unavailable")
+
+        lab.scan_events.append_many = fail_event_write
+        lab._update_positions(now)
+
+        recovered = lab.repository.get(position.position_id)
+        assert recovered.status is PositionStatus.HOLD
+        assert recovered.hold_reason == "BTC_RECOVERY_OVERLAY"
+        assert recovered.stop_loss == pytest.approx(98.8)
+    finally:
+        runner.close()
+
+
 def test_hosted_lab_allows_opposite_lane_but_blocks_same_lane_position():
     runner = _runner(FakeDatabase())
     lab = runner.labs["BYBIT"]
