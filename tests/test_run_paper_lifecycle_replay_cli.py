@@ -8,6 +8,7 @@ import pytest
 from engine.paper_lifecycle_replay import ReplayDataError
 from scripts.run_paper_lifecycle_replay import (
     _build_bar_market_conditions,
+    _build_decision_snapshots,
     _build_execution_market_conditions,
     run_bundle,
 )
@@ -123,6 +124,29 @@ def test_cli_bundle_end_to_end_reports_source_mismatch_without_authorizing_entry
             "quote_volume_usdt": 1_000_000.0,
             "spread_percent": 0.0995,
             "market_data_source": "BYBIT",
+            "feed_received_at_ms": {
+                "ticker": 1_700_000_299_000,
+                "5m": 1_700_000_299_000,
+                "15m": 1_700_000_299_000,
+                "1h": 1_700_000_299_000,
+                "4h": 1_700_000_299_000,
+                "btc_ticker": 1_700_000_299_000,
+                "btc_1h": 1_700_000_299_000,
+            },
+            "market_breadth_snapshot": {
+                "captured_at_ms": 1_700_000_299_000,
+                "expected_symbols": ["BTCUSDT"],
+                "strategies": {
+                    "BTCUSDT": {
+                        "captured_at_ms": 1_700_000_299_000,
+                        "market_data_source": "BYBIT",
+                        "mtf_bias": "BULLISH",
+                        "mtf_weighted_bull": 1.0,
+                        "mtf_weighted_bear": 0.0,
+                    }
+                },
+                "btc_crashing": False,
+            },
         }],
         "execution_market_conditions": [],
         "bar_market_conditions": [],
@@ -154,3 +178,41 @@ def test_cli_schema_is_valid_json_and_documents_venue_isolation():
     assert schema["properties"]["venue"]["enum"] == ["MAIN", "BINANCE", "BYBIT", "OKX"]
     assert "bar_market_conditions" in schema["properties"]
     assert "market_breadth_snapshot" in schema["$defs"]["decisionSnapshot"]["properties"]
+
+
+def test_cli_decision_snapshot_requires_breadth_and_hosted_receipt_evidence():
+    with pytest.raises(ReplayDataError, match="missing required fields"):
+        _build_decision_snapshots({
+            "decision_snapshots": [{
+                "symbol": "BTCUSDT",
+                "decision_time_ms": 1_700_000_000_000,
+                "snapshot_captured_at_ms": 1_700_000_000_000,
+                "price": 100.0,
+                "bid": 99.95,
+                "ask": 100.05,
+                "quote_volume_usdt": 1_000_000.0,
+                "spread_percent": 0.1,
+                "market_data_source": "BYBIT",
+            }]
+        })
+
+
+def test_cli_rejects_boolean_schema_version(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"schema_version": True}), encoding="utf-8")
+    from scripts.run_paper_lifecycle_replay import _load_bundle
+
+    with pytest.raises(ReplayDataError, match="schema_version must be integer 1"):
+        _load_bundle(path)
+
+
+def test_cli_requires_explicit_entry_open_market_fields():
+    with pytest.raises(ReplayDataError, match="atr is required"):
+        _build_execution_market_conditions({
+            "execution_market_conditions": [{
+                "symbol": "BTCUSDT",
+                "open_time_ms": 1_700_000_000_000,
+                "quote_volume_usdt": 1_000_000.0,
+                "spread_percent": 0.1,
+            }]
+        })
