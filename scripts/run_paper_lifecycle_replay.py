@@ -251,7 +251,23 @@ def run_bundle(input_path: Path) -> dict[str, Any]:
         data_warnings.append("OPEN_POSITIONS_AT_END_OF_WINDOW")
     if actual_outcomes is None:
         data_warnings.append("NO_ACTUAL_PAPER_OUTCOMES_SUPPLIED")
+    parity_blockers = [
+        "FULL_DECISION_AND_MARKET_FEED_ARCHIVE_NOT_YET_AVAILABLE",
+        "BTC_RECOVERY_EXIT_OVERLAY_NOT_YET_REPLAYED",
+        "MAIN_TICKER_CACHE_RECEIPT_TIMELINE_NOT_FULLY_RECONSTRUCTED",
+    ]
+    if report.get("market_context_carry_forward_count", 0):
+        parity_blockers.append("INCOMPLETE_BAR_CLOSE_MARKET_CONTEXT")
+    if report.get("intrabar_ambiguous_exits", 0):
+        parity_blockers.append("OHLC_INTRABAR_ORDER_AMBIGUITY")
+    if report.get("open_positions", 0):
+        parity_blockers.append("OPEN_POSITIONS_REMAIN_AT_END_OF_WINDOW")
+    if actual_outcomes is None:
+        parity_blockers.append("NO_ACTUAL_PAPER_OUTCOME_RECONCILIATION")
     report["replay_data_warnings"] = data_warnings
+    report["production_parity_status"] = "NOT_ESTABLISHED"
+    report["strategy_conclusion_eligible"] = False
+    report["strategy_conclusion_blockers"] = parity_blockers
     report["input_bundle"] = {
         "schema_version": 1,
         "venue": venue,
