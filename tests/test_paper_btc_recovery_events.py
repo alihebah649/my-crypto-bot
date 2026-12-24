@@ -660,7 +660,7 @@ def _stored_history(event_specs):
     [
         [
             ("btc-order-1", "ELIGIBILITY_REVOKED", 0,
-             {"eligible": False, "pnl_percent": -1.4, "btc_crashing": True}),
+             {**_eligibility_context(pnl_percent=-1.4, btc_crashing=True), "eligible": False}),
         ],
         [
             ("btc-order-2", "OVERLAY_ACTIVATED", 0, _activation_context()),
