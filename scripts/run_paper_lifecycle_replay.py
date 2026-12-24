@@ -43,6 +43,20 @@ def _finite(value: Any, field: str) -> float:
     return number
 
 
+def _timestamp_ms(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ReplayDataError(f"{field} must be a positive integer millisecond timestamp")
+    if isinstance(value, int):
+        normalized = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        normalized = int(value.strip())
+    else:
+        raise ReplayDataError(f"{field} must be a positive integer millisecond timestamp")
+    if normalized <= 0:
+        raise ReplayDataError(f"{field} must be a positive integer millisecond timestamp")
+    return normalized
+
+
 def _load_bundle(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -106,12 +120,10 @@ def _build_execution_market_conditions(
         if not isinstance(item, Mapping):
             raise ReplayDataError(f"execution_market_conditions[{index}] must be an object")
         symbol = str(item.get("symbol") or "").strip().upper()
-        try:
-            open_time_ms = int(item.get("open_time_ms"))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ReplayDataError(
-                f"execution_market_conditions[{index}].open_time_ms must be integer milliseconds"
-            ) from exc
+        open_time_ms = _timestamp_ms(
+            item.get("open_time_ms"),
+            f"execution_market_conditions[{index}].open_time_ms",
+        )
         key = (symbol, open_time_ms)
         if not symbol or key in result:
             raise ReplayDataError(
@@ -151,12 +163,10 @@ def _build_bar_market_conditions(
         if not isinstance(item, Mapping):
             raise ReplayDataError(f"bar_market_conditions[{index}] must be an object")
         symbol = str(item.get("symbol") or "").strip().upper()
-        try:
-            close_time_ms = int(item.get("close_time_ms"))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ReplayDataError(
-                f"bar_market_conditions[{index}].close_time_ms must be integer milliseconds"
-            ) from exc
+        close_time_ms = _timestamp_ms(
+            item.get("close_time_ms"),
+            f"bar_market_conditions[{index}].close_time_ms",
+        )
         key = (symbol, close_time_ms)
         if not symbol or close_time_ms <= 0 or key in result:
             raise ReplayDataError(
@@ -202,7 +212,7 @@ def run_bundle(input_path: Path) -> dict[str, Any]:
     initial_cash = _finite(payload.get("initial_cash", 1000.0), "initial_cash")
     fee_rate = _finite(payload.get("fee_rate", 0.001), "fee_rate")
     slippage_rate = _finite(payload.get("slippage_rate", 0.0005), "slippage_rate")
-    if initial_cash < 0 or not 0 <= fee_rate < 1 or not 0 <= slippage_rate < 1:
+    if initial_cash <= 0 or not 0 <= fee_rate < 1 or not 0 <= slippage_rate < 1:
         raise ReplayDataError("initial_cash, fee_rate or slippage_rate is outside its valid range")
 
     book = _build_book(payload)
