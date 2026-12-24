@@ -104,21 +104,6 @@
       "additionalProperties": false,
       "allOf": [
         {
-          "if": { "properties": { "market_data_source": { "const": "BINANCE" } } },
-          "then": {
-            "required": ["market_data_alignment"],
-            "properties": {
-              "market_data_alignment": {
-                "required": ["eligible", "execution_reference_source"],
-                "properties": {
-                  "eligible": { "const": true },
-                  "execution_reference_source": { "const": "BINANCE" }
-                }
-              }
-            }
-          }
-        },
-        {
           "if": { "properties": { "market_data_source": { "enum": ["BYBIT", "OKX"] } } },
           "then": {
             "required": ["feed_received_at_ms"],
