@@ -178,3 +178,19 @@ def test_candle_book_rejects_duplicate_buckets_after_symbol_normalization():
 def test_candle_book_rejects_non_iterable_candle_rows_with_domain_error():
     with pytest.raises(ReplayDataError, match="must be iterable"):
         HistoricalCandleBook({"BTCUSDT": {"5m": None}})
+
+
+
+def test_candle_book_rejects_zero_duration_candles():
+    with pytest.raises(ReplayDataError, match="greater than open_time"):
+        HistoricalCandleBook({
+            "BTCUSDT": {"5m": [_row(1000, 1000)]}
+        })
+
+
+def test_replay_clock_exposes_activation_state():
+    clock = ReplayClock(1000.0)
+    assert clock.active is False
+    with clock.activate():
+        assert clock.active is True
+    assert clock.active is False
