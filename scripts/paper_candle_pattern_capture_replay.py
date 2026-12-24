@@ -158,6 +158,16 @@ def _cohort_comparison_statistics(
     absent_wins, absent_losses, absent_flats = decisive(absent_rows)
     present_n = present_wins + present_losses
     absent_n = absent_wins + absent_losses
+    present_values = [
+        value for row in present_rows
+        if (value := _number(row.get("realized_pnl"))) is not None
+    ]
+    absent_values = [
+        value for row in absent_rows
+        if (value := _number(row.get("realized_pnl"))) is not None
+    ]
+    present_mean = sum(present_values) / len(present_values) if present_values else None
+    absent_mean = sum(absent_values) / len(absent_values) if absent_values else None
     return {
         "present_decisive_n": present_n,
         "present_wins": present_wins,
@@ -167,6 +177,17 @@ def _cohort_comparison_statistics(
             round(100.0 * present_wins / present_n, 4) if present_n else None
         ),
         "present_win_rate_wilson_95": _wilson_interval_95(present_wins, present_n),
+        "present_mean_net_pnl_per_position": (
+            round(present_mean, 8) if present_mean is not None else None
+        ),
+        "present_median_net_pnl_per_position": (
+            round(float(sorted(present_values)[len(present_values) // 2]), 8)
+            if present_values and len(present_values) % 2 == 1 else
+            round((
+                sorted(present_values)[len(present_values) // 2 - 1]
+                + sorted(present_values)[len(present_values) // 2]
+            ) / 2.0, 8) if present_values else None
+        ),
         "absent_decisive_n": absent_n,
         "absent_wins": absent_wins,
         "absent_losses": absent_losses,
@@ -175,6 +196,21 @@ def _cohort_comparison_statistics(
             round(100.0 * absent_wins / absent_n, 4) if absent_n else None
         ),
         "absent_win_rate_wilson_95": _wilson_interval_95(absent_wins, absent_n),
+        "absent_mean_net_pnl_per_position": (
+            round(absent_mean, 8) if absent_mean is not None else None
+        ),
+        "absent_median_net_pnl_per_position": (
+            round(float(sorted(absent_values)[len(absent_values) // 2]), 8)
+            if absent_values and len(absent_values) % 2 == 1 else
+            round((
+                sorted(absent_values)[len(absent_values) // 2 - 1]
+                + sorted(absent_values)[len(absent_values) // 2]
+            ) / 2.0, 8) if absent_values else None
+        ),
+        "mean_net_pnl_difference_present_minus_absent": (
+            round(present_mean - absent_mean, 8)
+            if present_mean is not None and absent_mean is not None else None
+        ),
         "fisher_exact_two_sided_p_exploratory": _fisher_exact_two_sided(
             present_wins, present_losses, absent_wins, absent_losses
         ),
