@@ -716,3 +716,24 @@ def test_restore_accepts_interleaved_valid_lifecycles_for_distinct_positions():
     assert ledger.phase("btc-position-a") == "CLOSED"
     assert ledger.phase("btc-position-b") == "CLOSED"
     assert [row["event_sequence"] for row in ledger.timeline()] == [1, 2, 3, 4, 5, 6]
+
+
+def test_failed_restore_does_not_leave_partial_reconstructed_state():
+    store = _stored_history([
+        ("btc-restore-good", "ELIGIBILITY_CONFIRMED", 0,
+         {**_eligibility_context(), "eligible": True}),
+        ("btc-restore-bad", "ELIGIBILITY_REVOKED", 1,
+         {"eligible": False, "pnl_percent": -1.4, "btc_crashing": True}),
+    ])
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    with pytest.raises(ValueError, match="revocation has no eligible predecessor"):
+        ledger.timeline()
+
+    # Repair the source history and retry with the same object: the failed
+    # attempt must not have cached the valid prefix or its reconstructed phase.
+    store.rows.pop()
+    restored = ledger.timeline()
+    assert len(restored) == 1
+    assert ledger.phase("btc-restore-good") == "ELIGIBLE"
+    assert ledger.phase("btc-restore-bad") is None
