@@ -249,6 +249,23 @@ class PaperBtcRecoveryRuntimeObserver:
                     self._last_by_position[position_id] = snapshot
                     continue
                 if score is not None:
+                    required_score_fields = (
+                        "swing_signal",
+                        "swing_score",
+                        "rsi5m",
+                        "mtf_aligned_bullish",
+                    )
+                    if any(score.get(field) is None for field in required_score_fields):
+                        results.append({
+                            "status": "DATA_INCOMPLETE",
+                            "position_id": position_id,
+                            "missing_fields": [
+                                field for field in required_score_fields
+                                if score.get(field) is None
+                            ],
+                        })
+                        self._last_by_position[position_id] = snapshot
+                        continue
                     context = self._eligibility_context(
                         snapshot, score, btc_crashing=btc_crashing
                     )
