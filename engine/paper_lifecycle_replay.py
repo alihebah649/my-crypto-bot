@@ -681,6 +681,7 @@ def generate_replay_entry_intents(
                 candles["5m"],
                 candles["1h"],
                 candles["4h"],
+                captured_at=snapshot.decision_time_ms / 1000.0,
             )
         except Exception:
             counts["strategy_errors"] += 1
