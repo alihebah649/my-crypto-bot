@@ -787,7 +787,11 @@ def _prospective_7c_holdout_diagnostic(
     }
 
 
-def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]]) -> dict[str, Any]:
+def build_report(
+    outcomes: list[dict[str, Any]],
+    captures: list[dict[str, Any]],
+    window_days: int = 30,
+) -> dict[str, Any]:
     actual_rows: list[dict[str, Any]] = []
     replay_rows: list[dict[str, Any]] = []
     coverage: dict[str, dict[str, int]] = {
@@ -917,10 +921,10 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
     cross_venue = _cross_venue_cluster_summary(actual_rows)
 
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "source": "Neon paper_evidence; exact capture_id / hosted-lab position_id joins for candle replay",
-        "window_days": 30,
+        "window_days": window_days,
         "coverage_by_venue": coverage,
         "actual_outcomes_total": len(actual_rows),
         "analyzed_actual_outcomes": len(replay_rows),
@@ -931,6 +935,7 @@ def build_report(outcomes: list[dict[str, Any]], captures: list[dict[str, Any]])
         "cross_venue_cluster_venue_combinations": cross_venue["venue_combinations"],
         "pattern_presence_vs_absence": pattern_stats,
         "seven_candle_structure_diagnostic": _seven_candle_structure_diagnostic(replay_rows),
+        "prospective_7c_validation": _prospective_7c_holdout_diagnostic(replay_rows),
         "replayed_trade_rows": replay_rows,
         "interpretation": (
             "outcomes_by_venue includes every actual Paper outcome in the query window, "
@@ -1016,7 +1021,7 @@ def load_evidence(database_url: str, days: int = 30) -> tuple[list[dict[str, Any
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--days", type=int, default=90)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not 1 <= args.days <= 90:
@@ -1025,7 +1030,7 @@ def main() -> int:
     if not database_url:
         raise SystemExit("Missing NEON_DATABASE_URL (or PAPER_EVIDENCE_DATABASE_URL) GitHub Actions secret.")
     outcomes, captures = load_evidence(database_url, args.days)
-    report = build_report(outcomes, captures)
+    report = build_report(outcomes, captures, window_days=args.days)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps({
