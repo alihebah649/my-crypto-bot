@@ -809,3 +809,76 @@ def test_active_overlay_reconciliation_requires_restored_hold_status():
                 "position_status_after": "OPEN",
             },
         )
+
+
+def test_missing_event_history_reconciles_from_restored_hold_metadata_only():
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+
+    reconciled = ledger.record_active_overlay_reconciliation(
+        position_id="btc-recovered-without-ledger",
+        event_at="2026-12-24T09:02:00+00:00",
+        context={"current_price": 99.1, "position_status_after": "HOLD"},
+    )
+    assert reconciled["status"] == "STORED"
+    assert ledger.phase("btc-recovered-without-ledger") == "OVERLAY_ACTIVE"
+    event = ledger.timeline()[0]
+    assert event["event_type"] == "OVERLAY_ACTIVE_RECONCILED"
+    assert event["context"]["observation_source"] == "POSITION_METADATA"
+    assert event["event_at_utc"] == "2026-12-24T09:02:00+00:00"
+    assert "stop_loss_before" not in event["context"]
+    assert "stop_loss_after" not in event["context"]
+
+    repeated = ledger.record_active_overlay_reconciliation(
+        position_id="btc-recovered-without-ledger",
+        event_at="2026-12-24T09:03:00+00:00",
+        context={"current_price": 99.0, "position_status_after": "HOLD"},
+    )
+    assert repeated["status"] == "UNCHANGED"
+    assert store.append_calls == 1
+
+    closed = ledger.record_position_closed(
+        position_id="btc-recovered-without-ledger",
+        event_at="2026-12-24T09:05:00+00:00",
+        context={"realized_pnl": -0.18, "exit_price": 99.0},
+    )
+    assert closed["status"] == "STORED"
+    assert [row["event_type"] for row in ledger.timeline()] == [
+        "OVERLAY_ACTIVE_RECONCILED",
+        "POSITION_CLOSED",
+    ]
+
+
+def test_reconciliation_conflict_is_rejected_before_any_evidence_append():
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+    ledger.record_eligibility(
+        position_id="btc-ineligible-reconcile",
+        eligible=True,
+        event_at="2026-12-24T09:00:00+00:00",
+        context=_eligibility_context(),
+    )
+    ledger.record_eligibility(
+        position_id="btc-ineligible-reconcile",
+        eligible=False,
+        event_at="2026-12-24T09:01:00+00:00",
+        context={
+            **_eligibility_context(pnl_percent=-1.3, btc_crashing=True),
+            "eligible": False,
+        },
+    )
+    append_count = store.append_calls
+
+    with pytest.raises(ValueError, match="reconciliation conflicts"):
+        ledger.record_active_overlay_reconciliation(
+            position_id="btc-ineligible-reconcile",
+            event_at="2026-12-24T09:02:00+00:00",
+            context={"current_price": 99.0, "position_status_after": "HOLD"},
+        )
+
+    assert store.append_calls == append_count
+    assert ledger.phase("btc-ineligible-reconcile") == "INELIGIBLE"
+    assert [row["event_type"] for row in ledger.timeline()] == [
+        "ELIGIBILITY_CONFIRMED",
+        "ELIGIBILITY_REVOKED",
+    ]
