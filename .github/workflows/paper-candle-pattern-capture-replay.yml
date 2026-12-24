@@ -39,7 +39,7 @@ jobs:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           PAPER_EVIDENCE_DATABASE_URL: ${{ secrets.PAPER_EVIDENCE_DATABASE_URL }}
         run: |
-          python scripts/paper_candle_pattern_capture_replay.py --days 30 --output "${RUNNER_TEMP}/paper-candle-pattern-replay.json"
+          python scripts/paper_candle_pattern_capture_replay.py --days 90 --output "${RUNNER_TEMP}/paper-candle-pattern-replay.json"
       - name: Publish concise findings
         if: github.event_name == 'workflow_dispatch' && inputs.run_database_replay && always()
         run: |
@@ -58,6 +58,31 @@ jobs:
                   out.write(f"- Actual Paper outcomes in window: **{report['actual_outcomes_total']}**\n")
                   out.write(f"- Outcomes replayed from exact frozen captures: **{report['analyzed_actual_outcomes']}**\n")
                   out.write(f"- Approximate cross-venue clusters (10m): **{report['cross_venue_signal_clusters_approx_10m']}** across **{report['outcomes_in_cross_venue_clusters_approx_10m']}** outcome rows\n\n")
+                  holdout = report.get("prospective_7c_validation", {})
+                  out.write("\\n## Prospective 7C holdout (venue-isolated)\\n\\n")
+                  out.write(f"- Status: **{holdout.get('status', 'UNKNOWN')}**\\n")
+                  out.write(f"- Fixed cutoff: **{holdout.get('cutoff_utc', 'UNKNOWN')}**\\n")
+                  out.write(f"- Sample policy: {holdout.get('sample_policy', 'Not available')}\\n\\n")
+                  out.write("| Hypothesis | Venue | Period | Present N | Absent N | Present net PnL | Absent net PnL | Review eligible |\\n")
+                  out.write("|---|---|---|---:|---:|---:|---:|---|\\n")
+                  for hypothesis in holdout.get("hypotheses", []):
+                      for venue in ("MAIN", "BYBIT", "OKX"):
+                          venue_periods = hypothesis["venue_results"][venue]
+                          for period in ("DEVELOPMENT_BEFORE_CUTOFF", "PROSPECTIVE_HOLDOUT"):
+                              result = venue_periods[period]
+                              present = result["candidate_present"]
+                              absent = result["candidate_absent"]
+                              out.write(
+                                  f"| {hypothesis['target_id']} | {venue} | {period} "
+                                  f"| {present['positions']} | {absent['positions']} "
+                                  f"| {present['net_pnl_after_fees']} | {absent['net_pnl_after_fees']} "
+                                  f"| {'YES' if result['eligible_for_review'] else 'NO'} |\\n"
+                              )
+                  out.write(
+                      "\\n> Prospective results include only positions actually opened by the existing Paper bot. "
+                      "They do not measure rejected opportunities or prove that a new entry filter would improve selection. "
+                      "Do not pool MAIN, BYBIT and OKX. Review eligibility is not approval.\\n"
+                  )
                   out.write("## Actual Paper outcomes and capture coverage by venue\n\n")
                   out.write("| Venue | Outcomes | W/L | Net after fees | Exact capture matches | MAIN capture_id matches | Hosted position_id matches | Full 4-frame replay | Unmatched | Ambiguous links |\n")
                   out.write("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
