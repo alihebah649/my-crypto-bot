@@ -1356,7 +1356,7 @@ def test_persistent_postgres_commit_failure_invalidates_ledger_until_store_recov
     assert store.last_error is None
 
 
-def test_two_stale_postgres_ledgers_cannot_commit_the_same_event_sequence():
+def test_two_stale_postgres_ledgers_resequence_valid_transition_after_concurrent_writer():
     database = _TransactionalPostgresDatabase()
     store_a, ledger_a = _postgres_backed_btc_recovery_ledger(database)
     store_b, ledger_b = _postgres_backed_btc_recovery_ledger(database)
@@ -1376,35 +1376,19 @@ def test_two_stale_postgres_ledgers_cannot_commit_the_same_event_sequence():
     assert first["event"]["event_sequence"] == 1
     assert ledger_b._last_sequence == 0  # Deliberately stale second writer.
 
-    # The second Ledger proposes sequence 1 from its stale snapshot. The unique
-    # PostgreSQL index rejects it; Ledger must completely invalidate its local
-    # phase/sequence cache rather than believing its append succeeded.
-    with pytest.raises(RuntimeError, match="append failed"):
-        ledger_b.record_eligibility(
-            position_id="btc-concurrent-writer-b",
-            eligible=True,
-            event_at="2026-12-24T11:31:00+00:00",
-            context=_eligibility_context(),
-        )
-
-    assert len(database.rows) == 1
-    assert [row["event_sequence"] for row in database.rows.values()] == [1]
-    assert ledger_b._loaded is False
-    assert ledger_b._events == []
-    assert ledger_b._by_id == {}
-    assert ledger_b._phase_by_position == {}
-    assert ledger_b._last_sequence == 0
-
-    # The losing writer retries through the same object. It must reload the
-    # winner's committed row, then allocate sequence 2 and complete normally.
+    # A different position has no conflicting lifecycle phase. The stale
+    # sequence is rejected, the winner is reloaded, and the valid transition
+    # is safely retried at sequence 2 without requiring a caller retry.
     second = ledger_b.record_eligibility(
         position_id="btc-concurrent-writer-b",
         eligible=True,
-        event_at="2026-12-24T11:32:00+00:00",
+        event_at="2026-12-24T11:31:00+00:00",
         context=_eligibility_context(),
     )
     assert second["status"] == "STORED"
     assert second["event"]["event_sequence"] == 2
+    assert ledger_b._loaded is True
+    assert ledger_b._last_sequence == 2
     assert [row["event_sequence"] for row in database.rows.values()] == [1, 2]
     assert len({row["capture_id"] for row in database.rows.values()}) == 2
     assert ledger_a.phase("btc-concurrent-writer-a") == "ELIGIBLE"
@@ -1421,6 +1405,99 @@ def test_two_stale_postgres_ledgers_cannot_commit_the_same_event_sequence():
     assert restored_ledger.phase("btc-concurrent-writer-b") == "ELIGIBLE"
     assert restored_store.last_error is None
 
+
+def test_same_position_stale_eligibility_revocation_is_rejected_after_overlay_activation_wins():
+    database = _TransactionalPostgresDatabase()
+    store_a, ledger_a = _postgres_backed_btc_recovery_ledger(database)
+    store_b, ledger_b = _postgres_backed_btc_recovery_ledger(database)
+
+    assert ledger_a.timeline() == []
+    assert ledger_b.timeline() == []
+    confirmed = ledger_a.record_eligibility(
+        position_id="btc-concurrent-same-position-a",
+        eligible=True,
+        event_at="2026-12-24T11:30:00+00:00",
+        context=_eligibility_context(),
+    )
+    assert confirmed["event"]["event_sequence"] == 1
+
+    # Prime the competing writer with the same ELIGIBLE phase.
+    assert [row["event_sequence"] for row in ledger_b.timeline()] == [1]
+    assert ledger_b.phase("btc-concurrent-same-position-a") == "ELIGIBLE"
+
+    activated = ledger_a.record_overlay_activation(
+        position_id="btc-concurrent-same-position-a",
+        event_at="2026-12-24T11:31:00+00:00",
+        context=_activation_context(),
+    )
+    assert activated["event"]["event_sequence"] == 2
+
+    # The stale writer proposes ELIGIBILITY_REVOKED from ELIGIBLE. The DB
+    # sequence guard forces a reload; the restored OVERLAY_ACTIVE phase then
+    # makes that transition invalid and it must not be appended.
+    with pytest.raises(ValueError, match="rejected after concurrent state change"):
+        ledger_b.record_eligibility(
+            position_id="btc-concurrent-same-position-a",
+            eligible=False,
+            event_at="2026-12-24T11:32:00+00:00",
+            context=_eligibility_context(pnl_percent=-1.3, btc_crashing=True),
+        )
+
+    assert ledger_b._loaded is True
+    assert ledger_b._last_sequence == 2
+    assert ledger_b.phase("btc-concurrent-same-position-a") == "OVERLAY_ACTIVE"
+    assert [row["event_type"] for row in ledger_b.timeline()] == [
+        "ELIGIBILITY_CONFIRMED",
+        "OVERLAY_ACTIVATED",
+    ]
+    assert [row["event_sequence"] for row in database.rows.values()] == [1, 2]
+    assert len(database.rows) == 2
+
+
+def test_same_position_stale_overlay_activation_is_rejected_after_eligibility_revocation_wins():
+    database = _TransactionalPostgresDatabase()
+    store_a, ledger_a = _postgres_backed_btc_recovery_ledger(database)
+    store_b, ledger_b = _postgres_backed_btc_recovery_ledger(database)
+
+    assert ledger_a.timeline() == []
+    assert ledger_b.timeline() == []
+    confirmed = ledger_a.record_eligibility(
+        position_id="btc-concurrent-same-position-b",
+        eligible=True,
+        event_at="2026-12-24T11:30:00+00:00",
+        context=_eligibility_context(),
+    )
+    assert confirmed["event"]["event_sequence"] == 1
+
+    # Both writers restore the same ELIGIBLE phase before racing.
+    assert ledger_b.phase("btc-concurrent-same-position-b") == "ELIGIBLE"
+
+    revoked = ledger_a.record_eligibility(
+        position_id="btc-concurrent-same-position-b",
+        eligible=False,
+        event_at="2026-12-24T11:31:00+00:00",
+        context=_eligibility_context(pnl_percent=-1.3, btc_crashing=True),
+    )
+    assert revoked["status"] == "STORED"
+    assert revoked["event"]["event_sequence"] == 2
+
+    # Activation is stale: after reload the current phase is INELIGIBLE.
+    with pytest.raises(ValueError, match="rejected after concurrent state change"):
+        ledger_b.record_overlay_activation(
+            position_id="btc-concurrent-same-position-b",
+            event_at="2026-12-24T11:32:00+00:00",
+            context=_activation_context(),
+        )
+
+    assert ledger_b._loaded is True
+    assert ledger_b._last_sequence == 2
+    assert ledger_b.phase("btc-concurrent-same-position-b") == "INELIGIBLE"
+    assert [row["event_type"] for row in ledger_b.timeline()] == [
+        "ELIGIBILITY_CONFIRMED",
+        "ELIGIBILITY_REVOKED",
+    ]
+    assert [row["event_sequence"] for row in database.rows.values()] == [1, 2]
+    assert len(database.rows) == 2
 
 def test_postgres_sequence_index_fails_closed_when_legacy_history_has_duplicate_sequences():
     database = _TransactionalPostgresDatabase()
