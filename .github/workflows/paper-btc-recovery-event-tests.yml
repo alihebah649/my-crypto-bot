@@ -1,0 +1,41 @@
+name: Paper BTC Recovery Event Ledger Tests
+
+on:
+  pull_request:
+    paths:
+      - "core/paper_btc_recovery_events.py"
+      - "core/paper_risk_overlay.py"
+      - "tests/test_paper_btc_recovery_events.py"
+      - "tests/test_paper_risk_overlay.py"
+      - "tests/test_runtime_recovery_after_restart.py"
+      - ".github/workflows/paper-btc-recovery-event-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  btc-recovery-event-ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout tested ref
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          fetch-depth: 1
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
+      - name: Run BTC recovery event ledger and Paper lifecycle tests
+        run: |
+          python -m pytest -q \
+            tests/test_paper_btc_recovery_events.py \
+            tests/test_paper_risk_overlay.py \
+            tests/test_runtime_recovery_after_restart.py
