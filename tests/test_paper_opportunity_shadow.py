@@ -625,10 +625,10 @@ def test_ledger_detects_identity_conflict_instead_of_overwriting_evidence():
     assert ledger.capture_opportunity(original)["status"] == "STORED"
 
     conflicting = dict(original)
-    conflicting["score"] = 63.0
+    conflicting["price_at_observation"] = 101.5
     assert ledger.capture_opportunity(conflicting)["status"] == "IDENTITY_CONFLICT"
     assert len(store.shared.rows) == 1
-    assert store.shared.rows[0]["score"] == original["score"]
+    assert store.shared.rows[0]["price_at_observation"] == original["price_at_observation"]
 
 
 def test_ledger_rejects_cross_venue_observation_before_persistence():
