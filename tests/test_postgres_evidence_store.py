@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 
 from core.postgres_evidence_store import PostgresEvidenceStore, safe_database_error
+from core.paper_btc_recovery_events import (
+    EVIDENCE_TYPE as BTC_RECOVERY_EVIDENCE_TYPE,
+    build_btc_recovery_event,
+)
 from core import render_egress_metrics
 
 
@@ -26,6 +30,7 @@ class _FakeDatabase:
         self.upsert_queries = 0
         self.read_only_transactions = 0
         self.read_only_selects = 0
+        self.btc_sequence_unique_index_created = False
 
 
 class _FakeConnection:
@@ -50,7 +55,19 @@ class _FakeConnection:
         if normalized.startswith("CREATE TABLE"):
             self.db.schema_created = True
             return _FakeResult()
-        if normalized.startswith("CREATE UNIQUE INDEX") or normalized.startswith("CREATE INDEX"):
+        if normalized.startswith("CREATE UNIQUE INDEX"):
+            if "IDX_PAPER_BTC_RECOVERY_EVENT_SEQUENCE_UNIQUE" in normalized:
+                sequences = [
+                    int(payload["event_sequence"])
+                    for (kind, _), payload in self.db.rows.items()
+                    if kind == BTC_RECOVERY_EVIDENCE_TYPE
+                    and payload.get("event_sequence") is not None
+                ]
+                if len(sequences) != len(set(sequences)):
+                    raise RuntimeError("duplicate BTC Recovery event sequence")
+                self.db.btc_sequence_unique_index_created = True
+            return _FakeResult()
+        if normalized.startswith("CREATE INDEX"):
             return _FakeResult()
         if normalized.startswith("INSERT INTO PAPER_EVIDENCE"):
             is_upsert = "DO UPDATE" in normalized
@@ -824,3 +841,87 @@ def test_read_all_readonly_fails_closed_when_table_is_missing():
         assert db.schema_created is False
     finally:
         _FakeConnection.execute = original_execute
+
+
+def _btc_recovery_eligibility_record(position_id, sequence, event_at_ms):
+    record = build_btc_recovery_event(
+        position_id=position_id,
+        event_type="ELIGIBILITY_CONFIRMED",
+        event_at=event_at_ms,
+        context={
+            "eligible": True,
+            "pnl_percent": -1.0,
+            "swing_score": 80,
+            "rsi5m": 40,
+            "btc_crashing": False,
+            "swing_signal": "BUY",
+            "mtf_aligned_bullish": True,
+            "ema100_trend": True,
+        },
+    )
+    record["event_sequence"] = sequence
+    return record
+
+
+def test_btc_recovery_schema_creation_preflights_clean_history_before_index():
+    db = _FakeDatabase()
+    first = _btc_recovery_eligibility_record("p1", 1, 1_800_000_000_001)
+    second = _btc_recovery_eligibility_record("p2", 2, 1_800_000_000_002)
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, first["capture_id"])] = first
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, second["capture_id"])] = second
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+    assert store.read_all() == [first, second]
+    assert store.last_error is None
+    assert db.btc_sequence_unique_index_created is True
+
+
+def test_btc_recovery_schema_creation_blocks_duplicate_legacy_sequences():
+    db = _FakeDatabase()
+    first = _btc_recovery_eligibility_record("p1", 1, 1_800_000_000_001)
+    second = _btc_recovery_eligibility_record("p2", 1, 1_800_000_000_002)
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, first["capture_id"])] = first
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, second["capture_id"])] = second
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+    assert store.read_all() == []
+    assert store.last_error is not None
+    assert "BLOCKED_DUPLICATE_SEQUENCE" in store.last_error
+    assert db.btc_sequence_unique_index_created is False
+    assert len(db.rows) == 2
+
+
+def test_btc_recovery_schema_creation_blocks_legacy_sequence_gaps():
+    db = _FakeDatabase()
+    first = _btc_recovery_eligibility_record("p1", 1, 1_800_000_000_001)
+    third = _btc_recovery_eligibility_record("p2", 3, 1_800_000_000_003)
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, first["capture_id"])] = first
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, third["capture_id"])] = third
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+    assert store.read_all() == []
+    assert store.last_error is not None
+    assert "BLOCKED_HISTORY_INTEGRITY" in store.last_error
+    assert db.btc_sequence_unique_index_created is False
+    assert len(db.rows) == 2
