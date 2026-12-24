@@ -1370,12 +1370,18 @@ def compare_replay_to_actual_paper_outcomes(
         actual = actual_by_id.get(identity)
         if actual is None:
             continue
-        replay_net = _finite(replay_position.get("realized_net_pnl"))
-        replay_fees = _finite(replay_position.get("fees"))
-        actual_net = _finite(
-            actual.get("realized_net_pnl", actual.get("realized_pnl"))
+        replay_net = _finite(
+            replay_position.get("realized_net_pnl"), "replay.realized_net_pnl"
         )
-        actual_fees = _finite(actual.get("fees", actual.get("total_fees")))
+        replay_fees = _finite(replay_position.get("fees"), "replay.fees")
+        actual_net = _finite(
+            actual.get("realized_net_pnl", actual.get("realized_pnl")),
+            "actual.realized_net_pnl",
+        )
+        actual_fees = _finite(
+            actual.get("fees", actual.get("total_fees")),
+            "actual.fees",
+        )
         if None in (replay_net, replay_fees, actual_net, actual_fees):
             raise ReplayDataError(
                 f"non-finite or missing PnL/fee data for Paper position_id {identity}"
