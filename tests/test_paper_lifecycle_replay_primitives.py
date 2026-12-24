@@ -629,6 +629,7 @@ def test_historical_candidate_generator_uses_closed_bars_and_next_5m_open(monkey
             [row["close_time"] for row in candles_15m],
             [row["close_time"] for row in candles_1h],
             [row["close_time"] for row in candles_4h],
+            kwargs.get("captured_at"),
         ))
         return {
             "trade_mode": "SCALP",
@@ -692,6 +693,7 @@ def test_historical_candidate_generator_uses_closed_bars_and_next_5m_open(monkey
     assert max(seen[0][3]) < decision
     assert max(seen[0][4]) < decision
     assert max(seen[0][5]) < decision
+    assert seen[0][6] == pytest.approx(decision / 1000.0)
 
 
 def test_historical_candidate_generator_keeps_main_binance_source_isolated(monkeypatch):
