@@ -3,6 +3,8 @@ from __future__ import annotations
 from core.paper_opportunity_shadow import (
     DEFAULT_FINALIZATION_GRACE_MS,
     INTERVAL_MS,
+    OpportunityShadowLimits,
+    PaperOpportunityShadowLedger,
     build_due_forward_markouts,
     build_near_threshold_opportunity,
     build_opportunity_markout_comparison,
