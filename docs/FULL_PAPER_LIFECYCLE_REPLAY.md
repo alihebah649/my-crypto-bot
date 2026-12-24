@@ -151,3 +151,10 @@ The authorizer sees a decision-only candidate and the as-of candle view. It does
 - Hosted BTC ticker and BTC 1h receipt timestamps are mandatory on each intent. If the historical feed archive cannot supply them, hosted authorization intentionally fails closed.
 - MAIN profit-protection/BTC-recovery overlays and hosted-lab profit-protection/BTC-recovery overlays remain separate exit-profile parity work.
 - The hosted production ticker quote volume used by Part-6 is represented by the execution-time `ReplayMarketConditions.quote_volume_usdt`; historical inputs must supply genuine quote-currency turnover rather than base volume.
+
+
+## Exact comparison against actual Paper outcomes
+
+Replay intents may carry `reference_position_id` from the immutable actual Paper outcome / position record. The replay propagates this value to its open/close events and closed-position report. The helper `compare_replay_to_actual_paper_outcomes` joins only on that exact ID and compares realized net PnL, fees and exit reason.
+
+It deliberately does not guess matches using symbol, timestamp, or trade mode. Missing IDs, duplicate identities and missing/non-finite accounting fields are rejected or reported as unmatched. This makes the comparison suitable for a later historical audit against MAIN, BYBIT and OKX archives without accidentally pairing unrelated trades.
