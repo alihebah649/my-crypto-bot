@@ -21,8 +21,13 @@ def _open_position(symbol: str = "BTCUSDT") -> Position:
     )
 
 
-def _closed_candles(values: list[float], *, latest_age_seconds: float = 30.0):
-    now_ms = time.time() * 1000.0
+def _closed_candles(
+    values: list[float],
+    *,
+    latest_age_seconds: float = 30.0,
+    now_ms: float | None = None,
+):
+    now_ms = time.time() * 1000.0 if now_ms is None else float(now_ms)
     latest_close = int(now_ms - latest_age_seconds * 1000.0)
     interval_ms = 300_000
     rows = []
@@ -63,15 +68,18 @@ def test_ignores_forming_candles_when_calculating_correlation():
     repository = PositionRepository()
     repository.add(_open_position())
     base = [100.0 + index + (index % 5) * 0.25 for index in range(70)]
+    shared_now_ms = time.time() * 1000.0
     active = {
-        "open_time": int(time.time() * 1000.0),
-        "close_time": int(time.time() * 1000.0) + 300_000,
+        "open_time": int(shared_now_ms),
+        "close_time": int(shared_now_ms) + 300_000,
         "close": 9999.0,
         "is_closed": False,
     }
     histories = {
-        "ETHUSDT": _closed_candles(base) + [active],
-        "BTCUSDT": _closed_candles([value * 1.7 for value in base]) + [active],
+        "ETHUSDT": _closed_candles(base, now_ms=shared_now_ms) + [active],
+        "BTCUSDT": _closed_candles(
+            [value * 1.7 for value in base], now_ms=shared_now_ms
+        ) + [active],
     }
     provider = KlineCorrelationProvider(
         repository=repository,
