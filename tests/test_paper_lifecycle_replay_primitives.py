@@ -10,6 +10,7 @@ from engine.paper_lifecycle_replay import (
     ReplayClock,
     ReplayDataError,
     ReplayExecutionModel,
+    compare_replay_to_actual_paper_outcomes,
     resolve_long_exit,
 )
 
@@ -448,3 +449,89 @@ def test_full_replay_applies_active_paper_profit_protection_before_part8_exit():
     assert archived.exit_metadata["paper_profit_protection"] is True
     assert archived.exit_metadata["paper_profit_protection_detail"]["triggered"] is True
     assert archived.realized_pnl > 0
+
+
+def test_replay_actual_outcome_comparison_uses_only_explicit_paper_position_ids():
+    replay_report = {
+        "positions": [
+            {
+                "position_id": "REPLAY-1",
+                "reference_position_id": "PAPER-101",
+                "symbol": "BTCUSDT",
+                "trade_mode": "SCALP",
+                "status": "CLOSED",
+                "realized_net_pnl": -1.25,
+                "fees": 0.20,
+                "exit_reason": "STOP_LOSS",
+            },
+            {
+                "position_id": "REPLAY-2",
+                "reference_position_id": None,
+                "symbol": "ETHUSDT",
+                "trade_mode": "SWING",
+                "status": "CLOSED",
+                "realized_net_pnl": 2.0,
+                "fees": 0.10,
+            },
+        ]
+    }
+    actual = [
+        {
+            "position_id": "PAPER-101",
+            "symbol": "BTCUSDT",
+            "trade_mode": "SCALP",
+            "realized_pnl": -1.10,
+            "total_fees": 0.18,
+            "close_reason": "STOP_LOSS",
+        },
+        {
+            "position_id": "PAPER-202",
+            "symbol": "ETHUSDT",
+            "realized_pnl": 2.50,
+            "total_fees": 0.12,
+        },
+    ]
+
+    comparison = compare_replay_to_actual_paper_outcomes(replay_report, actual)
+
+    assert comparison["match_key"] == "EXPLICIT_PAPER_POSITION_ID"
+    assert comparison["matched_count"] == 1
+    assert comparison["replay_closed_without_reference_count"] == 1
+    assert comparison["unmatched_actual_position_ids"] == ["PAPER-202"]
+    assert comparison["matched_net_pnl_delta"] == pytest.approx(-0.15)
+    assert comparison["matched_fee_delta"] == pytest.approx(0.02)
+    assert comparison["matches"][0]["position_id"] == "PAPER-101"
+
+
+def test_replay_actual_outcome_comparison_rejects_duplicate_or_missing_ids():
+    with pytest.raises(ReplayDataError, match="no explicit position_id"):
+        compare_replay_to_actual_paper_outcomes(
+            {"positions": []},
+            [{"realized_pnl": 1.0, "total_fees": 0.1}],
+        )
+
+    with pytest.raises(ReplayDataError, match="duplicate actual Paper position_id"):
+        compare_replay_to_actual_paper_outcomes(
+            {"positions": []},
+            [
+                {"position_id": "PAPER-1", "realized_pnl": 1.0, "total_fees": 0.1},
+                {"position_id": "PAPER-1", "realized_pnl": 1.0, "total_fees": 0.1},
+            ],
+        )
+
+
+def test_replay_intent_accepts_and_normalizes_an_explicit_actual_position_reference():
+    intent = _lifecycle_intent()
+    linked = ReplayEntryIntent(
+        decision_time_ms=intent.decision_time_ms,
+        execution_time_ms=intent.execution_time_ms,
+        symbol=intent.symbol,
+        trade_mode=intent.trade_mode,
+        score=intent.score,
+        stop_loss=intent.stop_loss,
+        decision_snapshot_captured_at_ms=intent.decision_snapshot_captured_at_ms,
+        market=intent.market,
+        strategy_snapshot=intent.strategy_snapshot,
+        reference_position_id=" PAPER-101 ",
+    )
+    assert linked.reference_position_id == "PAPER-101"
