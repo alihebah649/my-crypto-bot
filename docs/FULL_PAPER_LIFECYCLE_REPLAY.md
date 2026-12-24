@@ -80,7 +80,7 @@ This is a research tool, not a new production trading path. It must not write to
 
 - Constructs the actual `ShadowTradeManagerRuntime` with the concrete `PaperExecutionAdapter`, in-memory `PositionRepository`, real Part-6 `CoreRiskGateway`, existing exit policy/controller/watchdog and venue-local `KlineCorrelationProvider`.
 - Explicitly disables durable state/history-store initialization. No DB connection or writes are performed.
-- It accepts an entry candidate only after an external profile adapter has approved it. Part-6 sizing/approval and the actual Trade Manager open/close lifecycle then run unchanged.
+- It is a low-level, pre-approved-candidate harness used to test Part-6 sizing and the real exit watchdog independently. The CLI orchestration currently uses the higher-level `PaperLifecycleReplay` class in `engine/paper_lifecycle_replay.py`; the two harnesses are separate test surfaces, not chained together.
 - It separates the reference price used by risk from the adverse modeled fill price used by the Paper adapter, so fee/PnL accounting is performed by the actual runtime on the modeled fill.
 - It applies SELL spread/slippage only at the replay gateway boundary. It does not patch the production adapter or runtime code.
 - It requires synchronized bars for every active symbol before evaluating a batch; this prevents another position from being checked against a stale prior-bar mark.
@@ -90,7 +90,7 @@ This is a research tool, not a new production trading path. It must not write to
 
 Separate MAIN and hosted profile adapters now exist in `engine/paper_replay_authorizers.py`. They recompute the existing dual-mode strategy on closed, time-restricted historical candles and apply their distinct source, lane, freshness, cooldown, BTC guard, Entry v2, economics and Brain checks without importing side-effectful service entrypoints.
 
-This is still not full production parity. MAIN's multi-symbol cache-staleness / execution-alignment reference timeline, the universe-wide market-breadth snapshot used by Brain, and hosted BTC WebSocket receipt evidence must be supplied as timestamped historical inputs. Missing proof fails closed. Before judging strategy quality, known Paper fixtures must still reproduce entry dispositions, risk sizing, fees, exit reasons and net PnL within declared fill assumptions.
+This is still not full production parity. MAIN's per-symbol ticker-cache receipt timeline and the complete execution-alignment reference, the timestamped universe-wide market-breadth snapshot used by Brain, and hosted BTC / ticker / kline WebSocket receipt evidence must be supplied as historical inputs. Missing proof fails closed. Before judging strategy quality, known Paper fixtures must still reproduce entry dispositions, risk sizing, fees, exit reasons and net PnL within declared fill assumptions.
 
 ## Validation gates before strategy conclusions
 
@@ -180,3 +180,28 @@ Historical input archive needed for a useful run:
 5. A separate next-5m-open execution quote context (at minimum quote turnover, spread and ATR) and optional exact actual Paper position ID for reconciliation.
 
 The runner remains offline and memory-only. One runner and one input set per venue; never mix MAIN, BYBIT or OKX account state or candle feeds.
+
+## Offline input bundle and CLI
+
+Run the integrated candidate-scan-to-Paper lifecycle path with:
+
+```bash
+python scripts/run_paper_lifecycle_replay.py --input replay_bundle.json --output replay_report.json
+```
+
+The accepted JSON contract is documented in `schemas/paper_lifecycle_replay_bundle.v1.schema.json`. It has separate collections for the two different market-clock boundaries:
+
+- `market_history`: complete, venue-local OHLCV series by symbol and timeframe. Do not combine MAIN/Binance candles with BYBIT or OKX venue histories. Include BTCUSDT 1h candles for the BTC crash guard.
+- `decision_snapshots`: the ticker quote captured at each actual scan decision (price, bid, ask, quote-currency volume, spread, data source and capture timestamp). MAIN additionally needs an eligible Binance execution-reference alignment record. Hosted candidates additionally need ticker, 5m/15m/1h/4h and BTC ticker / BTC 1h receipt timestamps.
+- `market_breadth_snapshot`: one complete timestamped MTF record for every expected symbol, including BTCUSDT, with each symbol's own capture timestamp and source. It must describe one aligned scan cycle, not a mixture of old scores.
+- `execution_market_conditions`: market context at the next 5m bar OPEN, used for Part-6 entry approval and modeled BUY fills.
+- `bar_market_conditions`: market context at each 5m bar CLOSE while a position is open, used for Trade Manager mark/exit evaluation. It is separate from entry-open context.
+- `actual_paper_outcomes`: optional original outcome rows carrying the exact `position_id`; comparison never infers a match by symbol or nearby time.
+
+The runner reports `market_context_carry_forward_count` and `replay_data_warnings`. Any carried-forward bar context means the exit path did not have exact point-in-time market inputs; that run is not eligible for performance conclusions. Likewise, open positions at the end of the sample and ambiguous OHLC exits are reported rather than silently converted into closed outcomes.
+
+### Existing archive sufficiency
+
+The current Entry v2 capture format persists the scenario and only a short closed-candle window (8 bars per timeframe). It does not persist the full 100-bar 15m / decision-history needed to recompute the strategy score, the full-universe breadth snapshot, or all ticker / feed-receipt fields required by this replay contract. Therefore the existing Neon `ENTRY_V2_CAPTURE` rows and actual Paper outcomes are valuable for retrospective descriptive analysis and exact outcome joins, but they are not, by themselves, sufficient to reconstruct a full historical production decision. Do not fill those gaps with guessed prices, reconstructed current feeds, or time-proximity joins.
+
+The CLI is offline-only: it reads the supplied local JSON bundle and writes a local report. It does not query Neon, Render, Railway, exchange endpoints, or any Paper account.
