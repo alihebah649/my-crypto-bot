@@ -579,6 +579,11 @@ def test_selected_cohort_reports_present_absent_statistics_and_venue_splits():
     assert stats["absent_decisive_n"] == 1
     assert stats["absent_losses"] == 1
     assert stats["fisher_exact_two_sided_p_exploratory"] is not None
+    assert stats["present_mean_net_pnl_per_position"] == 0.5
+    assert stats["present_median_net_pnl_per_position"] == 0.5
+    assert stats["absent_mean_net_pnl_per_position"] == -0.2
+    assert stats["absent_median_net_pnl_per_position"] == -0.2
+    assert stats["mean_net_pnl_difference_present_minus_absent"] == 0.7
     assert set(scalp["representative_sample_breakdown_by_venue"]) == {"MAIN", "BYBIT", "OKX"}
     assert "comparison" in scalp["representative_sample_breakdown_by_venue"]["MAIN"]
 
