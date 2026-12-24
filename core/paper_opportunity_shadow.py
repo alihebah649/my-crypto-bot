@@ -12,6 +12,7 @@ trades.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from statistics import mean, median
 import hashlib
 import json
 import math
@@ -445,6 +446,169 @@ def build_due_forward_markouts(
     return output
 
 
+def build_opportunity_markout_comparison(markouts: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compare selected vs non-selected markouts without pooling venues or symbols.
+
+    Duplicate records with identical metrics are counted once. If the same
+    source observation/horizon has conflicting completed metrics, that cohort
+    cell is marked conflicted and the conflicting source is excluded rather
+    than selecting one result silently.
+    """
+    allowed_selection = {
+        "SELECTED_BY_LEGACY_SIGNAL",
+        "NOT_SELECTED_BY_LEGACY_SIGNAL",
+    }
+    unique: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    conflicted: set[tuple[str, str, str, str, str]] = set()
+    duplicate_identical = 0
+    invalid_rows = 0
+
+    metric_keys = (
+        "status",
+        "forward_return_percent_after_estimated_fees",
+        "max_favorable_excursion_percent",
+        "max_adverse_excursion_percent",
+        "bars_observed",
+    )
+
+    for raw in markouts:
+        if not isinstance(raw, Mapping):
+            invalid_rows += 1
+            continue
+        venue = str(raw.get("venue") or "").upper()
+        symbol = str(raw.get("symbol") or "").upper()
+        mode = str(raw.get("trade_mode") or "").upper()
+        horizon = str(raw.get("horizon") or "").upper()
+        selection = str(raw.get("selection_status") or "").upper()
+        source_id = str(raw.get("source_capture_id") or "").strip()
+        if (
+            venue not in VALID_VENUES
+            or not symbol
+            or mode not in HORIZONS_BY_MODE
+            or selection not in allowed_selection
+            or not source_id
+            or not horizon
+        ):
+            invalid_rows += 1
+            continue
+        key = (venue, symbol, mode, horizon, source_id)
+        if key in conflicted:
+            continue
+        existing = unique.get(key)
+        if existing is None:
+            unique[key] = dict(raw)
+            continue
+        same = all(existing.get(metric) == raw.get(metric) for metric in metric_keys)
+        if same:
+            duplicate_identical += 1
+        else:
+            unique.pop(key, None)
+            conflicted.add(key)
+
+    cells: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for key, record in unique.items():
+        venue, symbol, mode, horizon, _source_id = key
+        cell_key = (venue, symbol, mode, horizon)
+        cell = cells.setdefault(cell_key, {
+            "SELECTED_BY_LEGACY_SIGNAL": {"complete": [], "data_gap": 0, "data_quality_error": 0},
+            "NOT_SELECTED_BY_LEGACY_SIGNAL": {"complete": [], "data_gap": 0, "data_quality_error": 0},
+            "conflicting_source_observations": 0,
+        })
+        status = str(record.get("status") or "").upper()
+        selection = str(record.get("selection_status") or "").upper()
+        if status == "COMPLETE":
+            value = _number(record.get("forward_return_percent_after_estimated_fees"))
+            mfe = _number(record.get("max_favorable_excursion_percent"))
+            mae = _number(record.get("max_adverse_excursion_percent"))
+            if value is None or mfe is None or mae is None:
+                cell[selection]["data_quality_error"] += 1
+                continue
+            cell[selection]["complete"].append({
+                "return_after_estimated_fees": value,
+                "mfe": mfe,
+                "mae": mae,
+            })
+        elif status == "DATA_GAP":
+            cell[selection]["data_gap"] += 1
+        elif status == "DATA_QUALITY_ERROR":
+            cell[selection]["data_quality_error"] += 1
+        else:
+            invalid_rows += 1
+
+    for key in conflicted:
+        cell_key = key[:4]
+        cell = cells.setdefault(cell_key, {
+            "SELECTED_BY_LEGACY_SIGNAL": {"complete": [], "data_gap": 0, "data_quality_error": 0},
+            "NOT_SELECTED_BY_LEGACY_SIGNAL": {"complete": [], "data_gap": 0, "data_quality_error": 0},
+            "conflicting_source_observations": 0,
+        })
+        cell["conflicting_source_observations"] += 1
+
+    comparisons = []
+    for key, cell in sorted(cells.items()):
+        venue, symbol, mode, horizon = key
+
+        def summarize(selection: str) -> dict[str, Any]:
+            group = cell[selection]
+            rows = group["complete"]
+            values = [row["return_after_estimated_fees"] for row in rows]
+            wins = sum(value > 0.0 for value in values)
+            losses = sum(value < 0.0 for value in values)
+            flats = len(values) - wins - losses
+            return {
+                "complete_n": len(values),
+                "wins": wins,
+                "losses": losses,
+                "flats": flats,
+                "win_rate_pct": round(100.0 * wins / len(values), 4) if values else None,
+                "mean_forward_return_after_estimated_fees_pct": (
+                    round(mean(values), 8) if values else None
+                ),
+                "median_forward_return_after_estimated_fees_pct": (
+                    round(median(values), 8) if values else None
+                ),
+                "mean_mfe_pct": round(mean(row["mfe"] for row in rows), 8) if rows else None,
+                "mean_mae_pct": round(mean(row["mae"] for row in rows), 8) if rows else None,
+                "data_gap_n": group["data_gap"],
+                "data_quality_error_n": group["data_quality_error"],
+            }
+
+        selected = summarize("SELECTED_BY_LEGACY_SIGNAL")
+        not_selected = summarize("NOT_SELECTED_BY_LEGACY_SIGNAL")
+        selected_mean = selected["mean_forward_return_after_estimated_fees_pct"]
+        not_selected_mean = not_selected["mean_forward_return_after_estimated_fees_pct"]
+        comparisons.append({
+            "venue": venue,
+            "symbol": symbol,
+            "trade_mode": mode,
+            "horizon": horizon,
+            "selected": selected,
+            "not_selected": not_selected,
+            "mean_return_difference_selected_minus_not_selected_pct": (
+                round(selected_mean - not_selected_mean, 8)
+                if selected_mean is not None and not_selected_mean is not None
+                else None
+            ),
+            "conflicting_source_observations": cell["conflicting_source_observations"],
+        })
+
+    return {
+        "schema_version": 1,
+        "mode": "RESEARCH_ONLY_PRICE_PATH_COMPARISON",
+        "groups": comparisons,
+        "duplicate_identical_rows_ignored": duplicate_identical,
+        "conflicting_source_observations_excluded": len(conflicted),
+        "invalid_rows_ignored": invalid_rows,
+        "interpretation": (
+            "Descriptive forward price-path comparison only. Groups are isolated by venue, "
+            "symbol, trade mode and horizon. No trades, fills, execution, stops, targets or "
+            "executable PnL are simulated. The fee adjustment is an estimate and excludes "
+            "spread and slippage. Adjacent observations may be dependent; no causal claim "
+            "or production approval follows from this report."
+        ),
+    }
+
+
 __all__ = [
     "DEFAULT_FINALIZATION_GRACE_MS",
     "DEFAULT_FEE_RATE_PER_SIDE",
@@ -456,4 +620,5 @@ __all__ = [
     "SWING_THRESHOLD",
     "build_due_forward_markouts",
     "build_near_threshold_opportunity",
+    "build_opportunity_markout_comparison",
 ]
