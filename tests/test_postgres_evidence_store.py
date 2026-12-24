@@ -39,7 +39,7 @@ class _FakeConnection:
         if normalized.startswith("CREATE TABLE"):
             self.db.schema_created = True
             return _FakeResult()
-        if normalized.startswith("CREATE INDEX"):
+        if normalized.startswith("CREATE UNIQUE INDEX") or normalized.startswith("CREATE INDEX"):
             return _FakeResult()
         if normalized.startswith("INSERT INTO PAPER_EVIDENCE"):
             is_upsert = "DO UPDATE" in normalized
