@@ -1409,10 +1409,8 @@ def test_two_stale_postgres_ledgers_resequence_valid_transition_after_concurrent
 def test_same_position_stale_eligibility_revocation_is_rejected_after_overlay_activation_wins():
     database = _TransactionalPostgresDatabase()
     store_a, ledger_a = _postgres_backed_btc_recovery_ledger(database)
-    store_b, ledger_b = _postgres_backed_btc_recovery_ledger(database)
 
     assert ledger_a.timeline() == []
-    assert ledger_b.timeline() == []
     confirmed = ledger_a.record_eligibility(
         position_id="btc-concurrent-same-position-a",
         eligible=True,
@@ -1421,7 +1419,9 @@ def test_same_position_stale_eligibility_revocation_is_rejected_after_overlay_ac
     )
     assert confirmed["event"]["event_sequence"] == 1
 
-    # Prime the competing writer with the same ELIGIBLE phase.
+    # Create the second independent writer from the same persisted ELIGIBLE
+    # history; it becomes stale only after the first writer activates overlay.
+    store_b, ledger_b = _postgres_backed_btc_recovery_ledger(database)
     assert [row["event_sequence"] for row in ledger_b.timeline()] == [1]
     assert ledger_b.phase("btc-concurrent-same-position-a") == "ELIGIBLE"
 
@@ -1457,10 +1457,8 @@ def test_same_position_stale_eligibility_revocation_is_rejected_after_overlay_ac
 def test_same_position_stale_overlay_activation_is_rejected_after_eligibility_revocation_wins():
     database = _TransactionalPostgresDatabase()
     store_a, ledger_a = _postgres_backed_btc_recovery_ledger(database)
-    store_b, ledger_b = _postgres_backed_btc_recovery_ledger(database)
 
     assert ledger_a.timeline() == []
-    assert ledger_b.timeline() == []
     confirmed = ledger_a.record_eligibility(
         position_id="btc-concurrent-same-position-b",
         eligible=True,
@@ -1469,7 +1467,8 @@ def test_same_position_stale_overlay_activation_is_rejected_after_eligibility_re
     )
     assert confirmed["event"]["event_sequence"] == 1
 
-    # Both writers restore the same ELIGIBLE phase before racing.
+    # Both writers start from the same persisted ELIGIBLE phase.
+    store_b, ledger_b = _postgres_backed_btc_recovery_ledger(database)
     assert ledger_b.phase("btc-concurrent-same-position-b") == "ELIGIBLE"
 
     revoked = ledger_a.record_eligibility(
