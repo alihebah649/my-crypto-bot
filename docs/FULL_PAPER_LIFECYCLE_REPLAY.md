@@ -112,7 +112,7 @@ The next implementation slice now includes `PaperLifecycleReplay`, which compose
 Its boundary is deliberately explicit:
 
 - One runner represents one portfolio only: MAIN, BINANCE, BYBIT or OKX. Create separate runner instances and separate inputs for each venue.
-- Strategy / Brain / Entry-v2 authorization is supplied by a required callback. That callback receives a time-restricted `HistoricalCandleView`, not the unfiltered candle book. A missing, failing or negative authorization blocks the entry.
+- Strategy / Brain / Entry-v2 authorization is supplied by a required callback. That callback receives a decision-only `ReplayAuthorizationCandidate` plus a time-restricted `HistoricalCandleView`, not the unfiltered candle book. It cannot read execution-time spread/quote fields from the entry intent. The decision snapshot must carry a capture timestamp no later than the candidate decision time. A missing, failing or negative authorization blocks the entry.
 - The runner enforces the fixed SCALP=65 and SWING=80 minimum scores, then lets the real Part-6 risk gate make its decision. Missing quote-volume data is not substituted with base volume; Part-6 can reject it.
 - Entries execute at the next requested 5m bar open. BUY fill price includes the configured half-spread and adverse slippage; the real Paper adapter charges the actual fee and owns the asset balance.
 - Every bar close updates the live Trade Manager position. Existing hard stops are resolved before same-bar high-water changes; gap-through-stop exits use the bar open, with adverse spread/slippage applied. The real controller and Paper adapter execute the close, and their position / fee / net-PnL accounting is reported.
