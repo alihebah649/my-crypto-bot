@@ -120,6 +120,8 @@ def test_real_trade_manager_paper_open_and_stop_close_use_replay_fills():
 
         fills = harness.fill_records
         assert [fill.side for fill in fills] == ["BUY", "SELL"]
+        assert all(fill.venue == "MAIN" for fill in fills)
+        assert all(fill.trade_mode == "SCALP" for fill in fills)
         exit_fill = fills[-1]
         expected_exit = model.fill(
             side="SELL",
@@ -141,11 +143,18 @@ def test_real_trade_manager_paper_open_and_stop_close_use_replay_fills():
         # The full synchronous Paper close retains the original quantity.
         assert result.realized_pnl == pytest.approx(expected_net)
         snapshot = harness.snapshot()
+        assert snapshot["venue"] == "MAIN"
         assert snapshot["paper_only"] is True
         assert snapshot["live_enabled"] is False
+        assert snapshot["entry_attempts_after_external_approval"] == 1
+        assert snapshot["entry_filled"] == 1
+        assert snapshot["entry_rejected_by_trade_manager"] == 0
         assert snapshot["open_positions"] == 0
         assert snapshot["closed_positions"] == 1
         assert snapshot["fees"] == pytest.approx(result.total_fees)
+        assert snapshot["by_trade_mode"]["SCALP"]["closed_positions"] == 1
+        assert snapshot["by_trade_mode"]["SWING"]["closed_positions"] == 0
+        assert snapshot["by_trade_mode"]["SCALP"]["net_pnl_after_fees"] == pytest.approx(result.realized_pnl)
         harness.shutdown()
 
 
