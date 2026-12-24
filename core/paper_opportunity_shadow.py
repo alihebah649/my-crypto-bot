@@ -1033,18 +1033,6 @@ class PaperOpportunityShadowLedger:
         ):
             return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_IDENTITY_OR_VENUE_INVALID"}
 
-        try:
-            records = self._load_observations()
-        except Exception:
-            return {"status": "STORE_ERROR", "reason": "OBSERVATION_STORE_READ_FAILED"}
-
-        existing = self._record_map(records).get(identity)
-        if existing is not None:
-            return {
-                "status": "DUPLICATE" if existing == prepared else "IDENTITY_CONFLICT",
-                "capture_id": identity,
-            }
-
         if not self._valid_observation(prepared, self.venue):
             return {"status": "REJECTED_INVALID", "reason": "OBSERVATION_PAYLOAD_INVALID"}
 
@@ -1056,6 +1044,18 @@ class PaperOpportunityShadowLedger:
                     "capture_id": identity,
                     "sampling": sample_decision,
                 }
+
+        try:
+            records = self._load_observations()
+        except Exception:
+            return {"status": "STORE_ERROR", "reason": "OBSERVATION_STORE_READ_FAILED"}
+
+        existing = self._record_map(records).get(identity)
+        if existing is not None:
+            return {
+                "status": "DUPLICATE" if existing == prepared else "IDENTITY_CONFLICT",
+                "capture_id": identity,
+            }
 
         observed_day = self._utc_day(prepared.get("observed_at_ms"))
         if observed_day is None:
