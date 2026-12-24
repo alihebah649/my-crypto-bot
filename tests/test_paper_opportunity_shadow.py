@@ -503,3 +503,292 @@ def test_comparison_excludes_source_id_reused_across_selection_states():
     assert group["not_selected"]["complete_n"] == 0
     assert group["conflicting_source_observations"] == 1
 
+class _SharedFakeEvidenceState:
+    def __init__(self):
+        self.rows = []
+
+
+class _RestartableFakeEvidenceStore:
+    """Small persistent-state fake shared by fresh ledger/store instances."""
+
+    def __init__(self, shared=None):
+        self.shared = shared or _SharedFakeEvidenceState()
+        self.last_error = None
+        self.read_calls = 0
+        self.append_calls = 0
+
+    def read_all(self):
+        self.read_calls += 1
+        self.last_error = None
+        return [dict(row) for row in self.shared.rows]
+
+    def append(self, record):
+        self.append_calls += 1
+        identity = str(record.get("capture_id") or "")
+        for existing in self.shared.rows:
+            if existing.get("capture_id") == identity:
+                self.last_error = None
+                return False
+        self.shared.rows.append(dict(record))
+        self.last_error = None
+        return True
+
+    def get_by_identity(self, identity):
+        for record in self.shared.rows:
+            if record.get("capture_id") == identity:
+                self.last_error = None
+                return dict(record)
+        self.last_error = None
+        return None
+
+
+def _ledger(venue="MAIN", *, observations=None, markouts=None, limits=None):
+    limits = limits or OpportunityShadowLimits(
+        max_observations_per_utc_day=2,
+        max_markouts_per_utc_day=6,
+        max_observation_records=14,
+        max_markout_records=42,
+    )
+    return PaperOpportunityShadowLedger(
+        venue=venue,
+        observation_store=observations or _RestartableFakeEvidenceStore(),
+        markout_store=markouts or _RestartableFakeEvidenceStore(),
+        limits=limits,
+    )
+
+
+def _opportunity_at(
+    *,
+    venue="MAIN",
+    open_time=BASE,
+    signal="HOLD",
+    score=60.0,
+):
+    candle = _closed_candle(open_time, high=101.0, low=99.0, close=100.0)
+    return build_near_threshold_opportunity(
+        venue=venue,
+        symbol="BTCUSDT",
+        trade_mode="SCALP",
+        signal=signal,
+        score=score,
+        price=100.0,
+        atr=1.0,
+        captured_at=open_time + INTERVAL_MS + 1_000,
+        decision_5m_candle=candle,
+    )
+
+
+def test_limits_require_explicit_positive_quotas_and_preserve_retention_headroom():
+    import pytest
+
+    with pytest.raises(ValueError):
+        OpportunityShadowLimits(0, 3, 10, 30)
+    with pytest.raises(ValueError):
+        OpportunityShadowLimits(2, 5, 14, 42)
+    with pytest.raises(ValueError):
+        OpportunityShadowLimits(2, 6, 14, 41)
+
+
+def test_ledger_enforces_per_venue_daily_quota_and_idempotent_capture():
+    observation_store = _RestartableFakeEvidenceStore()
+    markout_store = _RestartableFakeEvidenceStore()
+    limits = OpportunityShadowLimits(2, 6, 14, 42)
+    ledger = _ledger(
+        observations=observation_store,
+        markouts=markout_store,
+        limits=limits,
+    )
+
+    first = _opportunity_at(open_time=BASE)
+    second = _opportunity_at(open_time=BASE + INTERVAL_MS)
+    third = _opportunity_at(open_time=BASE + 2 * INTERVAL_MS)
+
+    assert ledger.capture_opportunity(first)["status"] == "STORED"
+    assert ledger.capture_opportunity(first)["status"] == "DUPLICATE"
+    assert ledger.capture_opportunity(second)["status"] == "STORED"
+    limited = ledger.capture_opportunity(third)
+    assert limited["status"] == "DAILY_QUOTA_REACHED"
+    assert limited["used"] == 2
+    assert len(observation_store.shared.rows) == 2
+
+
+def test_ledger_detects_identity_conflict_instead_of_overwriting_evidence():
+    store = _RestartableFakeEvidenceStore()
+    ledger = _ledger(observations=store)
+    original = _opportunity_at()
+    assert ledger.capture_opportunity(original)["status"] == "STORED"
+
+    conflicting = dict(original)
+    conflicting["score"] = 63.0
+    assert ledger.capture_opportunity(conflicting)["status"] == "IDENTITY_CONFLICT"
+    assert len(store.shared.rows) == 1
+    assert store.shared.rows[0]["score"] == original["score"]
+
+
+def test_ledger_rejects_cross_venue_observation_before_persistence():
+    bybit_store = _RestartableFakeEvidenceStore()
+    ledger = _ledger(venue="BYBIT", observations=bybit_store)
+    main_record = _opportunity_at(venue="MAIN")
+    outcome = ledger.capture_opportunity(main_record)
+    assert outcome["status"] == "REJECTED_INVALID"
+    assert len(bybit_store.shared.rows) == 0
+
+
+def test_ledger_isolates_venue_evidence_types_without_opening_database_connection():
+    from core.paper_opportunity_shadow import create_postgres_opportunity_stores
+
+    calls = []
+
+    def connect_factory(database_url):
+        calls.append(database_url)
+        raise AssertionError("store factory must not connect until first operation")
+
+    limits = OpportunityShadowLimits(2, 6, 14, 42)
+    bybit_observations, bybit_markouts = create_postgres_opportunity_stores(
+        "postgresql://example.invalid/db",
+        venue="BYBIT",
+        limits=limits,
+        connect_factory=connect_factory,
+    )
+    okx_observations, okx_markouts = create_postgres_opportunity_stores(
+        "postgresql://example.invalid/db",
+        venue="OKX",
+        limits=limits,
+        connect_factory=connect_factory,
+    )
+    assert bybit_observations.evidence_type == "PAPER_OPPORTUNITY_OBSERVATION_BYBIT"
+    assert bybit_markouts.evidence_type == "PAPER_OPPORTUNITY_MARKOUT_BYBIT"
+    assert okx_observations.evidence_type == "PAPER_OPPORTUNITY_OBSERVATION_OKX"
+    assert okx_markouts.evidence_type == "PAPER_OPPORTUNITY_MARKOUT_OKX"
+    assert calls == []
+    for store in (bybit_observations, bybit_markouts, okx_observations, okx_markouts):
+        store.close()
+
+
+def test_markout_resume_survives_new_ledger_instance_and_never_duplicates_completed_horizons():
+    observation_store = _RestartableFakeEvidenceStore()
+    markout_store = _RestartableFakeEvidenceStore()
+    limits = OpportunityShadowLimits(2, 6, 14, 42)
+
+    initial_ledger = _ledger(
+        observations=observation_store,
+        markouts=markout_store,
+        limits=limits,
+    )
+    opportunity = _opportunity_at()
+    assert initial_ledger.capture_opportunity(opportunity)["status"] == "STORED"
+
+    first_bar = _closed_candle(BASE + INTERVAL_MS, high=101.0, low=99.0, close=100.5)
+
+    def provider_first(venue, symbol, start_ms, end_ms):
+        assert venue == "MAIN"
+        assert symbol == "BTCUSDT"
+        assert start_ms == BASE + INTERVAL_MS
+        assert end_ms == BASE + 2 * INTERVAL_MS
+        return [first_bar]
+
+    first = initial_ledger.resume_due_markouts(
+        provider_first,
+        as_of_ms=BASE + 2 * INTERVAL_MS,
+    )
+    assert first["markouts_stored"] == 1
+    assert [row["horizon"] for row in markout_store.shared.rows] == ["5M"]
+
+    # A fresh object models a process restart; it must reload both evidence stores.
+    restarted_ledger = _ledger(
+        observations=observation_store,
+        markouts=markout_store,
+        limits=limits,
+    )
+    next_bars = [
+        _closed_candle(BASE + index * INTERVAL_MS, high=101.0, low=99.0, close=100.2 + index / 10)
+        for index in (1, 2, 3)
+    ]
+
+    def provider_after_restart(venue, symbol, start_ms, end_ms):
+        assert start_ms == BASE + INTERVAL_MS
+        assert end_ms == BASE + 4 * INTERVAL_MS
+        return next_bars
+
+    resumed = restarted_ledger.resume_due_markouts(
+        provider_after_restart,
+        as_of_ms=BASE + 4 * INTERVAL_MS,
+    )
+    assert resumed["markouts_stored"] == 1
+    assert {row["horizon"] for row in markout_store.shared.rows} == {"5M", "15M"}
+
+    repeated_ledger = _ledger(
+        observations=observation_store,
+        markouts=markout_store,
+        limits=limits,
+    )
+    repeated = repeated_ledger.resume_due_markouts(
+        provider_after_restart,
+        as_of_ms=BASE + 4 * INTERVAL_MS,
+    )
+    assert repeated["markouts_stored"] == 0
+    assert len(markout_store.shared.rows) == 2
+
+
+def test_incomplete_horizon_is_not_finalized_until_grace_then_resumes_as_data_gap():
+    observations = _RestartableFakeEvidenceStore()
+    markouts = _RestartableFakeEvidenceStore()
+    limits = OpportunityShadowLimits(2, 6, 14, 42)
+    ledger = _ledger(observations=observations, markouts=markouts, limits=limits)
+    opportunity = _opportunity_at()
+    ledger.capture_opportunity(opportunity)
+
+    incomplete = [
+        _closed_candle(BASE + INTERVAL_MS, high=101.0, low=99.0, close=100.4),
+        _closed_candle(BASE + 3 * INTERVAL_MS, high=102.0, low=99.0, close=100.8),
+    ]
+
+    def provider(venue, symbol, start_ms, end_ms):
+        return incomplete
+
+    before_grace = ledger.resume_due_markouts(
+        provider,
+        as_of_ms=BASE + 4 * INTERVAL_MS,
+    )
+    assert before_grace["markouts_stored"] == 1
+    assert [row["horizon"] for row in markouts.shared.rows] == ["5M"]
+
+    restarted = _ledger(observations=observations, markouts=markouts, limits=limits)
+    after_grace = restarted.resume_due_markouts(
+        provider,
+        as_of_ms=BASE + 4 * INTERVAL_MS + DEFAULT_FINALIZATION_GRACE_MS,
+    )
+    assert after_grace["markouts_stored"] == 1
+    fifteen = next(row for row in markouts.shared.rows if row["horizon"] == "15M")
+    assert fifteen["status"] == "DATA_GAP"
+    assert fifteen["data_gap_detected"] is True
+
+
+def test_markout_daily_quota_is_independent_for_each_venue():
+    limits = OpportunityShadowLimits(1, 3, 7, 21)
+    bybit = _ledger(venue="BYBIT", limits=limits)
+    okx = _ledger(venue="OKX", limits=limits)
+    bybit_record = _opportunity_at(venue="BYBIT")
+    okx_record = _opportunity_at(venue="OKX")
+    assert bybit.capture_opportunity(bybit_record)["status"] == "STORED"
+    assert okx.capture_opportunity(okx_record)["status"] == "STORED"
+
+    candles = [
+        _closed_candle(BASE + INTERVAL_MS, high=101.0, low=99.0, close=100.2),
+        _closed_candle(BASE + 2 * INTERVAL_MS, high=101.0, low=99.0, close=100.3),
+        _closed_candle(BASE + 3 * INTERVAL_MS, high=101.0, low=99.0, close=100.4),
+        _closed_candle(BASE + 4 * INTERVAL_MS, high=101.0, low=99.0, close=100.5),
+        _closed_candle(BASE + 5 * INTERVAL_MS, high=101.0, low=99.0, close=100.6),
+        _closed_candle(BASE + 6 * INTERVAL_MS, high=101.0, low=99.0, close=100.7),
+    ]
+
+    def provider(venue, symbol, start_ms, end_ms):
+        return candles
+
+    bybit_result = bybit.resume_due_markouts(provider, as_of_ms=BASE + 7 * INTERVAL_MS)
+    okx_result = okx.resume_due_markouts(provider, as_of_ms=BASE + 7 * INTERVAL_MS)
+    assert bybit_result["markouts_stored"] == 3
+    assert okx_result["markouts_stored"] == 3
+    assert {row["venue"] for row in bybit.markout_store.shared.rows} == {"BYBIT"}
+    assert {row["venue"] for row in okx.markout_store.shared.rows} == {"OKX"}
+
