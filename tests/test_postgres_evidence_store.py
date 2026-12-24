@@ -24,6 +24,8 @@ class _FakeDatabase:
         self.schema_created = False
         self.count_queries = 0
         self.upsert_queries = 0
+        self.read_only_transactions = 0
+        self.read_only_selects = 0
 
 
 class _FakeConnection:
@@ -32,10 +34,19 @@ class _FakeConnection:
     def __init__(self, db: _FakeDatabase):
         self.db = db
         self.in_transaction = False
+        self.read_only = False
 
     def execute(self, sql, params=()):
         normalized = " ".join(str(sql).split()).upper()
         self.in_transaction = True
+        if normalized.startswith("SET TRANSACTION READ ONLY"):
+            self.read_only = True
+            self.db.read_only_transactions += 1
+            return _FakeResult()
+        if self.read_only and normalized.startswith((
+            "CREATE ", "INSERT ", "UPDATE ", "DELETE ", "ALTER ", "DROP "
+        )):
+            raise AssertionError("write statement attempted in READ ONLY transaction")
         if normalized.startswith("CREATE TABLE"):
             self.db.schema_created = True
             return _FakeResult()
@@ -70,6 +81,8 @@ class _FakeConnection:
             ]
             return _FakeResult(rows=rows)
         if normalized.startswith("SELECT PAYLOAD"):
+            if self.read_only:
+                self.db.read_only_selects += 1
             evidence_type = params[0]
             if "IDENTITY_KEY = %S" in normalized:
                 identity_key = params[1]
@@ -761,3 +774,53 @@ def test_safe_database_error_redacts_embedded_connection_urls_and_key_value_secr
     assert "paper" not in key_value
     assert "password=[REDACTED]" in key_value
     assert "user=[REDACTED]" in key_value
+
+
+def test_read_all_readonly_does_not_initialize_schema_or_issue_ddl():
+    db = _FakeDatabase()
+    record = {"event_sequence": 1, "event_id": "event-1"}
+    db.rows[("PAPER_BTC_RECOVERY_EVENT", "event-1")] = record
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_BTC_RECOVERY_EVENT",
+        connect_factory=connect,
+    )
+
+    assert store.read_all_readonly() == [record]
+    assert store.last_error is None
+    assert db.schema_created is False
+    assert db.read_only_transactions == 1
+    assert db.read_only_selects == 1
+    assert store._initialized is False
+
+
+def test_read_all_readonly_fails_closed_when_table_is_missing():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    original_execute = _FakeConnection.execute
+
+    def missing_table_execute(self, sql, params=()):
+        normalized = " ".join(str(sql).split()).upper()
+        if normalized.startswith("SELECT PAYLOAD") and not self.db.schema_created:
+            raise RuntimeError("relation paper_evidence does not exist")
+        return original_execute(self, sql, params)
+
+    _FakeConnection.execute = missing_table_execute
+    try:
+        store = PostgresEvidenceStore(
+            "postgres://secret@example.invalid/db",
+            evidence_type="PAPER_BTC_RECOVERY_EVENT",
+            connect_factory=connect,
+        )
+        assert store.read_all_readonly() == []
+        assert store.last_error is not None
+        assert db.schema_created is False
+    finally:
+        _FakeConnection.execute = original_execute
