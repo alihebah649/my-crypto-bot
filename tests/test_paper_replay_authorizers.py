@@ -101,10 +101,6 @@ def _book_and_candidate(*, venue="BINANCE", score=70.0, mode="SCALP"):
             "price": 100.0,
             "market_data_source": venue,
             "decision_spread_percent": 0.05,
-            "market_data_alignment": {
-                "eligible": True,
-                "execution_reference_source": "BINANCE",
-            },
         },
         decision_feed_received_at_ms={
             "ticker": decision - 1_000,
@@ -418,27 +414,16 @@ def test_hosted_authorizer_rejects_a_stale_historical_ticker_receipt(monkeypatch
     assert result["feed_receipt_audit"]["feed"] == "ticker"
 
 
-def test_main_authorizer_fails_closed_without_verified_binance_execution_alignment(monkeypatch):
+def test_main_binance_only_authorizer_does_not_require_cross_venue_alignment(monkeypatch):
     _book, candidate, view = _book_and_candidate(venue="BINANCE")
-    snapshot = dict(candidate.strategy_snapshot)
-    snapshot.pop("market_data_alignment")
-    candidate = ReplayAuthorizationCandidate(
-        decision_time_ms=candidate.decision_time_ms,
-        symbol=candidate.symbol,
-        trade_mode=candidate.trade_mode,
-        score=candidate.score,
-        stop_loss=candidate.stop_loss,
-        snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
-        strategy_snapshot=snapshot,
-        decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
-    )
+    assert "market_data_alignment" not in candidate.strategy_snapshot
     monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args, **kwargs: _scored())
     authorizer = MainPaperReplayAuthorizer(**_base_callbacks(), brain=_AllowBrain())
 
     result = authorizer(candidate, view)
 
-    assert result["allowed"] is False
-    assert result["reason"] == "MARKET_DATA_SOURCE_ALIGNMENT_UNAVAILABLE"
+    assert result["allowed"] is True
+    assert result["reason"] == "MAIN_AUTHORIZED"
 
 
 def test_default_hosted_profile_uses_venue_receipts_and_asof_btc_candles(monkeypatch):
