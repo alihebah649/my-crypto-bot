@@ -1,0 +1,156 @@
+name: Paper Candle Pattern Capture Replay
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/paper_candle_pattern_capture_replay.py"
+      - "tests/test_paper_candle_pattern_capture_replay.py"
+      - ".github/workflows/paper-candle-pattern-capture-replay.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  read-only-capture-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install minimal dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest psycopg[binary]
+      - name: Run unit tests
+        run: python -m pytest -q tests/test_paper_candle_pattern_capture_replay.py
+      - name: Replay exact frozen captures against actual Paper outcomes
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          PAPER_EVIDENCE_DATABASE_URL: ${{ secrets.PAPER_EVIDENCE_DATABASE_URL }}
+        run: |
+          python scripts/paper_candle_pattern_capture_replay.py --days 30 --output "${RUNNER_TEMP}/paper-candle-pattern-replay.json"
+      - name: Publish concise findings
+        if: github.event_name == 'workflow_dispatch' && always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          report_path = Path(os.environ["RUNNER_TEMP"]) / "paper-candle-pattern-replay.json"
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          with summary.open("a", encoding="utf-8") as out:
+              if not report_path.exists():
+                  out.write("Replay report was not produced. Check the replay step for a missing secret or database error.\n")
+              else:
+                  report = json.loads(report_path.read_text(encoding="utf-8"))
+                  out.write("# Frozen candle capture replay (read-only)\n\n")
+                  out.write(f"- Actual Paper outcomes in window: **{report['actual_outcomes_total']}**\n")
+                  out.write(f"- Outcomes replayed from exact frozen captures: **{report['analyzed_actual_outcomes']}**\n")
+                  out.write(f"- Approximate cross-venue clusters (10m): **{report['cross_venue_signal_clusters_approx_10m']}** across **{report['outcomes_in_cross_venue_clusters_approx_10m']}** outcome rows\n\n")
+                  out.write("## Actual Paper outcomes and capture coverage by venue\n\n")
+                  out.write("| Venue | Outcomes | W/L | Net after fees | Exact capture matches | MAIN capture_id matches | Hosted position_id matches | Full 4-frame replay | Unmatched | Ambiguous links |\n")
+                  out.write("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+                  for venue in ("MAIN", "BYBIT", "OKX"):
+                      totals = report["outcomes_by_venue"][venue]
+                      coverage = report["coverage_by_venue"][venue]
+                      out.write(
+                          f"| {venue} | {totals['positions']} | {totals['wins']}/{totals['losses']} "
+                          f"| {totals['net_pnl_after_fees']} | {coverage['exact_capture_match']} "
+                          f"| {coverage['exact_capture_id_match']} | {coverage['exact_position_id_match']} "
+                          f"| {coverage['full_four_frame_replay']} | {coverage['unmatched']} "
+                          f"| {coverage['ambiguous_capture_link']} |\n"
+                      )
+                  out.write("\n## 8C presence vs absence (replayed outcomes only)\n\n")
+                  out.write("| Venue | Mode | Frame | Presence | N | W/L | Net after fees |\n")
+                  out.write("|---|---|---|---|---:|---:|---:|\n")
+                  for row in report["pattern_presence_vs_absence"]:
+                      if row["pattern"] == "8C_SELL_OFF_TO_RECOVERY":
+                          out.write(
+                              f"| {row['venue']} | {row['trade_mode']} | {row['timeframe']} "
+                              f"| {row['presence']} | {row['positions']} | {row['wins']}/{row['losses']} "
+                              f"| {row['net_pnl_after_fees']} |\n"
+                          )
+                  if report["cross_venue_cluster_venue_combinations"]:
+                      out.write("\n## Approximate cross-venue cluster composition\n\n")
+                      out.write("| Venues | Clusters |\n|---|---:|\n")
+                      for venues, count in report["cross_venue_cluster_venue_combinations"].items():
+                          out.write(f"| {venues} | {count} |\n")
+                  diagnostic = report.get("seven_candle_structure_diagnostic", {})
+                  if diagnostic:
+                      out.write("\n## 7C legacy vs confirmed swing-point diagnostic\n\n")
+                      out.write(f"- Raw replayed outcomes: **{diagnostic['sample_sizes']['raw_replayed_outcomes']}**\n")
+                      out.write(f"- Approximate cross-venue deduplicated representatives: **{diagnostic['sample_sizes']['approx_cross_venue_deduplicated_representatives']}**\n")
+                      out.write("\n### Selected cohort progress (50 samples = review eligibility only)\n\n")
+                      out.write("| Candidate cohort | Present / target | Absent | Missing timeframe | Remaining | W/L | Net after fees | Present Wilson 95% | Absent Wilson 95% | Fisher p (exploratory) | Holm p (2 targets) | Eligible for review |\\n")
+                      out.write("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\\n")
+                      for target in diagnostic.get("sample_targets", []):
+                          pnl = target["actual_pnl_when_present"]
+                          stats = target["present_vs_absent_statistics"]
+                          present_ci = stats["present_win_rate_wilson_95"]
+                          absent_ci = stats["absent_win_rate_wilson_95"]
+                          present_ci_text = (
+                              f"{present_ci['lower_pct']}-{present_ci['upper_pct']}%"
+                              if present_ci else "n/a"
+                          )
+                          absent_ci_text = (
+                              f"{absent_ci['lower_pct']}-{absent_ci['upper_pct']}%"
+                              if absent_ci else "n/a"
+                          )
+                          fisher_p = stats["fisher_exact_two_sided_p_exploratory"]
+                          holm_p = stats.get("holm_adjusted_p_value_across_selected_targets_exploratory")
+                          out.write(
+                              f"| {target['target_id']} | {target['sample_count']}/{target['target_sample_count']} "
+                              f"| {target['observed_absent_count']} | {target['excluded_missing_frame_or_candidate']} "
+                              f"| {target['remaining_to_eligibility']} | {pnl['wins']}/{pnl['losses']} "
+                              f"| {pnl['net_pnl_after_fees']} | {present_ci_text} | {absent_ci_text} "
+                              f"| {fisher_p if fisher_p is not None else 'n/a'} "
+                              f"| {holm_p if holm_p is not None else 'n/a'} "
+                              f"| {'YES' if target['eligible_for_review'] else 'NO'} |\\n"
+                          )
+                      out.write(
+                          "\\n> Wilson intervals are descriptive 95% uncertainty ranges. Fisher tests and Holm adjustment are exploratory only: "
+                          "these cohorts were selected after inspecting the same data, repeated trades may be dependent, and cross-venue "
+                          "deduplication is approximate. Neither p-values nor 50 samples approve a production trading rule.\\n"
+                      )
+                      out.write("\n### Legacy/candidate agreement (all venues and modes)\n\n")
+                      out.write("| Sample set | Frame | Structure | Legacy present | Candidate present | Both | Legacy only | Candidate only |\n")
+                      out.write("|---|---|---|---:|---:|---:|---:|---:|\n")
+                      for row in diagnostic["legacy_vs_candidate"]:
+                          if row["venue"] == "ALL" and row["trade_mode"] == "ALL":
+                              out.write(
+                                  f"| {row['sample_set']} | {row['timeframe']} | {row['structure']} "
+                                  f"| {row['legacy_present']} | {row['candidate_present']} | {row['both_present']} "
+                                  f"| {row['legacy_only']} | {row['candidate_only']} |\n"
+                              )
+                      out.write("\n### Actual net PnL by detector and presence (all venues and modes)\n\n")
+                      out.write("| Sample set | Frame | Structure | Detector | Presence | N | W/L | Net after fees | PF |\n")
+                      out.write("|---|---|---|---|---|---:|---:|---:|---:|\n")
+                      for row in diagnostic["actual_pnl_by_presence"]:
+                          if row["venue"] == "ALL" and row["trade_mode"] == "ALL":
+                              out.write(
+                                  f"| {row['sample_set']} | {row['timeframe']} | {row['structure']} "
+                                  f"| {row['detector']} | {row['presence']} | {row['positions']} "
+                                  f"| {row['wins']}/{row['losses']} | {row['net_pnl_after_fees']} "
+                                  f"| {row['profit_factor_net']} |\n"
+                              )
+                  out.write(
+                      "\n> Actual Paper PnL is net of fees. MAIN links use exact capture_id; hosted labs use exact venue-scoped position_id. "
+                      "Unmatched or ambiguous outcomes remain in actual venue totals but are not assigned patterns. "
+                      "Pattern groups overlap across timeframes and must not be summed. Cross-venue matches are approximate "
+                      "same-symbol/mode entries within 10 minutes and are not independent trades. "
+                      "No counterfactual execution or PnL was simulated.\n"
+                  )
+          PY
+      - name: Upload full JSON report
+        if: github.event_name == 'workflow_dispatch' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-candle-pattern-capture-replay
+          path: ${{ runner.temp }}/paper-candle-pattern-replay.json
+          if-no-files-found: warn
+          retention-days: 7
