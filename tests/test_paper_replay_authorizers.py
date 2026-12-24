@@ -89,6 +89,13 @@ def _book_and_candidate(*, venue="BINANCE", score=70.0, mode="SCALP"):
             "market_data_source": venue,
             "decision_spread_percent": 0.05,
         },
+        decision_feed_received_at_ms={
+            "ticker": decision - 1_000,
+            "5m": decision - 1_000,
+            "15m": decision - 1_000,
+            "1h": decision - 1_000,
+            "4h": decision - 1_000,
+        },
         active_positions=(),
         closed_positions=(),
     )
@@ -259,6 +266,7 @@ def test_authorizer_applies_historical_loss_cooldown_and_same_lane_position(monk
         stop_loss=candidate.stop_loss,
         snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
         strategy_snapshot=candidate.strategy_snapshot,
+        decision_feed_received_at_ms=candidate.decision_feed_received_at_ms,
         closed_positions=({
             "symbol": "BTCUSDT",
             "realized_pnl": -1.0,
@@ -313,3 +321,55 @@ def test_hosted_authorizer_rejects_unavailable_btc_guard_context(monkeypatch):
 
     assert result["allowed"] is False
     assert result["reason"] == "BTC_GUARD_CONTEXT_UNAVAILABLE"
+
+
+def test_hosted_authorizer_rejects_missing_or_stale_feed_receipt_timestamps(monkeypatch):
+    _book, candidate, view = _book_and_candidate(venue="BYBIT")
+    candidate = ReplayAuthorizationCandidate(
+        decision_time_ms=candidate.decision_time_ms,
+        symbol=candidate.symbol,
+        trade_mode=candidate.trade_mode,
+        score=candidate.score,
+        stop_loss=candidate.stop_loss,
+        snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
+        strategy_snapshot=candidate.strategy_snapshot,
+    )
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    authorizer = HostedPaperReplayAuthorizer(
+        "BYBIT",
+        **_base_callbacks(),
+        brain=_AllowBrain(),
+    )
+
+    result = authorizer(candidate, view)
+
+    assert result["allowed"] is False
+    assert result["reason"] == "DECISION_FEED_RECEIPT_TIMESTAMPS_REQUIRED"
+
+
+def test_hosted_authorizer_rejects_a_stale_historical_ticker_receipt(monkeypatch):
+    _book, candidate, view = _book_and_candidate(venue="OKX")
+    receipts = dict(candidate.decision_feed_received_at_ms)
+    receipts["ticker"] = candidate.decision_time_ms - 61_000
+    candidate = ReplayAuthorizationCandidate(
+        decision_time_ms=candidate.decision_time_ms,
+        symbol=candidate.symbol,
+        trade_mode=candidate.trade_mode,
+        score=candidate.score,
+        stop_loss=candidate.stop_loss,
+        snapshot_captured_at_ms=candidate.snapshot_captured_at_ms,
+        strategy_snapshot=candidate.strategy_snapshot,
+        decision_feed_received_at_ms=receipts,
+    )
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", lambda *args: _scored())
+    authorizer = HostedPaperReplayAuthorizer(
+        "OKX",
+        **_base_callbacks(),
+        brain=_AllowBrain(),
+    )
+
+    result = authorizer(candidate, view)
+
+    assert result["allowed"] is False
+    assert result["reason"] == "DECISION_FEED_RECEIPT_STALE"
+    assert result["feed_receipt_audit"]["feed"] == "ticker"
