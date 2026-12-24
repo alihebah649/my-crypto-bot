@@ -91,3 +91,15 @@ def test_preflight_rejects_store_without_explicit_read_only_contract():
     result = analyze_btc_recovery_sequence_preflight(UnsafeStore())
     assert result["status"] == READ_ERROR
     assert "read-only" in result["history_errors"][0]
+
+
+def test_records_analyzer_is_pure_and_accepts_clean_event_rows():
+    from core.paper_btc_recovery_preflight import (
+        READY_FOR_INDEX,
+        analyze_btc_recovery_sequence_records,
+    )
+    rows = [event(1, "p1"), event(2, "p2")]
+    before = deepcopy(rows)
+    result = analyze_btc_recovery_sequence_records(rows)
+    assert result["status"] == READY_FOR_INDEX
+    assert rows == before
