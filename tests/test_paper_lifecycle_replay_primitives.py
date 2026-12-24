@@ -225,6 +225,7 @@ def _lifecycle_intent(*, score=65.0, volume=1_000_000.0):
         trade_mode="SCALP",
         score=score,
         stop_loss=95.0,
+        decision_snapshot_captured_at_ms=base + 299_999,
         market=ReplayMarketConditions(
             atr=2.0,
             quote_volume_usdt=volume,
@@ -239,17 +240,32 @@ def _lifecycle_intent(*, score=65.0, volume=1_000_000.0):
 def test_full_replay_uses_real_trade_manager_and_paper_adapter_for_gap_stop():
     observed = []
 
-    def authorize(intent, historical_view):
-        rows = historical_view.get(intent.symbol, "5m")
+    def authorize(candidate, historical_view):
+        assert not hasattr(candidate, "market")
+        assert not hasattr(candidate, "execution_time_ms")
+        rows = historical_view.get(candidate.symbol, "5m")
         observed.append((historical_view.decision_time_ms, [row.close_time_ms for row in rows]))
         return {"allowed": True, "reason": "fixture_entry_authorized"}
 
+    book = _lifecycle_book()
+    bars = book.get("BTCUSDT", "5m")
+    close_conditions = {
+        ("BTCUSDT", bars[1].close_time_ms): ReplayMarketConditions(
+            atr=2.0, quote_volume_usdt=1_000_000.0, spread_percent=0.1,
+            ema100=99.0, volatility=0.0,
+        ),
+        ("BTCUSDT", bars[2].close_time_ms): ReplayMarketConditions(
+            atr=2.0, quote_volume_usdt=1_000_000.0, spread_percent=0.1,
+            ema100=99.0, volatility=0.0,
+        ),
+    }
     replay = PaperLifecycleReplay(
-        _lifecycle_book(),
+        book,
         venue="BYBIT",
         entry_authorizer=authorize,
         fee_rate=0.001,
         slippage_rate=0.0005,
+        market_conditions=close_conditions,
     )
     report = replay.run([_lifecycle_intent()])
 
@@ -272,6 +288,7 @@ def test_full_replay_uses_real_trade_manager_and_paper_adapter_for_gap_stop():
     assert closed["fill_price"] == pytest.approx(93.906)
     assert closed["gap_through_stop"] is True
     assert report["gap_through_stop_exits"] == 1
+    assert report["market_context_carry_forward_count"] == 0
     assert position["status"] == "CLOSED"
     assert position["fees"] > 0
     assert position["realized_net_pnl"] < 0
@@ -331,6 +348,7 @@ def test_replay_intent_requires_execution_after_decision_and_valid_lane():
             trade_mode="SCALP",
             score=65,
             stop_loss=95,
+            decision_snapshot_captured_at_ms=1000,
             market=ReplayMarketConditions(atr=2, quote_volume_usdt=1_000_000),
         )
     with pytest.raises(ReplayDataError, match="SCALP or SWING"):
@@ -341,5 +359,20 @@ def test_replay_intent_requires_execution_after_decision_and_valid_lane():
             trade_mode="UNKNOWN",
             score=65,
             stop_loss=95,
+            decision_snapshot_captured_at_ms=1000,
+            market=ReplayMarketConditions(atr=2, quote_volume_usdt=1_000_000),
+        )
+
+
+def test_replay_intent_rejects_a_decision_snapshot_captured_in_the_future():
+    with pytest.raises(ReplayDataError, match="cannot be captured after"):
+        ReplayEntryIntent(
+            decision_time_ms=1000,
+            execution_time_ms=1001,
+            symbol="BTCUSDT",
+            trade_mode="SCALP",
+            score=65,
+            stop_loss=95,
+            decision_snapshot_captured_at_ms=1002,
             market=ReplayMarketConditions(atr=2, quote_volume_usdt=1_000_000),
         )
