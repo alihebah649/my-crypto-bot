@@ -510,11 +510,13 @@ def _seven_candle_structure_diagnostic(
                 record for record in matching_absent
                 if str(record.get("venue") or "UNKNOWN").upper() == venue
             ]
-            per_venue[venue] = {
-                "present": _rollup(venue_present),
-                "absent": _rollup(venue_absent),
-                "comparison": _cohort_comparison_statistics(venue_present, venue_absent),
-            }
+            venue_rollup = _rollup(venue_present)
+            venue_rollup["present"] = venue_rollup.copy()
+            venue_rollup["absent"] = _rollup(venue_absent)
+            venue_rollup["comparison"] = _cohort_comparison_statistics(
+                venue_present, venue_absent
+            )
+            per_venue[venue] = venue_rollup
         target_size = 50
         current_size = len(matching_present)
         sample_targets.append({
