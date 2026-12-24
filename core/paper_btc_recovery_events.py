@@ -345,22 +345,29 @@ class PaperBtcRecoveryEventLedger:
         event_type = str(event.get("event_type") or "").strip().upper()
         if not position_id or event_type not in EVENT_TYPES:
             raise ValueError("stored BTC recovery event identity is invalid")
-        try:
-            sequence = int(event.get("event_sequence"))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("stored BTC recovery event sequence is invalid") from exc
-        if sequence <= 0 or isinstance(event.get("event_sequence"), bool):
+        sequence_value = event.get("event_sequence")
+        if isinstance(sequence_value, bool) or not isinstance(sequence_value, int) or sequence_value <= 0:
             raise ValueError("stored BTC recovery event sequence is invalid")
+        sequence = sequence_value
 
         event_at_ms = event.get("event_at_ms")
-        if isinstance(event_at_ms, bool):
+        if isinstance(event_at_ms, bool) or not isinstance(event_at_ms, int) or event_at_ms <= 0:
             raise ValueError("stored BTC recovery event timestamp is invalid")
-        try:
-            event_at_ms = int(event_at_ms)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("stored BTC recovery event timestamp is invalid") from exc
+        if event.get("event_type") != event_type or event.get("position_id") != position_id:
+            raise ValueError("stored BTC recovery event identity fields are not canonical")
+        if event.get("is_trade_outcome") is not False or event.get("order_fill_simulated") is not False:
+            raise ValueError("stored BTC recovery event research-only markers are invalid")
+        expected_interpretation = (
+            "Ordered Paper risk-overlay lifecycle evidence only; "
+            "not an entry signal, order, fill, or independent trade outcome."
+        )
+        if event.get("interpretation") != expected_interpretation:
+            raise ValueError("stored BTC recovery event interpretation is invalid")
         _ms, event_at_utc = _timestamp(event_at_ms)
-        context = _sanitize_context(event.get("context"))
+        raw_context = event.get("context")
+        context = _sanitize_context(raw_context)
+        if not isinstance(raw_context, Mapping) or dict(raw_context) != context:
+            raise ValueError("stored BTC recovery event context is not canonical")
         expected_id = _event_identity(
             position_id=position_id,
             event_type=event_type,
