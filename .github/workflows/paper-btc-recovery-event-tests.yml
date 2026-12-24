@@ -12,6 +12,8 @@ on:
       - "tests/test_paper_btc_recovery_cycle_binding.py"
       - "tests/test_paper_risk_overlay.py"
       - "tests/test_runtime_recovery_after_restart.py"
+      - "core/paper_btc_recovery_preflight.py"
+      - "tests/test_paper_btc_recovery_preflight.py"
       - "docs/BTC_RECOVERY_EVENT_LEDGER_AR.md"
       - ".github/workflows/paper-btc-recovery-event-tests.yml"
   workflow_dispatch:
@@ -45,4 +47,5 @@ jobs:
             tests/test_paper_btc_recovery_runtime_observer.py \
             tests/test_paper_btc_recovery_cycle_binding.py \
             tests/test_paper_risk_overlay.py \
-            tests/test_runtime_recovery_after_restart.py
+            tests/test_runtime_recovery_after_restart.py \
+            tests/test_paper_btc_recovery_preflight.py
