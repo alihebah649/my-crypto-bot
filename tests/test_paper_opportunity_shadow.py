@@ -175,6 +175,10 @@ def test_scalp_markouts_use_only_the_expected_closed_future_bars_and_estimated_f
     assert fifteen["max_adverse_excursion_percent"] == -1.5
     assert fifteen["is_trade_outcome"] is False
     assert fifteen["order_fill_simulated"] is False
+    assert fifteen["selection_status"] == "NOT_SELECTED_BY_LEGACY_SIGNAL"
+    assert fifteen["score"] == opportunity["score"]
+    assert fifteen["entry_threshold"] == 65.0
+    assert fifteen["score_gap_to_threshold"] == -5.0
     assert fifteen["capture_id"] != opportunity["capture_id"]
     assert fifteen["source_capture_id"] == opportunity["capture_id"]
 
@@ -301,3 +305,37 @@ def test_invalid_or_unavailable_candles_never_produce_trade_outcomes():
     fifteen = next(row for row in records if row["horizon"] == "15M")
     assert fifteen["status"] == "DATA_GAP"
     assert fifteen["is_trade_outcome"] is False
+
+def test_selected_buy_markout_carries_selected_state_separately_from_near_miss():
+    selected = _opportunity(signal="BUY", score=65.0)
+    candles = [
+        _closed_candle(BASE + INTERVAL_MS, high=101.0, low=99.0, close=100.5),
+    ]
+    markout = build_due_forward_markouts(
+        selected,
+        candles,
+        as_of_ms=BASE + 2 * INTERVAL_MS,
+    )
+    assert len(markout) == 1
+    assert markout[0]["selection_status"] == "SELECTED_BY_LEGACY_SIGNAL"
+    assert markout[0]["score_band"] == "LEGACY_BUY_CANDIDATE"
+    assert markout[0]["score"] == 65.0
+
+
+def test_future_markout_rejects_close_outside_high_low_range():
+    opportunity = _opportunity(score=60.0)
+    candles = [
+        _closed_candle(BASE + INTERVAL_MS, high=101.0, low=99.0, close=102.0),
+        _closed_candle(BASE + 2 * INTERVAL_MS, high=101.0, low=99.0, close=100.2),
+        _closed_candle(BASE + 3 * INTERVAL_MS, high=101.0, low=99.0, close=100.3),
+    ]
+    records = build_due_forward_markouts(
+        opportunity,
+        candles,
+        as_of_ms=BASE + 4 * INTERVAL_MS + DEFAULT_FINALIZATION_GRACE_MS,
+    )
+    fifteen = next(row for row in records if row["horizon"] == "15M")
+    assert fifteen["status"] == "DATA_GAP"
+    assert fifteen["bars_observed"] == 2
+    assert fifteen["forward_return_percent"] is None
+
