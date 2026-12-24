@@ -129,3 +129,25 @@ This is a genuine Trade Manager / Paper execution lifecycle runner, but it is no
 4. Open positions at the end of the historical window remain open and are reported with marked equity. The runner does not force-close them to improve the sample's realized result.
 
 Therefore use this implementation to validate Trade Manager lifecycle behavior for explicitly authorized candidates first. Do not use its PnL output yet to rank Strategy changes or to claim production-equivalent results until the four limitations above are closed and fixture parity passes.
+
+
+## Separate historical entry profiles
+
+`engine/paper_replay_authorizers.py` now supplies two distinct callbacks:
+
+- `MainPaperReplayAuthorizer`: recomputes the existing dual-mode strategy from the as-of candle set, requires the Binance execution-data source, reproduces MAIN's 5m trigger + 15m setup freshness check, applies the same 2×ATR stop convention, replays the selected-lane rule, historical loss cooldown, BTC crash guard, Entry v2 target/economics and Guarded Brain authority.
+- `HostedPaperReplayAuthorizer("BYBIT" | "OKX")`: keeps the venue-specific lane and candle history isolated, requires the hosted history depths (5m=20, 15m=100, 1h=30, 4h=30), uses the hosted freshness policy, checks the 2×ATR stop, cooldown, BTC guard, Entry v2 target/economics and Brain.
+
+Both authorizers recalculate the lane score from the closed historical candles and reject a mismatch against the candidate's timestamped score. They require an injected `market_regime_provider`; a single-symbol replay cannot honestly reconstruct the production universe-wide MTF market breadth by itself. The Brain receives that point-in-time regime plus the actual Entry v2 capture. The optional MAIN seller-pressure trial remains disabled by default.
+
+For hosted profiles, the intent must also include `decision_feed_received_at_ms` captured at the decision time: ticker receipt age must be <=60 seconds and each 5m/15m/1h/4h feed receipt age <=180 seconds. Missing, future or stale receipt timestamps fail closed. Hosted BTC crash context also requires an injected provider that can prove the venue's BTC feed was ready; the default OHLC-only approximation is deliberately not accepted for hosted authorization.
+
+The authorizer sees a decision-only candidate and the as-of candle view. It does not receive the later execution quote or spread. The runner separately applies the next-5m-open fill model and passes execution-time quote conditions to Part-6. For historical Strategy price, a captured `strategy_snapshot.price` is preferred; if absent, the last closed 5m close is used and explicitly labeled as an approximation.
+
+### Parity limits still open
+
+- MAIN's complete multi-symbol ticker-cache staleness state and source-alignment reference snapshot are not yet reconstructed from archived feed events; the authorizer verifies the Binance source and the exact 5m/15m candle freshness contract.
+- A `market_regime_provider` must be wired to the full point-in-time symbol-universe snapshot before the result can be called a full Brain breadth replay.
+- The hosted BTC receipt provider must be built from timestamped BYBIT/OKX BTC 1h WebSocket receipt evidence, not inferred from candle close time.
+- MAIN profit-protection/BTC-recovery overlays and hosted-lab profit-protection/BTC-recovery overlays remain separate exit-profile parity work.
+- The hosted production ticker quote volume used by Part-6 is represented by the execution-time `ReplayMarketConditions.quote_volume_usdt`; historical inputs must supply genuine quote-currency turnover rather than base volume.
