@@ -587,3 +587,170 @@ def test_selected_cohort_reports_present_absent_statistics_and_venue_splits():
     assert set(scalp["representative_sample_breakdown_by_venue"]) == {"MAIN", "BYBIT", "OKX"}
     assert "comparison" in scalp["representative_sample_breakdown_by_venue"]["MAIN"]
 
+def test_prospective_7c_holdout_splits_by_fixed_open_time_and_venue():
+    cutoff = replay.PROSPECTIVE_7C_HOLDOUT_START_EPOCH
+    rows = [
+        {
+            "venue": "MAIN",
+            "trade_mode": "SCALP",
+            "opened_at": cutoff - 100,
+            "realized_pnl": 0.25,
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": True},
+            },
+        },
+        {
+            "venue": "MAIN",
+            "trade_mode": "SCALP",
+            "opened_at": cutoff + 100,
+            "realized_pnl": 0.7,
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": True},
+            },
+        },
+        {
+            "venue": "MAIN",
+            "trade_mode": "SCALP",
+            "opened_at": cutoff + 200,
+            "realized_pnl": -0.2,
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": False},
+            },
+        },
+        {
+            "venue": "MAIN",
+            "trade_mode": "SCALP",
+            "opened_at": cutoff + 300,
+            "realized_pnl": 0.5,
+            "seven_candle_structure_by_timeframe": {
+                "5m": {},
+            },
+        },
+        {
+            "venue": "BYBIT",
+            "trade_mode": "SCALP",
+            "opened_at": cutoff + 400,
+            "realized_pnl": 0.1,
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": True},
+            },
+        },
+        {
+            "venue": "OKX",
+            "trade_mode": "SWING",
+            "opened_at": cutoff + 500,
+            "realized_pnl": -0.3,
+            "seven_candle_structure_by_timeframe": {
+                "1h": {"candidate_higher_low": False},
+            },
+        },
+        {
+            "venue": "MAIN",
+            "trade_mode": "SCALP",
+            "opened_at": None,
+            "realized_pnl": 0.4,
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": True},
+            },
+        },
+    ]
+
+    result = replay._prospective_7c_holdout_diagnostic(
+        rows, cutoff_epoch=cutoff, now_epoch=cutoff + 1000
+    )
+
+    assert result["status"] == "COLLECTING_POST_CUTOFF_OUTCOMES"
+    assert result["cutoff_utc"] == "2027-01-02T00:00:00Z"
+    scalp = next(
+        row for row in result["hypotheses"]
+        if row["target_id"] == "HIGHER_LOW_5M_SCALP"
+    )
+    main = scalp["venue_results"]["MAIN"]
+    assert main["DEVELOPMENT_BEFORE_CUTOFF"]["candidate_present"]["positions"] == 1
+    holdout = main["PROSPECTIVE_HOLDOUT"]
+    assert holdout["candidate_present"]["positions"] == 1
+    assert holdout["candidate_present"]["net_pnl_after_fees"] == 0.7
+    assert holdout["candidate_absent"]["positions"] == 1
+    assert holdout["candidate_absent"]["net_pnl_after_fees"] == -0.2
+    assert holdout["unknown_pattern_rows"] == 1
+    assert holdout["missing_open_timestamp_rows"] == 1
+
+    # BYBIT stays its own sample; it is not pooled with MAIN.
+    bybit = scalp["venue_results"]["BYBIT"]["PROSPECTIVE_HOLDOUT"]
+    assert bybit["candidate_present"]["positions"] == 1
+    assert bybit["candidate_absent"]["positions"] == 0
+
+
+def test_prospective_7c_holdout_is_not_started_before_preregistered_cutoff():
+    cutoff = replay.PROSPECTIVE_7C_HOLDOUT_START_EPOCH
+    result = replay._prospective_7c_holdout_diagnostic(
+        [], cutoff_epoch=cutoff, now_epoch=cutoff - 1
+    )
+    assert result["status"] == "NOT_STARTED_CUTOFF_IN_FUTURE"
+    assert all(
+        not venue["PROSPECTIVE_HOLDOUT"]["eligible_for_review"]
+        for target in result["hypotheses"]
+        for venue in target["venue_results"].values()
+    )
+
+
+def test_prospective_7c_review_eligibility_requires_50_present_and_absent_per_venue():
+    cutoff = replay.PROSPECTIVE_7C_HOLDOUT_START_EPOCH
+    rows = []
+    for index in range(50):
+        rows.append({
+            "venue": "MAIN",
+            "trade_mode": "SCALP",
+            "opened_at": cutoff + index,
+            "realized_pnl": 0.1,
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": True},
+            },
+        })
+        rows.append({
+            "venue": "MAIN",
+            "trade_mode": "SCALP",
+            "opened_at": cutoff + 1000 + index,
+            "realized_pnl": -0.1,
+            "seven_candle_structure_by_timeframe": {
+                "5m": {"candidate_higher_low": False},
+            },
+        })
+    # BYBIT + OKX samples must not be pooled to reach MAIN's threshold.
+    for venue in ("BYBIT", "OKX"):
+        rows.extend([
+            {
+                "venue": venue,
+                "trade_mode": "SCALP",
+                "opened_at": cutoff + 3000,
+                "realized_pnl": 0.1,
+                "seven_candle_structure_by_timeframe": {
+                    "5m": {"candidate_higher_low": True},
+                },
+            },
+            {
+                "venue": venue,
+                "trade_mode": "SCALP",
+                "opened_at": cutoff + 4000,
+                "realized_pnl": -0.1,
+                "seven_candle_structure_by_timeframe": {
+                    "5m": {"candidate_higher_low": False},
+                },
+            },
+        ])
+
+    result = replay._prospective_7c_holdout_diagnostic(
+        rows, cutoff_epoch=cutoff, now_epoch=cutoff + 5000
+    )
+
+    scalp = next(
+        row for row in result["hypotheses"]
+        if row["target_id"] == "HIGHER_LOW_5M_SCALP"
+    )
+    main = scalp["venue_results"]["MAIN"]["PROSPECTIVE_HOLDOUT"]
+    assert main["candidate_present"]["positions"] == 50
+    assert main["candidate_absent"]["positions"] == 50
+    assert main["eligible_for_review"] is True
+    assert scalp["venue_results"]["BYBIT"]["PROSPECTIVE_HOLDOUT"]["eligible_for_review"] is False
+    assert result["status"] == "REVIEW_ELIGIBLE_AT_LEAST_ONE_VENUE"
+
