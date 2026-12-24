@@ -823,7 +823,7 @@ def test_break_even_stop_uses_protected_trigger_level_but_adverse_historical_fil
     position = replay.runtime.repository.get(report["positions"][0]["position_id"])
     assert closed["reason"] == "BREAK_EVEN"
     assert position.metadata["break_even_activated"] is True
-    assert position.exit_metadata["replay_triggered_stop_level"] >= replay.runtime.facade.calculator.break_even_price(position)
+    assert position.metadata["replay_triggered_stop_level"] >= replay.runtime.facade.calculator.break_even_price(position)
     assert position.exit_metadata["replay_exit_fill"]["fill_price"] < position.exit_metadata["replay_exit_fill"]["reference_price"]
     assert position.status.name == "CLOSED"
     assert replay.adapter.balance.assets.get("BTCUSDT", 0.0) == pytest.approx(0.0)
