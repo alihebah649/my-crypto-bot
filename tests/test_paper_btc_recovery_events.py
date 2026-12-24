@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from core.postgres_evidence_store import PostgresEvidenceStore\nfrom core.paper_btc_recovery_events import (
+from core.postgres_evidence_store import PostgresEvidenceStore
+from core.paper_btc_recovery_events import (
     EVIDENCE_TYPE,
     PaperBtcRecoveryEventLedger,
     build_btc_recovery_event,
