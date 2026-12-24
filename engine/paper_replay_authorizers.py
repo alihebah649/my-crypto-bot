@@ -680,10 +680,21 @@ class _ProfileReplayAuthorizer:
             "candle_patterns_15m": list(fifteen.get("patterns", []) or []),
         }
         brain_record = None
+        brain_bypass_evidence: dict[str, Any] | None = None
         # MAIN invokes the Guarded Brain before its economics/source checks.
-        # Hosted labs apply target economics first, then Brain, matching their
-        # independent _VenueLab._try_entry orchestration.
-        if not self.config.hosted:
+        # When the production context contract is incomplete, MAIN explicitly
+        # bypasses Brain and continues downstream; hosted labs fail closed.
+        if not self.config.hosted and main_brain_context_bypass:
+            brain_bypass_evidence = {
+                "authority_version": GuardedBrainAuthority.VERSION,
+                "symbol": candidate.symbol,
+                "trade_mode": mode,
+                "stage": "ENTRY_GATE",
+                "decision_state": "BYPASS_INCOMPLETE_CONTEXT",
+                "reason": "BRAIN_CONTEXT_INCOMPLETE",
+                "allowed": True,
+            }
+        elif not self.config.hosted:
             brain_record = self._brain_decision(
                 candidate,
                 scored,
@@ -739,7 +750,8 @@ class _ProfileReplayAuthorizer:
                     economics=economics,
                     target_rr=target_rr.to_dict(),
                 )
-        assert brain_record is not None
+        if brain_record is None and brain_bypass_evidence is None:
+            return self._block("BRAIN_AUTHORITY_CONTEXT_UNRESOLVED")
 
         return {
             "allowed": True,
@@ -758,7 +770,10 @@ class _ProfileReplayAuthorizer:
             "entry_v2": entry_v2_shadow,
             "economics": economics,
             "target_rr": target_rr.to_dict(),
-            "brain": brain_record.to_dict(),
+            "brain": (
+                brain_record.to_dict()
+                if brain_record is not None else brain_bypass_evidence
+            ),
             "strategy_recomputed": True,
             "decision_price_source": scored.get("replay_decision_price_source"),
         }
