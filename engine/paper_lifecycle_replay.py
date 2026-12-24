@@ -405,6 +405,7 @@ class ReplayEntryIntent:
     strategy_snapshot: Mapping[str, Any] | None = None
     decision_feed_received_at_ms: Mapping[str, int] | None = None
     market_breadth_snapshot: Mapping[str, Any] | None = None
+    reference_position_id: str | None = None
 
     def __post_init__(self) -> None:
         decision = _timestamp(self.decision_time_ms, "decision_time_ms")
@@ -451,6 +452,13 @@ class ReplayEntryIntent:
                 raise ReplayDataError("market breadth snapshot requires expected_symbols")
         if execution <= decision:
             raise ReplayDataError("execution_time_ms must be later than decision_time_ms")
+        reference_position_id = (
+            str(self.reference_position_id or "").strip()
+            if self.reference_position_id is not None else None
+        )
+        if reference_position_id == "":
+            raise ReplayDataError("reference_position_id must not be empty when supplied")
+        object.__setattr__(self, "reference_position_id", reference_position_id)
         symbol = str(self.symbol or "").strip().upper()
         mode = str(self.trade_mode or "").strip().upper()
         if not symbol or mode not in {"SCALP", "SWING"}:
@@ -696,6 +704,7 @@ class PaperLifecycleReplay:
                 "trade_mode": intent.trade_mode,
                 "decision_time_ms": intent.decision_time_ms,
                 "execution_time_ms": intent.execution_time_ms,
+                "reference_position_id": intent.reference_position_id,
                 "reason": "SCORE_BELOW_FIXED_LANE_THRESHOLD",
                 "score": intent.score,
                 "required_score": threshold,
@@ -767,6 +776,7 @@ class PaperLifecycleReplay:
             "trade_mode": intent.trade_mode,
             "decision_time_ms": intent.decision_time_ms,
             "execution_time_ms": intent.execution_time_ms,
+            "reference_position_id": intent.reference_position_id,
             "allowed": allowed,
             "reason": reason,
             "score": intent.score,
@@ -785,6 +795,7 @@ class PaperLifecycleReplay:
                 "symbol": intent.symbol,
                 "trade_mode": intent.trade_mode,
                 "execution_time_ms": intent.execution_time_ms,
+                "reference_position_id": intent.reference_position_id,
                 "reason": "ENTRY_NOT_AUTHORIZED",
             })
             return
@@ -798,6 +809,7 @@ class PaperLifecycleReplay:
                 "symbol": intent.symbol,
                 "trade_mode": intent.trade_mode,
                 "execution_time_ms": intent.execution_time_ms,
+                "reference_position_id": intent.reference_position_id,
                 "reason": "STOP_NOT_BELOW_NEXT_BAR_OPEN",
                 "reference_price": reference_price,
                 "stop_loss": intent.stop_loss,
@@ -854,6 +866,7 @@ class PaperLifecycleReplay:
         position.entry_metadata["entry_time"] = position.opened_at
         position.entry_metadata.update({
             "replay_profile": self.venue,
+            "reference_position_id": intent.reference_position_id,
             "replay_decision_time_ms": intent.decision_time_ms,
             "replay_execution_time_ms": intent.execution_time_ms,
             "replay_entry_score": intent.score,
@@ -876,6 +889,7 @@ class PaperLifecycleReplay:
             "symbol": intent.symbol,
             "trade_mode": intent.trade_mode,
             "position_id": position.position_id,
+            "reference_position_id": intent.reference_position_id,
             "execution_time_ms": intent.execution_time_ms,
             "reference_price": fill.reference_price,
             "fill_price": fill.fill_price,
@@ -982,6 +996,7 @@ class PaperLifecycleReplay:
             "symbol": closed.symbol,
             "trade_mode": str(closed.entry_metadata.get("trade_mode", "UNKNOWN")).upper(),
             "position_id": closed.position_id,
+            "reference_position_id": closed.entry_metadata.get("reference_position_id"),
             "reason": getattr(closed.close_reason, "name", str(closed.close_reason)),
             "reference_price": reference_price,
             "fill_price": fill.fill_price,
@@ -1246,9 +1261,23 @@ class PaperLifecycleReplay:
             mode = str(position.entry_metadata.get("trade_mode", "UNKNOWN")).upper()
             open_by_mode[mode] = open_by_mode.get(mode, 0) + 1
         portfolio = self.runtime.portfolio_provider.snapshot()
+        event_counts: dict[str, int] = {}
+        for event in self._events:
+            event_name = str(event.get("event") or "UNKNOWN")
+            event_counts[event_name] = event_counts.get(event_name, 0) + 1
         return {
             "schema_version": 1,
             "venue": self.venue,
+            "event_counts": dict(sorted(event_counts.items())),
+            "entry_authorizations": event_counts.get("ENTRY_AUTHORIZATION", 0),
+            "entry_authorized": sum(
+                1 for event in self._events
+                if event.get("event") == "ENTRY_AUTHORIZATION" and event.get("allowed") is True
+            ),
+            "entry_authorization_rejected": sum(
+                1 for event in self._events
+                if event.get("event") == "ENTRY_AUTHORIZATION" and event.get("allowed") is False
+            ),
             "execution_profile": "PAPER_ONLY",
             "entry_thresholds": {
                 "SCALP": self.SCALP_SCORE_THRESHOLD,
@@ -1270,6 +1299,7 @@ class PaperLifecycleReplay:
             "positions": [
                 {
                     "position_id": position.position_id,
+                    "reference_position_id": position.entry_metadata.get("reference_position_id"),
                     "symbol": position.symbol,
                     "trade_mode": str(position.entry_metadata.get("trade_mode", "UNKNOWN")).upper(),
                     "status": position.status.name,
@@ -1286,3 +1316,107 @@ class PaperLifecycleReplay:
                 for position in self.runtime.repository.get_all()
             ],
         }
+
+
+def compare_replay_to_actual_paper_outcomes(
+    replay_report: Mapping[str, Any],
+    actual_outcomes: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compare replay closes to actual Paper outcomes by explicit position ID only.
+
+    No symbol/time proximity matching is attempted. Replay intents must carry
+    reference_position_id from immutable Paper evidence if the two runs are
+    to be joined. Ambiguous or duplicate identities fail closed.
+    """
+    if not isinstance(replay_report, Mapping):
+        raise TypeError("replay_report must be a mapping")
+    if not isinstance(actual_outcomes, Sequence) or isinstance(actual_outcomes, (str, bytes)):
+        raise TypeError("actual_outcomes must be a sequence of mappings")
+
+    replay_positions = replay_report.get("positions")
+    if not isinstance(replay_positions, Sequence):
+        raise ReplayDataError("replay report has no positions sequence")
+
+    replay_by_reference: dict[str, Mapping[str, Any]] = {}
+    replay_without_reference = 0
+    for position in replay_positions:
+        if not isinstance(position, Mapping):
+            raise ReplayDataError("replay report contains an invalid position record")
+        if str(position.get("status") or "").upper() != "CLOSED":
+            continue
+        reference = str(position.get("reference_position_id") or "").strip()
+        if not reference:
+            replay_without_reference += 1
+            continue
+        if reference in replay_by_reference:
+            raise ReplayDataError(
+                f"duplicate replay reference_position_id: {reference}"
+            )
+        replay_by_reference[reference] = position
+
+    actual_by_id: dict[str, Mapping[str, Any]] = {}
+    for outcome in actual_outcomes:
+        if not isinstance(outcome, Mapping):
+            raise ReplayDataError("actual outcome must be a mapping")
+        identity = str(outcome.get("position_id") or "").strip()
+        if not identity:
+            raise ReplayDataError("actual outcome has no explicit position_id")
+        if identity in actual_by_id:
+            raise ReplayDataError(f"duplicate actual Paper position_id: {identity}")
+        actual_by_id[identity] = outcome
+
+    matches: list[dict[str, Any]] = []
+    for identity, replay_position in replay_by_reference.items():
+        actual = actual_by_id.get(identity)
+        if actual is None:
+            continue
+        replay_net = _finite(replay_position.get("realized_net_pnl"))
+        replay_fees = _finite(replay_position.get("fees"))
+        actual_net = _finite(
+            actual.get("realized_net_pnl", actual.get("realized_pnl"))
+        )
+        actual_fees = _finite(actual.get("fees", actual.get("total_fees")))
+        if None in (replay_net, replay_fees, actual_net, actual_fees):
+            raise ReplayDataError(
+                f"non-finite or missing PnL/fee data for Paper position_id {identity}"
+            )
+        matches.append({
+            "position_id": identity,
+            "symbol": str(replay_position.get("symbol") or actual.get("symbol") or "").upper(),
+            "trade_mode": str(
+                replay_position.get("trade_mode") or actual.get("trade_mode") or "UNKNOWN"
+            ).upper(),
+            "replay_net_pnl": replay_net,
+            "actual_net_pnl": actual_net,
+            "net_pnl_delta": replay_net - actual_net,
+            "replay_fees": replay_fees,
+            "actual_fees": actual_fees,
+            "fee_delta": replay_fees - actual_fees,
+            "replay_exit_reason": str(replay_position.get("exit_reason") or ""),
+            "actual_exit_reason": str(
+                actual.get("exit_reason") or actual.get("close_reason") or ""
+            ),
+        })
+
+    matched_ids = {match["position_id"] for match in matches}
+    unmatched_replay = sorted(set(replay_by_reference) - matched_ids)
+    unmatched_actual = sorted(set(actual_by_id) - matched_ids)
+    replay_total = math.fsum(match["replay_net_pnl"] for match in matches)
+    actual_total = math.fsum(match["actual_net_pnl"] for match in matches)
+    replay_fees_total = math.fsum(match["replay_fees"] for match in matches)
+    actual_fees_total = math.fsum(match["actual_fees"] for match in matches)
+    return {
+        "schema_version": 1,
+        "match_key": "EXPLICIT_PAPER_POSITION_ID",
+        "matched_count": len(matches),
+        "replay_closed_without_reference_count": replay_without_reference,
+        "unmatched_replay_reference_ids": unmatched_replay,
+        "unmatched_actual_position_ids": unmatched_actual,
+        "matched_replay_net_pnl": replay_total,
+        "matched_actual_net_pnl": actual_total,
+        "matched_net_pnl_delta": replay_total - actual_total,
+        "matched_replay_fees": replay_fees_total,
+        "matched_actual_fees": actual_fees_total,
+        "matched_fee_delta": replay_fees_total - actual_fees_total,
+        "matches": matches,
+    }
