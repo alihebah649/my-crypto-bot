@@ -1452,4 +1452,4 @@ def test_postgres_sequence_index_fails_closed_when_legacy_history_has_duplicate_
     assert len(database.rows) == 2
     assert database.btc_sequence_unique_index_created is False
     assert store.last_error is not None
-    assert "duplicate key" in store.last_error.lower()
+    assert "BLOCKED_DUPLICATE_SEQUENCE" in store.last_error
