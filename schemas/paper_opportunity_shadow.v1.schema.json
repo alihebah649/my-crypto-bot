@@ -207,6 +207,30 @@
               "data_gap_detected": { "const": true }
             }
           }
+        },
+        {
+          "if": { "properties": { "horizon": { "const": "5M" } } },
+          "then": { "properties": { "horizon_bars": { "const": 1 }, "bars_required": { "const": 1 } } }
+        },
+        {
+          "if": { "properties": { "horizon": { "const": "15M" } } },
+          "then": { "properties": { "horizon_bars": { "const": 3 }, "bars_required": { "const": 3 } } }
+        },
+        {
+          "if": { "properties": { "horizon": { "const": "30M" } } },
+          "then": { "properties": { "horizon_bars": { "const": 6 }, "bars_required": { "const": 6 } } }
+        },
+        {
+          "if": { "properties": { "horizon": { "const": "60M" } } },
+          "then": { "properties": { "horizon_bars": { "const": 12 }, "bars_required": { "const": 12 } } }
+        },
+        {
+          "if": { "properties": { "horizon": { "const": "120M" } } },
+          "then": { "properties": { "horizon_bars": { "const": 24 }, "bars_required": { "const": 24 } } }
+        },
+        {
+          "if": { "properties": { "horizon": { "const": "240M" } } },
+          "then": { "properties": { "horizon_bars": { "const": 48 }, "bars_required": { "const": 48 } } }
         }
       ],
       "additionalProperties": false
