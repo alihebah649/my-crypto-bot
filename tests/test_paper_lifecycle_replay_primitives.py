@@ -827,3 +827,102 @@ def test_break_even_stop_uses_protected_trigger_level_but_adverse_historical_fil
     assert position.exit_metadata["replay_exit_fill"]["fill_price"] < position.exit_metadata["replay_exit_fill"]["reference_price"]
     assert position.status.name == "CLOSED"
     assert replay.adapter.balance.assets.get("BTCUSDT", 0.0) == pytest.approx(0.0)
+
+
+def test_combined_runner_uses_distinct_open_execution_and_bar_close_contexts(monkeypatch):
+    import dual_mode_strategy
+
+    base = 1_700_000_000_000
+    decision = base + 60 * 300_000
+    counts = {"5m": 20, "15m": 100, "1h": 30, "4h": 30}
+    intervals = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
+    history = {"BTCUSDT": {}}
+    for timeframe, count in counts.items():
+        interval = intervals[timeframe]
+        history["BTCUSDT"][timeframe] = []
+        for index in range(count):
+            close_time = decision - 1 - ((count - index - 1) * interval)
+            open_time = close_time - interval + 1
+            history["BTCUSDT"][timeframe].append(
+                _row(
+                    open_time,
+                    close_time,
+                    opening=100.0,
+                    high=100.2,
+                    low=99.8,
+                    close=100.0,
+                )
+            )
+
+    next_bar = _row(
+        decision + 1,
+        decision + 300_000,
+        opening=100.0,
+        high=100.2,
+        low=99.8,
+        close=100.0,
+    )
+    history["BTCUSDT"]["5m"].append(next_bar)
+    book = HistoricalCandleBook(history)
+
+    def fake_score(symbol, ticker, candles_15m, candles_5m, candles_1h, candles_4h, **kwargs):
+        return {
+            "symbol": symbol,
+            "price": ticker["lastPrice"],
+            "atr": 2.0,
+            "trade_mode": "SCALP",
+            "scalp_signal": "BUY",
+            "swing_signal": "HOLD",
+            "scalp_score": 70.0,
+            "swing_score": 40.0,
+        }
+
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", fake_score)
+    snapshot = ReplayDecisionSnapshot(
+        symbol="BTCUSDT",
+        decision_time_ms=decision,
+        snapshot_captured_at_ms=decision - 100,
+        price=100.0,
+        bid=99.95,
+        ask=100.05,
+        quote_volume_usdt=2_000_000.0,
+        spread_percent=0.1,
+        market_data_source="BINANCE",
+        market_data_alignment={
+            "eligible": True,
+            "execution_reference_source": "BINANCE",
+        },
+    )
+    execution_context = ReplayMarketConditions(
+        atr=2.0,
+        quote_volume_usdt=2_000_000.0,
+        spread_percent=0.1,
+        ema100=99.0,
+    )
+    close_context = ReplayMarketConditions(
+        atr=1.6,
+        quote_volume_usdt=1_500_000.0,
+        spread_percent=0.08,
+        ema100=99.5,
+    )
+
+    report = run_historical_paper_replay(
+        book,
+        venue="MAIN",
+        decision_snapshots=[snapshot],
+        execution_market_conditions={
+            ("BTCUSDT", decision + 1): execution_context,
+        },
+        bar_market_conditions={
+            ("BTCUSDT", decision + 300_000): close_context,
+        },
+        entry_authorizer=lambda candidate, view: True,
+    )
+
+    assert report["candidate_scan"]["intents_created"] == 1
+    assert report["open_positions"] == 1
+    assert report["closed_trades"] == 0
+    assert report["market_context_carry_forward_count"] == 0
+    position = report["positions"][0]
+    assert position["status"] in {"OPEN", "HOLD"}
+    assert report["cash"] < 1000.0
