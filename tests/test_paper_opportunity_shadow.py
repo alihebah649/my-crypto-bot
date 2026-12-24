@@ -345,7 +345,13 @@ def test_opportunity_json_schema_accepts_observation_and_all_scalp_markouts():
     import json
     from pathlib import Path
 
-    from jsonschema import Draft202012Validator
+    import pytest
+
+    jsonschema = pytest.importorskip(
+        "jsonschema",
+        reason="The dedicated opportunity-shadow workflow installs JSON Schema validation.",
+    )
+    Draft202012Validator = jsonschema.Draft202012Validator
 
     schema = json.loads(
         Path("schemas/paper_opportunity_shadow.v1.schema.json").read_text(encoding="utf-8")
