@@ -926,3 +926,9 @@ def test_sampling_policy_rejects_invalid_bucket_sizes():
     with pytest.raises(ValueError):
         OpportunityShadowSamplingPolicy(bucket_hours=0)
 
+def test_sampling_policy_fails_closed_for_unsupported_venue():
+    policy = OpportunityShadowSamplingPolicy(bucket_hours=4)
+    record = _opportunity_at()
+    result = policy.evaluate(record, venue="UNKNOWN")
+    assert result == {"selected": False, "reason": "INVALID_VENUE"}
+
