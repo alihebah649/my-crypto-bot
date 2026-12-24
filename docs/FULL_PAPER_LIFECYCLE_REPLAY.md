@@ -86,11 +86,11 @@ This is a research tool, not a new production trading path. It must not write to
 - It requires synchronized bars for every active symbol before evaluating a batch; this prevents another position from being checked against a stale prior-bar mark.
 - Its adverse-first OHLC sequence and gap-through-stop handling are explicit assumptions, not proof of the true intrabar path.
 
-### Not yet complete
+### Production-profile entry adapters
 
-The lifecycle adapter is a meaningful integration step, but it is **not yet a complete production-profile replay**. It does not yet invoke all of MAIN's and hosted OKX/BYBIT's separate pre-risk orchestration (strategy routing, Brain context rules, freshness/cooldown/economics gates, execution-market alignment, or their different overlays). Its entry method is intentionally named `open_approved_candidate` to make this boundary explicit.
+Separate MAIN and hosted profile adapters now exist in `engine/paper_replay_authorizers.py`. They recompute the existing dual-mode strategy on closed, time-restricted historical candles and apply their distinct source, lane, freshness, cooldown, BTC guard, Entry v2, economics and Brain checks without importing side-effectful service entrypoints.
 
-The next integration stage must create separate MAIN and hosted profile adapters that call the same production decision functions without importing side-effectful service entrypoints. Then known historical Paper fixtures must reproduce entry decisions, quantities, fees, close reasons, and net PnL before the engine can be used to judge strategy quality.
+This is still not full production parity. MAIN's multi-symbol cache-staleness / execution-alignment reference timeline, the universe-wide market-breadth snapshot used by Brain, and hosted BTC WebSocket receipt evidence must be supplied as timestamped historical inputs. Missing proof fails closed. Before judging strategy quality, known Paper fixtures must still reproduce entry dispositions, risk sizing, fees, exit reasons and net PnL within declared fill assumptions.
 
 ## Validation gates before strategy conclusions
 
@@ -121,14 +121,14 @@ Its boundary is deliberately explicit:
 
 ### Exact limitations that remain
 
-This is a genuine Trade Manager / Paper execution lifecycle runner, but it is not yet proof that the entire historical Strategy / Brain / Entry-v2 decision chain is identical to the production orchestration:
+This is a genuine Trade Manager / Paper lifecycle runner with separate MAIN and hosted authorizers, but it is not yet proof of complete production-profile parity:
 
-1. The authorization callback must still be implemented separately for MAIN and hosted BYBIT/OKX. Those production entry paths differ (including dual-lane resolution and hosted-lab economics/freshness gates); the runner intentionally does not pretend they are interchangeable.
-2. MAIN profit-protection and BTC-recovery overlays, and the hosted-lab overlay composition, still need separate parity adapters and fixtures before results can be called full production-profile parity.
-3. Intrabar OHLC cannot reveal tick order. A same-bar collision must be treated conservatively and counted; a final parity-grade implementation should consume finer-grained candles/trades when available.
-4. Open positions at the end of the historical window remain open and are reported with marked equity. The runner does not force-close them to improve the sample's realized result.
+1. The authorizers require a timestamp-aligned, full-universe `market_regime_provider` for the Brain's market-breadth input. MAIN's archived multi-symbol ticker-cache staleness / Binance execution-reference timeline is not fully reconstructed yet. Hosted profiles require venue-specific BTC 1h WebSocket receipt timestamps; candle close timestamps alone are insufficient.
+2. The shared active Paper profit-protection retracement overlay is now replayed before the Part-8 exit watchdog. The separate BTC-recovery overlay still needs its point-in-time BTC strategy snapshot and feed-readiness adapter for MAIN, BYBIT and OKX.
+3. Intrabar OHLC cannot reveal tick order. Same-bar stop/target or newly-raised trailing-stop collisions are treated conservatively and counted; final parity work should use finer-grained trade/tick data when available.
+4. Open positions at the end of the historical window remain open and are reported with marked equity. The runner does not force-close them to improve realized results.
 
-Therefore use this implementation to validate Trade Manager lifecycle behavior for explicitly authorized candidates first. Do not use its PnL output yet to rank Strategy changes or to claim production-equivalent results until the four limitations above are closed and fixture parity passes.
+Use the current results to validate the deterministic Paper lifecycle and the explicitly supplied entry profile. Do not use them yet to rank Strategy changes or claim production-equivalent performance until the remaining historical inputs and overlay fixtures are closed.
 
 
 ## Separate historical entry profiles
