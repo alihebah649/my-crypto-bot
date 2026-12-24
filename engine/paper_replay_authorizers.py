@@ -612,7 +612,10 @@ class _ProfileReplayAuthorizer:
                 )
     
         market_regime = str(market_regime or "").strip().upper()
-        if market_regime not in {"BULL", "BEAR", "NEUTRAL", "TRANSITION"}:
+        if (
+            not main_brain_context_bypass
+            and market_regime not in {"BULL", "BEAR", "NEUTRAL", "TRANSITION"}
+        ):
             return self._block("MARKET_REGIME_UNAVAILABLE")
 
         target_rr = calculate_target_rr(
