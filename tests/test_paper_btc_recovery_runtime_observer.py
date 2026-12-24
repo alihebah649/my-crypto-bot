@@ -223,9 +223,10 @@ def test_observer_reconciles_restored_hold_without_inventing_activation_history(
 
 def test_incomplete_score_does_not_revoke_previously_confirmed_eligibility(tmp_path):
     runtime = _runtime(tmp_path / "paper")
-    runtime.update_market("BTCUSDT", **_market(99.0))
+    runtime.update_market("BTCUSDT", **_market(100.0))
     opened = runtime.open_position("BTCUSDT", 100.0, 99.5, "SWING")
     assert opened is not None
+    runtime.update_market("BTCUSDT", **_market(99.0))
 
     store = MemoryEvidenceStore()
     ledger = PaperBtcRecoveryEventLedger(store)
