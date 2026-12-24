@@ -251,9 +251,16 @@ def test_existing_identity_keys_checks_presence_without_fetching_payloads():
     assert after_reads["query_count"] == before_reads["query_count"] + 1
     assert after_reads["returned_row_count"] == before_reads["returned_row_count"] + 1
     assert after_queries["query_count"] == before_queries["query_count"] + 1
-    assert after_queries["query_count_by_evidence_type_operation"][
-        "PAPER_OUTCOME_EXISTENCE:existing_identity_keys"
-    ] >= 1
+    before_operations = before_queries["query_count_by_evidence_type_operation"]
+    after_operations = after_queries["query_count_by_evidence_type_operation"]
+    operation_delta = (
+        after_operations.get("PAPER_OUTCOME_EXISTENCE:existing_identity_keys", 0)
+        - before_operations.get("PAPER_OUTCOME_EXISTENCE:existing_identity_keys", 0)
+    )
+    overflow_delta = after_operations.get("OTHER", 0) - before_operations.get("OTHER", 0)
+    # The process-local diagnostics intentionally cap operation cardinality
+    # and aggregate additional keys into OTHER after 40 distinct entries.
+    assert operation_delta == 1 or overflow_delta == 1
     assert after_reads["json_payload_bytes_returned"] - before_reads["json_payload_bytes_returned"] == len(
         b"POS-EXISTING"
     )
