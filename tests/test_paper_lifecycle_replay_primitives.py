@@ -10,7 +10,9 @@ from engine.paper_lifecycle_replay import (
     ReplayClock,
     ReplayDataError,
     ReplayExecutionModel,
+    ReplayDecisionSnapshot,
     compare_replay_to_actual_paper_outcomes,
+    generate_replay_entry_intents,
     resolve_long_exit,
 )
 
@@ -581,3 +583,153 @@ def test_replay_lifecycle_preserves_explicit_actual_position_reference_for_join(
     )
     assert comparison["matched_count"] == 1
     assert comparison["matched_net_pnl_delta"] == pytest.approx(0.0)
+
+
+def test_historical_candidate_generator_uses_closed_bars_and_next_5m_open(monkeypatch):
+    import dual_mode_strategy
+
+    base = 1_700_000_000_000
+    decision = base + 20 * 300_000
+    intervals = {
+        "5m": (20, 300_000),
+        "15m": (100, 900_000),
+        "1h": (30, 3_600_000),
+        "4h": (30, 14_400_000),
+    }
+    data = {"BTCUSDT": {}}
+    for timeframe, (count, interval_ms) in intervals.items():
+        data["BTCUSDT"][timeframe] = [
+            _row(
+                decision - 1_000 - ((count - index) * interval_ms),
+                decision - 1_000 - ((count - index - 1) * interval_ms),
+                opening=100.0,
+                high=102.0,
+                low=99.0,
+                close=100.0,
+            )
+            for index in range(count)
+        ]
+    next_bar = _row(
+        decision + 1_000,
+        decision + 300_999,
+        opening=100.2,
+        high=101.0,
+        low=99.8,
+        close=100.5,
+    )
+    data["BTCUSDT"]["5m"].append(next_bar)
+    book = HistoricalCandleBook(data)
+    seen = []
+
+    def fake_score(symbol, ticker, candles_15m, candles_5m, candles_1h, candles_4h):
+        seen.append((
+            symbol,
+            ticker["lastPrice"],
+            [row["close_time"] for row in candles_5m],
+            [row["close_time"] for row in candles_15m],
+            [row["close_time"] for row in candles_1h],
+            [row["close_time"] for row in candles_4h],
+        ))
+        return {
+            "trade_mode": "SCALP",
+            "scalp_signal": "BUY",
+            "swing_signal": "HOLD",
+            "scalp_score": 70.0,
+            "swing_score": 78.0,
+            "atr": 2.0,
+        }
+
+    monkeypatch.setattr(dual_mode_strategy, "score_symbol", fake_score)
+    decision_snapshot = ReplayDecisionSnapshot(
+        symbol="BTCUSDT",
+        decision_time_ms=decision,
+        snapshot_captured_at_ms=decision - 500,
+        price=100.0,
+        bid=99.95,
+        ask=100.05,
+        quote_volume_usdt=1_000_000.0,
+        spread_percent=0.1,
+        market_data_source="BINANCE",
+        market_data_alignment={
+            "eligible": True,
+            "execution_reference_source": "BINANCE",
+        },
+        market_breadth_snapshot={
+            "captured_at_ms": decision - 500,
+            "expected_symbols": ["BTCUSDT"],
+            "strategies": {"BTCUSDT": {}},
+            "btc_crashing": False,
+        },
+    )
+    execution_conditions = ReplayMarketConditions(
+        atr=2.0,
+        quote_volume_usdt=1_000_000.0,
+        spread_percent=0.1,
+        ema100=99.0,
+    )
+
+    generated = generate_replay_entry_intents(
+        book,
+        venue="MAIN",
+        decision_snapshots=[decision_snapshot],
+        execution_market_conditions={
+            ("BTCUSDT", decision + 1_000): execution_conditions,
+        },
+    )
+
+    assert generated["counts"]["snapshots_seen"] == 1
+    assert generated["counts"]["intents_created"] == 1
+    assert len(generated["intents"]) == 1
+    intent = generated["intents"][0]
+    assert intent.trade_mode == "SCALP"
+    assert intent.score == pytest.approx(70.0)
+    assert intent.stop_loss == pytest.approx(96.0)
+    assert intent.decision_time_ms == decision
+    assert intent.execution_time_ms == decision + 1_000
+    assert seen[0][0] == "BTCUSDT"
+    assert seen[0][1] == pytest.approx(100.0)
+    assert max(seen[0][2]) < decision
+    assert max(seen[0][3]) < decision
+    assert max(seen[0][4]) < decision
+    assert max(seen[0][5]) < decision
+
+
+def test_historical_candidate_generator_keeps_main_binance_source_isolated(monkeypatch):
+    import dual_mode_strategy
+
+    base = 1_700_000_000_000
+    decision = base + 20 * 300_000
+    book = HistoricalCandleBook({
+        "BTCUSDT": {
+            "5m": [_row(base, base + 299_998)],
+            "15m": [_row(base, base + 899_998)],
+            "1h": [_row(base, base + 3_599_998)],
+            "4h": [_row(base, base + 14_399_998)],
+        }
+    })
+    snapshot = ReplayDecisionSnapshot(
+        symbol="BTCUSDT",
+        decision_time_ms=decision,
+        snapshot_captured_at_ms=decision - 500,
+        price=100.0,
+        bid=99.95,
+        ask=100.05,
+        quote_volume_usdt=1_000_000,
+        spread_percent=0.1,
+        market_data_source="BYBIT",
+    )
+    monkeypatch.setattr(
+        dual_mode_strategy,
+        "score_symbol",
+        lambda *args: pytest.fail("strategy must not run for a mismatched market-data source"),
+    )
+
+    result = generate_replay_entry_intents(
+        book,
+        venue="MAIN",
+        decision_snapshots=[snapshot],
+        execution_market_conditions={},
+    )
+
+    assert result["intents"] == ()
+    assert result["counts"]["source_mismatch"] == 1
