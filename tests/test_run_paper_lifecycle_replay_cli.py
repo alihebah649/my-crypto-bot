@@ -163,6 +163,10 @@ def test_cli_bundle_end_to_end_reports_source_mismatch_without_authorizing_entry
     assert report["open_positions"] == 0
     assert report["production_parity_status"] == "NOT_ESTABLISHED"
     assert report["strategy_conclusion_eligible"] is False
+    assert report["exit_overlay_coverage"]["paper_profit_protection"] == "REPLAYED"
+    assert report["exit_overlay_coverage"]["btc_recovery"] == (
+        "NOT_REPLAYED_REQUIRES_SCAN_EVENT_TAPE"
+    )
     assert "NO_ACTUAL_PAPER_OUTCOME_RECONCILIATION" in report["strategy_conclusion_blockers"]
 
 
