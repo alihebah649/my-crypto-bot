@@ -83,3 +83,14 @@ def test_process_initiated_http_request_wrapper_records_only_real_requests(monke
     assert response.status_code == 200
     assert after["count"] == before["count"] + 1
     assert after["estimated_payload_bytes_by_host"]["example.org"] > 0
+
+
+def test_metric_key_cardinality_stays_bounded_with_headroom_for_venue_namespaces():
+    from collections import Counter
+
+    counter = Counter()
+    for index in range(200):
+        render_egress_metrics._bump(counter, f"VENUE_EVIDENCE_{index}", 1)
+
+    assert len(counter) == 81
+    assert counter["OTHER"] == 120
