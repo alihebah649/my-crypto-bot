@@ -158,3 +158,25 @@ The authorizer sees a decision-only candidate and the as-of candle view. It does
 Replay intents may carry `reference_position_id` from the immutable actual Paper outcome / position record. The replay propagates this value to its open/close events and closed-position report. The helper `compare_replay_to_actual_paper_outcomes` joins only on that exact ID and compares realized net PnL, fees and exit reason.
 
 It deliberately does not guess matches using symbol, timestamp, or trade mode. Missing IDs, duplicate identities and missing/non-finite accounting fields are rejected or reported as unmatched. This makes the comparison suitable for a later historical audit against MAIN, BYBIT and OKX archives without accidentally pairing unrelated trades.
+
+
+## From archived market snapshots to full Paper replay
+
+The candidate generator and combined runner now provide one offline entry point:
+
+- `ReplayDecisionSnapshot` is the decision-time record for one symbol. It contains the timestamped ticker price/bid/ask/quote-turnover/spread, the source venue, feed receipt timestamps, full-universe market-breadth snapshot, source-alignment evidence and optional immutable actual `reference_position_id`.
+- `generate_replay_entry_intents(...)` re-runs `dual_mode_strategy.score_symbol` on 5m / 15m / 1h / 4h bars that are strictly closed before the decision timestamp. It supplies that historical timestamp to the strategy itself, so the strategy's own final-candle closure logic does not fall back to the machine clock.
+- The generator emits an intent only for an existing BUY lane, retains MAIN/hosted source isolation and selected-lane behavior, calculates the existing 2×ATR stop convention, and requires a separate execution-market snapshot for the next 5m bar open.
+- `run_historical_paper_replay(...)` composes candidate generation with the real Paper lifecycle runner and returns both scan counts and actual simulated Trade Manager/Paper outcomes.
+
+Decision-time quote conditions and execution-time quote conditions are distinct inputs. The future execution quote is never exposed to the entry authorizer. Missing next-bar execution context, missing historical feeds, mismatched venue source, or incomplete breadth/receipt evidence prevents an entry rather than substituting a value.
+
+Historical input archive needed for a useful run:
+
+1. Closed OHLCV candles for the selected venue's symbols at 5m / 15m / 1h / 4h, with millisecond open/close timestamps and explicit closed status.
+2. A point-in-time decision snapshot for each scan (including ticker quote fields and its capture/receipt timestamps).
+3. The complete same-cycle symbol-universe MTF snapshot used by Brain breadth, with per-symbol capture time and data source.
+4. For MAIN, the corresponding Binance execution-reference alignment evidence. For BYBIT / OKX, each venue's own ticker and kline feed receipts plus BTC feed receipts.
+5. A separate next-5m-open execution quote context (at minimum quote turnover, spread and ATR) and optional exact actual Paper position ID for reconciliation.
+
+The runner remains offline and memory-only. One runner and one input set per venue; never mix MAIN, BYBIT or OKX account state or candle feeds.
