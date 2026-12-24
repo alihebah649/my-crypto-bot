@@ -1605,9 +1605,14 @@ def test_bybit_and_okx_persist_isolated_btc_recovery_scan_events():
             payload for (kind, _key), payload in database.rows.items()
             if kind == "PAPER_LAB_SCAN_EVENT_OKX_HOSTED_LAB"
         ]
-        assert len(bybit_events) == len(okx_events) == 1
-        assert bybit_events[0]["venue"] == "BYBIT"
-        assert okx_events[0]["venue"] == "OKX"
+        assert len(bybit_events) == len(okx_events) == 2
+        assert all(event["venue"] == "BYBIT" for event in bybit_events)
+        assert all(event["venue"] == "OKX" for event in okx_events)
+        assert {
+            event["capture_id"] for event in bybit_events
+        }.isdisjoint({
+            event["capture_id"] for event in okx_events
+        })
     finally:
         runner.close()
 
