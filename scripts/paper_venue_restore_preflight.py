@@ -210,8 +210,15 @@ def _lab_report(rows: list[Any], venue: str) -> dict[str, Any]:
     if int(record.get("schema_version", 0) or 0) != PostgresPaperLabState.SCHEMA_VERSION:
         raise PreflightBlocked("LAB_STATE_SCHEMA_UNSUPPORTED", venue=venue)
 
-    account, positions = PostgresPaperLabState._decode_snapshot_payload(record)
-    summary = _validate_portfolio_snapshot(venue, account, positions)
+    try:
+        account, positions = PostgresPaperLabState._decode_snapshot_payload(record)
+        summary = _validate_portfolio_snapshot(venue, account, positions)
+    except Exception as exc:
+        raise PreflightBlocked(
+            "LAB_STATE_SNAPSHOT_INVALID",
+            venue=venue,
+            error_type=type(exc).__name__,
+        ) from exc
     return {
         "status": "PASS",
         "evidence_type": evidence_type,
