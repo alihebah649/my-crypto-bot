@@ -5,7 +5,7 @@ from core.paper_btc_recovery_preflight import (
     BLOCKED_INVALID_SEQUENCE, READY_FOR_INDEX, READ_ERROR,
     analyze_btc_recovery_sequence_preflight,
 )
-from core.paper_btc_recovery_events import build_btc_recovery_event
+from core.paper_btc_recovery_events import EVIDENCE_TYPE, build_btc_recovery_event
 
 
 class Store:
@@ -13,7 +13,8 @@ class Store:
         self.rows = deepcopy(rows or [])
         self.last_error = error
         self.read_calls = 0
-    def read_all(self):
+        self.evidence_type = EVIDENCE_TYPE
+    def read_all_readonly(self):
         self.read_calls += 1
         return deepcopy(self.rows)
 
@@ -79,3 +80,14 @@ def test_read_error_fails_closed():
     result = analyze_btc_recovery_sequence_preflight(Store(error="offline"))
     assert result["status"] == READ_ERROR
     assert result["row_count"] == 0
+
+
+def test_preflight_rejects_store_without_explicit_read_only_contract():
+    class UnsafeStore:
+        evidence_type = EVIDENCE_TYPE
+        def read_all(self):
+            raise AssertionError("generic read_all must never be called")
+
+    result = analyze_btc_recovery_sequence_preflight(UnsafeStore())
+    assert result["status"] == READ_ERROR
+    assert "read-only" in result["history_errors"][0]
