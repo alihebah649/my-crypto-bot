@@ -899,6 +899,7 @@ class PaperLifecycleReplay:
         gap_through_stop: bool = False,
         intrabar_ambiguity: bool = False,
         protected_stop: bool = False,
+        profit_protection_detail: Mapping[str, Any] | None = None,
     ) -> None:
         from trade_manager.risk_manager import PositionExitDecision
 
@@ -950,6 +951,11 @@ class PaperLifecycleReplay:
             "intrabar_ambiguity": intrabar_ambiguity,
         }
         closed.exit_metadata["replay_profile"] = self.venue
+        if profit_protection_detail is not None:
+            closed.exit_metadata["paper_profit_protection"] = True
+            closed.exit_metadata["paper_profit_protection_detail"] = dict(
+                profit_protection_detail
+            )
         self.runtime.repository.update(closed)
         self._events.append({
             "event": "POSITION_CLOSED",
@@ -1039,6 +1045,36 @@ class PaperLifecycleReplay:
             position.update_lowest_price(candle.low)
             position.update_max_profit(candle.high)
             position.update_max_drawdown(candle.low)
+
+            # Match the active MAIN / hosted Paper profit-protection overlay:
+            # evaluate its fee-aware market-price retracement before Part-8.
+            # The candle high supplies the maximum observed peak; close remains
+            # the mark at which a polling-based Paper overlay could act.
+            from core.paper_risk_overlay import profit_protection_snapshot
+            protection = profit_protection_snapshot(
+                entry_price=position.entry_price,
+                current_price=position.current_price,
+                highest_price=position.highest_price,
+                max_profit_percent=position.max_profit_percent,
+            )
+            if protection.get("triggered"):
+                protection_detail = {
+                    "position_id": str(position.position_id),
+                    "symbol": str(position.symbol).upper(),
+                    "trade_mode": str(
+                        position.entry_metadata.get("trade_mode", "UNKNOWN")
+                    ).upper(),
+                    **protection,
+                }
+                self._close_position(
+                    position,
+                    reason=PositionExitReason.TRAILING_STOP,
+                    reference_price=candle.close,
+                    conditions=conditions,
+                    profit_protection_detail=protection_detail,
+                )
+                continue
+
             decision = self.runtime.position_risk.evaluate(position)
             self.runtime.repository.update(position)
 
