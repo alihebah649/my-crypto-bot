@@ -1354,3 +1354,102 @@ def test_persistent_postgres_commit_failure_invalidates_ledger_until_store_recov
     assert [event["event_sequence"] for event in ledger.timeline()] == [1, 2]
     assert len(database.rows) == 2
     assert store.last_error is None
+
+
+def test_two_stale_postgres_ledgers_cannot_commit_the_same_event_sequence():
+    database = _TransactionalPostgresDatabase()
+    store_a, ledger_a = _postgres_backed_btc_recovery_ledger(database)
+    store_b, ledger_b = _postgres_backed_btc_recovery_ledger(database)
+
+    # Both processes restore the same empty history before either appends.
+    assert ledger_a.timeline() == []
+    assert ledger_b.timeline() == []
+    assert database.btc_sequence_unique_index_created is True
+
+    first = ledger_a.record_eligibility(
+        position_id="btc-concurrent-writer-a",
+        eligible=True,
+        event_at="2026-12-24T11:30:00+00:00",
+        context=_eligibility_context(),
+    )
+    assert first["status"] == "STORED"
+    assert first["event"]["event_sequence"] == 1
+    assert ledger_b._last_sequence == 0  # Deliberately stale second writer.
+
+    # The second Ledger proposes sequence 1 from its stale snapshot. The unique
+    # PostgreSQL index rejects it; Ledger must completely invalidate its local
+    # phase/sequence cache rather than believing its append succeeded.
+    with pytest.raises(RuntimeError, match="append failed"):
+        ledger_b.record_eligibility(
+            position_id="btc-concurrent-writer-b",
+            eligible=True,
+            event_at="2026-12-24T11:31:00+00:00",
+            context=_eligibility_context(),
+        )
+
+    assert len(database.rows) == 1
+    assert [row["event_sequence"] for row in database.rows.values()] == [1]
+    assert ledger_b._loaded is False
+    assert ledger_b._events == []
+    assert ledger_b._by_id == {}
+    assert ledger_b._phase_by_position == {}
+    assert ledger_b._last_sequence == 0
+
+    # The losing writer retries through the same object. It must reload the
+    # winner's committed row, then allocate sequence 2 and complete normally.
+    second = ledger_b.record_eligibility(
+        position_id="btc-concurrent-writer-b",
+        eligible=True,
+        event_at="2026-12-24T11:32:00+00:00",
+        context=_eligibility_context(),
+    )
+    assert second["status"] == "STORED"
+    assert second["event"]["event_sequence"] == 2
+    assert [row["event_sequence"] for row in database.rows.values()] == [1, 2]
+    assert len({row["capture_id"] for row in database.rows.values()}) == 2
+    assert ledger_a.phase("btc-concurrent-writer-a") == "ELIGIBLE"
+    assert ledger_b.phase("btc-concurrent-writer-b") == "ELIGIBLE"
+
+    restored_store, restored_ledger = _postgres_backed_btc_recovery_ledger(database)
+    timeline = restored_ledger.timeline()
+    assert [row["event_sequence"] for row in timeline] == [1, 2]
+    assert [row["position_id"] for row in timeline] == [
+        "btc-concurrent-writer-a",
+        "btc-concurrent-writer-b",
+    ]
+    assert restored_ledger.phase("btc-concurrent-writer-a") == "ELIGIBLE"
+    assert restored_ledger.phase("btc-concurrent-writer-b") == "ELIGIBLE"
+    assert restored_store.last_error is None
+
+
+def test_postgres_sequence_index_fails_closed_when_legacy_history_has_duplicate_sequences():
+    database = _TransactionalPostgresDatabase()
+    first = build_btc_recovery_event(
+        position_id="btc-legacy-duplicate-a",
+        event_type="ELIGIBILITY_CONFIRMED",
+        event_at="2026-12-24T11:40:00+00:00",
+        context=_eligibility_context(),
+    )
+    second = build_btc_recovery_event(
+        position_id="btc-legacy-duplicate-b",
+        event_type="ELIGIBILITY_CONFIRMED",
+        event_at="2026-12-24T11:41:00+00:00",
+        context=_eligibility_context(),
+    )
+    first["event_sequence"] = 1
+    second["event_sequence"] = 1
+    database.rows[(EVIDENCE_TYPE, first["capture_id"])] = first
+    database.rows[(EVIDENCE_TYPE, second["capture_id"])] = second
+
+    store, ledger = _postgres_backed_btc_recovery_ledger(database)
+
+    # Creating the unique index must not hide or rewrite existing bad history.
+    # Schema initialization fails, reads surface last_error, and Ledger refuses
+    # to expose a partial/ambiguous lifecycle as valid.
+    with pytest.raises(RuntimeError, match="history read failed"):
+        ledger.timeline()
+
+    assert len(database.rows) == 2
+    assert database.btc_sequence_unique_index_created is False
+    assert store.last_error is not None
+    assert "duplicate key" in store.last_error.lower()
