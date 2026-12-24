@@ -86,8 +86,8 @@ jobs:
                       out.write(f"- Raw replayed outcomes: **{diagnostic['sample_sizes']['raw_replayed_outcomes']}**\n")
                       out.write(f"- Approximate cross-venue deduplicated representatives: **{diagnostic['sample_sizes']['approx_cross_venue_deduplicated_representatives']}**\n")
                       out.write("\n### Selected cohort progress (50 samples = review eligibility only)\n\n")
-                      out.write("| Candidate cohort | Present / target | Absent | Missing timeframe | Remaining | W/L | Net after fees | Present Wilson 95% | Absent Wilson 95% | Fisher p (exploratory) | Holm p (2 targets) | Eligible for review |\\n")
-                      out.write("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\\n")
+                      out.write("| Candidate cohort | Present / target | Absent | Missing timeframe | Remaining | W/L | Net after fees | Mean present | Mean absent | Mean delta | Present Wilson 95% | Absent Wilson 95% | Fisher p (exploratory) | Holm p (2 targets) | Eligible for review |\\n")
+                      out.write("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\\n")
                       for target in diagnostic.get("sample_targets", []):
                           pnl = target["actual_pnl_when_present"]
                           stats = target["present_vs_absent_statistics"]
@@ -107,7 +107,11 @@ jobs:
                               f"| {target['target_id']} | {target['sample_count']}/{target['target_sample_count']} "
                               f"| {target['observed_absent_count']} | {target['excluded_missing_frame_or_candidate']} "
                               f"| {target['remaining_to_eligibility']} | {pnl['wins']}/{pnl['losses']} "
-                              f"| {pnl['net_pnl_after_fees']} | {present_ci_text} | {absent_ci_text} "
+                              f"| {pnl['net_pnl_after_fees']} "
+                              f"| {stats['present_mean_net_pnl_per_position']} "
+                              f"| {stats['absent_mean_net_pnl_per_position']} "
+                              f"| {stats['mean_net_pnl_difference_present_minus_absent']} "
+                              f"| {present_ci_text} | {absent_ci_text} "
                               f"| {fisher_p if fisher_p is not None else 'n/a'} "
                               f"| {holm_p if holm_p is not None else 'n/a'} "
                               f"| {'YES' if target['eligible_for_review'] else 'NO'} |\\n"
