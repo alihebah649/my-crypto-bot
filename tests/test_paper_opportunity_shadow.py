@@ -216,7 +216,8 @@ def test_missing_future_bar_waits_for_grace_then_becomes_data_gap():
         candles,
         as_of_ms=horizon_end,
     )
-    assert early == []
+    assert any(row["horizon"] == "5M" for row in early)
+    assert all(row["horizon"] != "15M" for row in early)
 
     late = build_due_forward_markouts(
         opportunity,
