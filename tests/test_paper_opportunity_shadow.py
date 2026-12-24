@@ -339,3 +339,41 @@ def test_future_markout_rejects_close_outside_high_low_range():
     assert fifteen["bars_observed"] == 2
     assert fifteen["forward_return_percent"] is None
 
+def test_opportunity_json_schema_accepts_observation_and_all_scalp_markouts():
+    import json
+    from pathlib import Path
+
+    from jsonschema import Draft202012Validator
+
+    schema = json.loads(
+        Path("schemas/paper_opportunity_shadow.v1.schema.json").read_text(encoding="utf-8")
+    )
+    validator = Draft202012Validator(schema)
+    opportunity = _opportunity(score=60.0)
+    validator.validate(opportunity)
+
+    future_candles = [
+        _closed_candle(
+            BASE + index * INTERVAL_MS,
+            high=101.0 + index,
+            low=99.0 - index / 2,
+            close=100.0 + index / 2,
+        )
+        for index in range(1, 7)
+    ]
+    markouts = build_due_forward_markouts(
+        opportunity,
+        future_candles,
+        as_of_ms=BASE + 7 * INTERVAL_MS,
+    )
+    assert [row["horizon"] for row in markouts] == ["5M", "15M", "30M"]
+    for markout in markouts:
+        validator.validate(markout)
+
+
+def test_decision_candle_rejects_invalid_ohlc_or_unaligned_open_time():
+    invalid_close = _closed_candle(BASE, high=101.0, low=99.0, close=102.0)
+    assert _opportunity(candle=invalid_close) is None
+    unaligned = _closed_candle(BASE + 1, high=101.0, low=99.0, close=100.0)
+    assert _opportunity(candle=unaligned, captured_at=BASE + INTERVAL_MS + 2) is None
+
