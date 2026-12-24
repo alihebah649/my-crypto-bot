@@ -403,6 +403,7 @@ class ReplayEntryIntent:
     decision_snapshot_captured_at_ms: int
     market: ReplayMarketConditions
     strategy_snapshot: Mapping[str, Any] | None = None
+    decision_feed_received_at_ms: Mapping[str, int] | None = None
 
     def __post_init__(self) -> None:
         decision = _timestamp(self.decision_time_ms, "decision_time_ms")
@@ -415,6 +416,22 @@ class ReplayEntryIntent:
             raise ReplayDataError(
                 "decision snapshot cannot be captured after decision_time_ms"
             )
+        receipt_times = self.decision_feed_received_at_ms
+        if receipt_times is not None:
+            if not isinstance(receipt_times, Mapping):
+                raise ReplayDataError("decision_feed_received_at_ms must be a mapping")
+            normalized_receipts: dict[str, int] = {}
+            for raw_name, raw_timestamp in receipt_times.items():
+                name = str(raw_name or "").strip().lower()
+                if not name:
+                    raise ReplayDataError("decision feed receipt names must not be empty")
+                received_at = _timestamp(raw_timestamp, f"feed receipt {name}")
+                if received_at > decision:
+                    raise ReplayDataError(
+                        f"decision feed receipt {name} cannot be after decision_time_ms"
+                    )
+                normalized_receipts[name] = received_at
+            object.__setattr__(self, "decision_feed_received_at_ms", normalized_receipts)
         if execution <= decision:
             raise ReplayDataError("execution_time_ms must be later than decision_time_ms")
         symbol = str(self.symbol or "").strip().upper()
@@ -451,6 +468,7 @@ class ReplayAuthorizationCandidate:
     stop_loss: float
     snapshot_captured_at_ms: int
     strategy_snapshot: Mapping[str, Any] | None = None
+    decision_feed_received_at_ms: Mapping[str, int] | None = None
     active_positions: tuple[Mapping[str, Any], ...] = ()
     closed_positions: tuple[Mapping[str, Any], ...] = ()
 
@@ -698,6 +716,7 @@ class PaperLifecycleReplay:
             stop_loss=intent.stop_loss,
             snapshot_captured_at_ms=intent.decision_snapshot_captured_at_ms,
             strategy_snapshot=intent.strategy_snapshot,
+            decision_feed_received_at_ms=intent.decision_feed_received_at_ms,
             active_positions=active_positions,
             closed_positions=closed_positions,
         )
