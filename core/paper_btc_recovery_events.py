@@ -12,6 +12,12 @@ import json
 import math
 from typing import Any, Mapping
 
+from core.paper_risk_overlay import (
+    BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+    btc_recovery_eligible,
+    btc_recovery_stop,
+)
+
 
 SCHEMA_VERSION = 1
 POLICY_VERSION = "BTC_RECOVERY_EVENT_LEDGER_V1"
@@ -135,6 +141,41 @@ def _sanitize_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
     return result
 
 
+def _validate_existing_recovery_eligibility(context: Mapping[str, Any]) -> None:
+    required = {
+        "pnl_percent",
+        "swing_score",
+        "rsi5m",
+        "btc_crashing",
+        "swing_signal",
+        "mtf_aligned_bullish",
+        "ema100_trend",
+    }
+    missing = required - set(context)
+    if missing:
+        raise ValueError(
+            f"recovery eligibility evidence is missing fields: {sorted(missing)}"
+        )
+    score = {
+        "swing_signal": context["swing_signal"],
+        "swing_score": context["swing_score"],
+        "rsi5m": context["rsi5m"],
+        "swing_reasons": ["EMA100_TREND"] if context["ema100_trend"] else [],
+        "mtf_aligned_bullish": context["mtf_aligned_bullish"],
+    }
+    max_drawdown = context.get(
+        "max_drawdown_percent",
+        BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+    )
+    if not btc_recovery_eligible(
+        score,
+        btc_crashing=context["btc_crashing"],
+        pnl_percent=context["pnl_percent"],
+        max_drawdown_percent=max_drawdown,
+    ):
+        raise ValueError("captured evidence does not satisfy the existing BTC recovery criteria")
+
+
 def _event_identity(
     *,
     position_id: str,
@@ -178,18 +219,49 @@ def build_btc_recovery_event(
     event_at_ms, event_at_utc = _timestamp(event_at)
     safe_context = _sanitize_context(context)
 
-    if kind == "ELIGIBILITY_CONFIRMED" and safe_context.get("eligible") is not True:
-        raise ValueError("ELIGIBILITY_CONFIRMED requires eligible=true")
+    if kind == "ELIGIBILITY_CONFIRMED":
+        if safe_context.get("eligible") is not True:
+            raise ValueError("ELIGIBILITY_CONFIRMED requires eligible=true")
+        _validate_existing_recovery_eligibility(safe_context)
     if kind == "ELIGIBILITY_REVOKED" and safe_context.get("eligible") is not False:
         raise ValueError("ELIGIBILITY_REVOKED requires eligible=false")
     if kind == "OVERLAY_ACTIVATED":
+        _validate_existing_recovery_eligibility(safe_context)
+        required_activation = {
+            "entry_price",
+            "current_price",
+            "stop_loss_before",
+            "stop_loss_after",
+            "position_status_before",
+            "position_status_after",
+            "hold_reason",
+        }
+        missing = required_activation - set(safe_context)
+        if missing:
+            raise ValueError(
+                f"OVERLAY_ACTIVATED is missing fields: {sorted(missing)}"
+            )
         if (
-            safe_context.get("position_status_after") != "HOLD"
+            safe_context.get("position_status_before") != "OPEN"
+            or safe_context.get("position_status_after") != "HOLD"
             or safe_context.get("hold_reason") != "BTC_RECOVERY_OVERLAY"
-            or "stop_loss_before" not in safe_context
-            or "stop_loss_after" not in safe_context
+            or safe_context["current_price"] > safe_context["stop_loss_before"]
         ):
-            raise ValueError("OVERLAY_ACTIVATED requires HOLD state and before/after stops")
+            raise ValueError("OVERLAY_ACTIVATED does not match the observed stop-breach transition")
+        expected_stop = btc_recovery_stop(
+            safe_context["entry_price"],
+            max_drawdown_percent=safe_context.get(
+                "max_drawdown_percent",
+                BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+            ),
+        )
+        if not math.isclose(
+            safe_context["stop_loss_after"],
+            expected_stop,
+            rel_tol=1e-9,
+            abs_tol=1e-9,
+        ):
+            raise ValueError("OVERLAY_ACTIVATED emergency stop differs from the existing BTC recovery stop")
     if kind == "OVERLAY_ACTIVE_RECONCILED":
         if safe_context.get("overlay_active") is not True:
             raise ValueError("OVERLAY_ACTIVE_RECONCILED requires overlay_active=true")
@@ -332,6 +404,9 @@ class PaperBtcRecoveryEventLedger:
         sequences = [int(event["event_sequence"]) for event in validated]
         if sequences != list(range(1, len(sequences) + 1)):
             raise ValueError("BTC recovery event sequence has a gap or duplicate")
+        timestamps = [int(event["event_at_ms"]) for event in validated]
+        if timestamps != sorted(timestamps):
+            raise ValueError("BTC recovery event timestamps are not chronological")
         for event in validated:
             event_id = event["event_id"]
             if event_id in self._by_id:
@@ -357,6 +432,8 @@ class PaperBtcRecoveryEventLedger:
             event_at=event_at,
             context=context,
         )
+        if self._events and int(event["event_at_ms"]) < int(self._events[-1]["event_at_ms"]):
+            raise ValueError("BTC recovery event timestamp precedes the latest ledger event")
         existing = self._by_id.get(event["event_id"])
         if existing is not None:
             return {"status": "DUPLICATE", "event": self._copy_event(existing)}
