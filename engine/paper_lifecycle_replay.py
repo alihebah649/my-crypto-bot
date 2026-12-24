@@ -1127,6 +1127,11 @@ class PaperLifecycleReplay:
         prepared_intents = list(intents)
         if any(not isinstance(intent, ReplayEntryIntent) for intent in prepared_intents):
             raise TypeError("all replay intents must be ReplayEntryIntent instances")
+        intent_keys = [self._intent_key(intent) for intent in prepared_intents]
+        if len(intent_keys) != len(set(intent_keys)):
+            raise ReplayDataError(
+                "duplicate symbol/execution-time/trade-mode intent would overwrite authorization"
+            )
         prepared_intents.sort(key=lambda item: (item.decision_time_ms, item.execution_time_ms))
         for intent in prepared_intents:
             execution_bars = [
