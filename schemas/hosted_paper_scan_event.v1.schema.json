@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/alihebah649/my-crypto-bot/blob/main/schemas/hosted_paper_scan_event.v1.schema.json",
+  "title": "Hosted Paper BTC Recovery Scan Event",
+  "description": "Append-only, venue-isolated audit record for the BTC Recovery decision inputs evaluated by a hosted Paper lab.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "evidence_type",
+    "event_kind",
+    "capture_id",
+    "record_id",
+    "venue",
+    "venue_mode",
+    "market_data_policy",
+    "cycle_number",
+    "scan_observed_at",
+    "evaluation_status",
+    "decision_order",
+    "position_id",
+    "symbol",
+    "position_before_overlays",
+    "btc_feed",
+    "btc_score_snapshot",
+    "paper_profit_protection",
+    "btc_recovery",
+    "part8_exit_watchdog"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "evidence_type": { "const": "PAPER_LAB_SCAN_EVENT" },
+    "event_kind": { "const": "BTC_RECOVERY_SCAN" },
+    "capture_id": { "type": "string", "minLength": 1 },
+    "record_id": { "type": "string", "minLength": 1 },
+    "venue": { "enum": ["BYBIT", "OKX"] },
+    "venue_mode": { "type": "string" },
+    "market_data_policy": { "type": "string" },
+    "cycle_number": { "type": "integer", "minimum": 0 },
+    "scan_observed_at": { "type": "number", "exclusiveMinimum": 0 },
+    "evaluation_status": {
+      "enum": [
+        "EVALUATED",
+        "SKIPPED_BTC_CONTEXT_UNAVAILABLE",
+        "SKIPPED_STALE_VENUE_MARK"
+      ]
+    },
+    "block_reason": { "type": ["string", "null"] },
+    "decision_order": {
+      "type": "array",
+      "prefixItems": [
+        { "const": "PAPER_PROFIT_PROTECTION" },
+        { "const": "BTC_RECOVERY" },
+        { "const": "PART8_EXIT_WATCHDOG" }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "position_id": { "type": "string", "minLength": 1 },
+    "symbol": { "const": "BTCUSDT" },
+    "position_before_overlays": {
+      "type": "object",
+      "required": [
+        "status",
+        "trade_mode",
+        "entry_price",
+        "mark_price",
+        "stop_loss_before_overlay",
+        "highest_price",
+        "max_profit_percent",
+        "pnl_percent",
+        "hold_reason"
+      ],
+      "properties": {
+        "status": { "type": "string" },
+        "trade_mode": { "type": "string" },
+        "entry_price": { "type": ["number", "null"] },
+        "mark_price": { "type": ["number", "null"] },
+        "stop_loss_before_overlay": { "type": ["number", "null"] },
+        "highest_price": { "type": ["number", "null"] },
+        "max_profit_percent": { "type": ["number", "null"] },
+        "pnl_percent": { "type": ["number", "null"] },
+        "hold_reason": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "venue_ticker_snapshot": {
+      "type": ["object", "null"],
+      "properties": {
+        "lastPrice": { "type": ["number", "null"] },
+        "bidPrice": { "type": ["number", "null"] },
+        "askPrice": { "type": ["number", "null"] },
+        "quoteVolume": { "type": ["number", "null"] },
+        "received_at": { "type": ["number", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "btc_feed": {
+      "type": "object",
+      "required": [
+        "context_ready",
+        "crashing",
+        "drop_percent",
+        "btc_1h_closed_candles"
+      ],
+      "properties": {
+        "context_ready": { "type": "boolean" },
+        "crashing": { "type": "boolean" },
+        "drop_percent": { "type": ["number", "null"] },
+        "btc_1h_closed_candles": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": ["close_time", "close", "received_at", "is_closed"],
+            "properties": {
+              "open_time": { "type": ["number", "null"] },
+              "close_time": { "type": "number" },
+              "close": { "type": "number", "exclusiveMinimum": 0 },
+              "received_at": { "type": ["number", "null"] },
+              "is_closed": { "const": true }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "btc_score_snapshot": {
+      "type": "object",
+      "required": [
+        "swing_score",
+        "swing_signal",
+        "rsi5m",
+        "swing_reasons",
+        "mtf_aligned_bullish"
+      ],
+      "properties": {
+        "swing_score": { "type": ["number", "null"] },
+        "swing_signal": { "type": "string" },
+        "rsi5m": { "type": ["number", "null"] },
+        "swing_reasons": { "type": "array", "items": { "type": "string" } },
+        "mtf_aligned_bullish": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "btc_score_observed_at": { "type": ["number", "null"] },
+    "btc_score_age_seconds": { "type": ["number", "null"] },
+    "paper_profit_protection": {
+      "type": "object",
+      "required": ["triggered", "applied", "closed_position"],
+      "properties": {
+        "triggered": { "type": "boolean" },
+        "applied": { "type": "boolean" },
+        "closed_position": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "btc_recovery": {
+      "type": "object",
+      "required": [
+        "evaluated",
+        "eligible",
+        "current_at_or_below_existing_stop",
+        "would_apply_before_part8",
+        "max_drawdown_percent",
+        "applied",
+        "emergency_stop",
+        "skipped_due_profit_protection"
+      ],
+      "properties": {
+        "evaluated": { "type": "boolean" },
+        "eligible": { "type": "boolean" },
+        "current_at_or_below_existing_stop": { "type": "boolean" },
+        "would_apply_before_part8": { "type": "boolean" },
+        "max_drawdown_percent": { "type": "number" },
+        "applied": { "type": "boolean" },
+        "emergency_stop": { "type": ["number", "null"] },
+        "skipped_due_profit_protection": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    }
+    ,
+    "part8_exit_watchdog": {
+      "type": "object",
+      "required": [
+        "evaluated",
+        "position_status_after",
+        "closed",
+        "exit_reason",
+        "exit_price",
+        "closed_at",
+        "paper_stop_fill",
+        "paper_stop_price",
+        "paper_observed_price_at_trigger",
+        "paper_stop_reason",
+        "partial_exit_count",
+        "last_partial_exit",
+        "skip_reason"
+      ],
+      "properties": {
+        "evaluated": { "type": "boolean" },
+        "position_status_after": { "type": ["string", "null"] },
+        "closed": { "type": "boolean" },
+        "exit_reason": { "type": ["string", "null"] },
+        "exit_price": { "type": ["number", "null"] },
+        "closed_at": { "type": ["number", "null"] },
+        "paper_stop_fill": { "type": "boolean" },
+        "paper_stop_price": { "type": ["number", "null"] },
+        "paper_observed_price_at_trigger": { "type": ["number", "null"] },
+        "paper_stop_reason": { "type": ["string", "null"] },
+        "partial_exit_count": { "type": "integer", "minimum": 0 },
+        "last_partial_exit": {
+          "type": ["object", "null"],
+          "required": ["quantity", "price", "closed_at"],
+          "properties": {
+            "quantity": { "type": ["number", "null"] },
+            "price": { "type": ["number", "null"] },
+            "closed_at": { "type": ["number", "null"] }
+          },
+          "additionalProperties": false
+        },
+        "skip_reason": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": true
+}

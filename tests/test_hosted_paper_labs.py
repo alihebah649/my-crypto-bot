@@ -1518,6 +1518,204 @@ def test_hosted_profit_protection_closes_position_before_exit_watchdog():
 
 
 
+def _prepare_btc_recovery_scan(lab, now):
+    lab.runtime.update_market(
+        "BTCUSDT",
+        price=100.0,
+        bid=99.99,
+        ask=100.01,
+        spread_percent=0.02,
+        atr=1.0,
+        volume_usdt=1_000_000.0,
+        ema100=95.0,
+    )
+    position = lab.runtime.open_position(
+        "BTCUSDT", 100.0, 95.0, trade_mode="SCALP"
+    )
+    assert position is not None
+    position.stop_loss = 99.5
+    lab.repository.update(position)
+    lab.stream.prices["BTCUSDT"] = 98.9
+    lab.stream.histories[("BTCUSDT", "1h")] = [
+        {
+            "open_time": int((now - age - 3600.0) * 1000),
+            "close_time": int((now - age) * 1000),
+            "open": close,
+            "high": close + 1.0,
+            "low": close - 1.0,
+            "close": close,
+            "volume": 100.0,
+            "is_closed": True,
+            "received_at": now,
+        }
+        for age, close in ((180.0, 100.0), (120.0, 100.0), (60.0, 100.0))
+    ]
+    lab.latest_scores["BTCUSDT"] = {
+        "swing_score": 85,
+        "swing_signal": "BUY",
+        "rsi5m": 40,
+        "swing_reasons": ["EMA100_TREND"],
+        "mtf_aligned_bullish": True,
+    }
+    lab.latest_score_observed_at["BTCUSDT"] = now - 5.0
+    lab.runtime.run_exit_watchdog = lambda: None
+    return position
+
+
+def test_bybit_and_okx_persist_isolated_btc_recovery_scan_events():
+    database = FakeDatabase()
+    runner = _runner(database)
+    try:
+        now = time.time()
+        for venue in ("BYBIT", "OKX"):
+            lab = runner.labs[venue]
+            position = _prepare_btc_recovery_scan(lab, now)
+            lab._update_positions(now)
+
+            recovered = lab.repository.get(position.position_id)
+            assert recovered.status is PositionStatus.HOLD
+            assert recovered.hold_reason == "BTC_RECOVERY_OVERLAY"
+            assert recovered.stop_loss == pytest.approx(98.8)
+
+            # The same position must produce a new, separately keyed scan event
+            # on the next cycle rather than being deduplicated by position_id.
+            lab._update_positions(now + 1.0)
+            evidence_type = f"PAPER_LAB_SCAN_EVENT_{venue}_HOSTED_LAB"
+            event_keys = [
+                key for (kind, key) in database.rows if kind == evidence_type
+            ]
+            assert len(event_keys) == 2
+            events = [lab.scan_events.get_by_identity(key) for key in event_keys]
+            event = next(item for item in events if item["btc_recovery"]["applied"])
+            assert event["venue"] == venue
+            assert event["evaluation_status"] == "EVALUATED"
+            assert event["position_id"] == position.position_id
+            assert event["btc_score_age_seconds"] == pytest.approx(5.0)
+            assert event["btc_feed"]["context_ready"] is True
+            assert len(event["btc_feed"]["btc_1h_closed_candles"]) == 3
+            assert event["btc_recovery"]["eligible"] is True
+            assert event["btc_recovery"]["applied"] is True
+            assert event["btc_recovery"]["emergency_stop"] == pytest.approx(98.8)
+            assert event["part8_exit_watchdog"]["evaluated"] is True
+            assert event["part8_exit_watchdog"]["position_status_after"] == "HOLD"
+            assert event["part8_exit_watchdog"]["closed"] is False
+            assert event["part8_exit_watchdog"]["skip_reason"] is None
+
+        bybit_events = [
+            payload for (kind, _key), payload in database.rows.items()
+            if kind == "PAPER_LAB_SCAN_EVENT_BYBIT_HOSTED_LAB"
+        ]
+        okx_events = [
+            payload for (kind, _key), payload in database.rows.items()
+            if kind == "PAPER_LAB_SCAN_EVENT_OKX_HOSTED_LAB"
+        ]
+        assert len(bybit_events) == len(okx_events) == 2
+        assert all(event["venue"] == "BYBIT" for event in bybit_events)
+        assert all(event["venue"] == "OKX" for event in okx_events)
+        assert {
+            event["capture_id"] for event in bybit_events
+        }.isdisjoint({
+            event["capture_id"] for event in okx_events
+        })
+    finally:
+        runner.close()
+
+
+def test_btc_recovery_scan_event_marks_unavailable_btc_context_as_skipped():
+    database = FakeDatabase()
+    runner = _runner(database)
+    try:
+        now = time.time()
+        lab = runner.labs["BYBIT"]
+        position = _prepare_btc_recovery_scan(lab, now)
+        lab._btc_crash_state = lambda _now: (False, False, None)
+
+        lab._update_positions(now)
+
+        unchanged = lab.repository.get(position.position_id)
+        assert unchanged.status is PositionStatus.OPEN
+        events = [
+            payload for (kind, _key), payload in database.rows.items()
+            if kind == "PAPER_LAB_SCAN_EVENT_BYBIT_HOSTED_LAB"
+        ]
+        assert len(events) == 1
+        event = events[0]
+        assert event["evaluation_status"] == "SKIPPED_BTC_CONTEXT_UNAVAILABLE"
+        assert event["block_reason"] == "BTC_CONTEXT_UNAVAILABLE"
+        assert event["btc_feed"]["context_ready"] is False
+        assert event["btc_recovery"]["evaluated"] is False
+        assert event["btc_recovery"]["eligible"] is False
+        assert event["btc_recovery"]["applied"] is False
+        assert event["part8_exit_watchdog"]["evaluated"] is True
+        assert event["part8_exit_watchdog"]["closed"] is False
+    finally:
+        runner.close()
+
+
+def test_btc_recovery_scan_event_records_actual_part8_stop_fill_result():
+    database = FakeDatabase()
+    runner = _runner(database)
+    try:
+        now = time.time()
+        lab = runner.labs["BYBIT"]
+        position = _prepare_btc_recovery_scan(lab, now)
+        lab._btc_crash_state = lambda _now: (False, False, None)
+
+        def simulated_part8_stop():
+            current = lab.repository.get(position.position_id)
+            decision = PositionExitDecision(
+                True,
+                PositionExitReason.STOP_LOSS,
+                current.current_price,
+                "simulated Part-8 stop decision for event-capture test",
+            )
+            lab.runtime.facade.execute_decision(position.position_id, decision)
+
+        lab.runtime.run_exit_watchdog = simulated_part8_stop
+        lab._update_positions(now)
+
+        closed = lab.repository.get(position.position_id)
+        assert closed.status is PositionStatus.CLOSED
+        event = next(
+            payload for (kind, _key), payload in database.rows.items()
+            if kind == "PAPER_LAB_SCAN_EVENT_BYBIT_HOSTED_LAB"
+        )
+        part8 = event["part8_exit_watchdog"]
+        assert part8["evaluated"] is True
+        assert part8["closed"] is True
+        assert part8["position_status_after"] == "CLOSED"
+        assert part8["exit_reason"] == "STOP_LOSS"
+        assert part8["exit_price"] == pytest.approx(99.5)
+        assert part8["paper_stop_fill"] is True
+        assert part8["paper_stop_price"] == pytest.approx(99.5)
+        assert part8["paper_observed_price_at_trigger"] == pytest.approx(98.9)
+        assert part8["paper_stop_reason"] == "STOP_LOSS"
+        assert part8["skip_reason"] is None
+    finally:
+        runner.close()
+
+
+def test_scan_event_persistence_failure_never_blocks_btc_recovery():
+    runner = _runner(FakeDatabase())
+    lab = runner.labs["BYBIT"]
+    try:
+        now = time.time()
+        position = _prepare_btc_recovery_scan(lab, now)
+
+        def fail_event_write(_records):
+            raise OSError("diagnostic store unavailable")
+
+        lab.scan_events.append_many = fail_event_write
+        lab._update_positions(now)
+
+        recovered = lab.repository.get(position.position_id)
+        assert recovered.status is PositionStatus.HOLD
+        assert recovered.hold_reason == "BTC_RECOVERY_OVERLAY"
+        assert recovered.stop_loss == pytest.approx(98.8)
+    finally:
+        runner.close()
+
+
 def test_hosted_lab_allows_opposite_lane_but_blocks_same_lane_position():
     runner = _runner(FakeDatabase())
     lab = runner.labs["BYBIT"]
