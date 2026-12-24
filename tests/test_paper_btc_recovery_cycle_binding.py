@@ -331,7 +331,7 @@ def test_evidence_store_failure_does_not_block_original_exit_watchdog(tmp_path):
 
     assert result["observation"]["status"] == "OBSERVER_ERROR"
     assert result["observation"]["reason"] == "BTC_RECOVERY_OBSERVATION_FAILED"
-    assert result["observation"]["error_type"] == "OSError"
+    assert result["observation"]["error_type"] == "RuntimeError"
     assert result["exit_watchdog_result"] == "ORIGINAL_WATCHDOG_RAN"
     assert watchdog_calls == ["called"]
 
