@@ -47,9 +47,12 @@ def test_returns_rolling_return_correlation_for_active_venue_positions():
     repository = PositionRepository()
     repository.add(_open_position())
     base = [100.0 + index + (index % 5) * 0.25 for index in range(70)]
+    shared_now_ms = time.time() * 1000.0
     histories = {
-        "ETHUSDT": _closed_candles(base),
-        "BTCUSDT": _closed_candles([value * 1.7 for value in base]),
+        "ETHUSDT": _closed_candles(base, now_ms=shared_now_ms),
+        "BTCUSDT": _closed_candles(
+            [value * 1.7 for value in base], now_ms=shared_now_ms
+        ),
     }
     provider = KlineCorrelationProvider(
         repository=repository,
