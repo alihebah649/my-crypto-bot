@@ -765,6 +765,7 @@ class PaperOpportunityShadowLedger:
             or mode not in HORIZONS_BY_MODE
             or not action
             or score is None
+            or not 0.0 <= score <= 100.0
             or threshold is None
             or record.get("entry_threshold") != threshold
             or margin is None
