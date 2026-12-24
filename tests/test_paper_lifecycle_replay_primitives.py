@@ -940,8 +940,8 @@ def test_candidate_generator_uses_main_four_bar_5m_minimum_not_hosted_twenty():
         interval = intervals[timeframe]
         history["BTCUSDT"][timeframe] = [
             _row(
-                decision - ((count - index) * interval) + 1,
-                decision - ((count - index - 1) * interval),
+                decision - ((count - index) * interval),
+                decision - 1 - ((count - index - 1) * interval),
                 opening=100.0,
                 high=100.5,
                 low=99.5,
