@@ -4,7 +4,7 @@ from core.paper_opportunity_shadow import (
     DEFAULT_FINALIZATION_GRACE_MS,
     INTERVAL_MS,
     build_due_forward_markouts,
-    build_near_miss_opportunity,
+    build_near_threshold_opportunity,
 )
 
 
@@ -35,7 +35,7 @@ def _opportunity(
     decision_candle = candle or _closed_candle(
         BASE, high=101.0, low=99.0, close=100.0
     )
-    return build_near_miss_opportunity(
+    return build_near_threshold_opportunity(
         venue=venue,
         symbol="BTCUSDT",
         trade_mode=mode,
@@ -73,8 +73,15 @@ def test_non_buy_at_or_above_threshold_is_still_observed_as_not_selected():
     assert record["legacy_signal"] == "HOLD"
 
 
-def test_buy_candidates_are_left_to_existing_entry_v2_capture_and_funnel():
-    assert _opportunity(signal="BUY", score=75.0) is None
+def test_buy_and_non_buy_near_threshold_samples_share_markout_model_but_keep_selection_state():
+    selected = _opportunity(signal="BUY", score=75.0)
+    rejected = _opportunity(signal="HOLD", score=75.0)
+    assert selected is not None
+    assert rejected is not None
+    assert selected["selection_status"] == "SELECTED_BY_LEGACY_SIGNAL"
+    assert rejected["selection_status"] == "NOT_SELECTED_BY_LEGACY_SIGNAL"
+    assert selected["score_band"] == "LEGACY_BUY_CANDIDATE"
+    assert selected["capture_id"] != rejected["capture_id"]
 
 
 def test_capture_requires_a_closed_5m_candle_and_never_uses_future_candle():
@@ -104,6 +111,9 @@ def test_capture_identity_is_stable_within_one_venue_symbol_lane_5m_window():
     first = _opportunity(captured_at=BASE + INTERVAL_MS + 1_000, score=58.0)
     second = _opportunity(captured_at=BASE + INTERVAL_MS + 20_000, score=61.0)
     assert first["capture_id"] == second["capture_id"]
+    assert first["capture_id"] != _opportunity(
+        signal="BUY", captured_at=BASE + INTERVAL_MS + 1_000
+    )["capture_id"]
     assert first["capture_id"] != _opportunity(
         venue="BYBIT", captured_at=BASE + INTERVAL_MS + 1_000
     )["capture_id"]
