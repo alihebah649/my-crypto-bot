@@ -1,0 +1,42 @@
+name: Paper Venue Restore Preflight Tests
+
+on:
+  pull_request:
+    paths:
+      - "scripts/paper_venue_restore_preflight.py"
+      - "scripts/neon_paper_state_preflight.py"
+      - "tests/test_paper_venue_restore_preflight.py"
+      - "tests/test_neon_paper_state_preflight.py"
+      - "core/paper_execution_adapter.py"
+      - "core/paper_lab_state.py"
+      - "trade_manager/repository.py"
+      - ".github/workflows/paper-venue-restore-preflight.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paper-venue-restore-preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout tested ref
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          fetch-depth: 1
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
+      - name: Run three-venue read-only restore preflight tests
+        run: |
+          python -m pytest -q \
+            tests/test_paper_venue_restore_preflight.py \
+            tests/test_neon_paper_state_preflight.py
