@@ -600,7 +600,7 @@ def test_historical_candidate_generator_uses_closed_bars_and_next_5m_open(monkey
     for timeframe, (count, interval_ms) in intervals.items():
         data["BTCUSDT"][timeframe] = [
             _row(
-                decision - 1_000 - ((count - index) * interval_ms),
+                decision - 1_000 - ((count - index) * interval_ms) + 1,
                 decision - 1_000 - ((count - index - 1) * interval_ms),
                 opening=100.0,
                 high=102.0,
