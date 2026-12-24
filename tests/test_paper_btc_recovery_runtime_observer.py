@@ -7,7 +7,13 @@ import pytest
 from core.paper_btc_recovery_events import PaperBtcRecoveryEventLedger
 from core.paper_btc_recovery_runtime_observer import PaperBtcRecoveryRuntimeObserver
 from core.paper_risk_overlay import BTC_RECOVERY_MAX_DRAWDOWN_PERCENT, btc_recovery_stop
-from trade_manager.models import PositionStatus
+from trade_manager.models import (
+    Position,
+    PositionCloseReason,
+    PositionSide,
+    PositionStatus,
+)
+from trade_manager.repository import PositionRepository
 from trade_manager.shadow_integration import ShadowTradeManagerRuntime
 
 
@@ -354,3 +360,158 @@ def test_inconsistent_recovery_hold_marker_is_a_state_conflict(
     }]
     assert ledger.timeline(position_id=position.position_id) == []
     assert store.append_calls == 0
+
+
+def test_multiple_btc_positions_keep_independent_lifecycles_across_restart(tmp_path):
+    repository_path = tmp_path / "positions.json"
+    repository1 = PositionRepository(str(repository_path))
+    first = Position(
+        position_id="btc-paper-position-a",
+        symbol="BTCUSDT",
+        side=PositionSide.LONG,
+        status=PositionStatus.OPEN,
+        quantity=0.01,
+        entry_price=100.0,
+        current_price=99.0,
+        stop_loss=99.5,
+        take_profit=None,
+    )
+    second = Position(
+        position_id="btc-paper-position-b",
+        symbol="BTCUSDT",
+        side=PositionSide.LONG,
+        status=PositionStatus.OPEN,
+        quantity=0.02,
+        entry_price=100.0,
+        current_price=99.0,
+        stop_loss=99.5,
+        take_profit=None,
+    )
+    repository1.add(first)
+    repository1.add(second)
+
+    store = MemoryEvidenceStore()
+    ledger1 = PaperBtcRecoveryEventLedger(store)
+    observer1 = PaperBtcRecoveryRuntimeObserver(ledger1, enabled=True)
+
+    first_cycle = observer1.observe_cycle(
+        repository=repository1,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:20:00+00:00",
+    )
+    assert first_cycle["events_recorded"] == 2
+    assert ledger1.phase(first.position_id) == "ELIGIBLE"
+    assert ledger1.phase(second.position_id) == "ELIGIBLE"
+    assert [event["event_sequence"] for event in ledger1.timeline()] == [1, 2]
+
+    # Only position A receives the existing BTC Recovery HOLD marker.
+    held = repository1.get(first.position_id)
+    assert held is not None
+    held.metadata["initial_stop_loss"] = held.stop_loss
+    held.stop_loss = btc_recovery_stop(held.entry_price)
+    held.status = PositionStatus.HOLD
+    held.entered_hold_at = 1_798_192_200.0
+    held.hold_reason = "BTC_RECOVERY_OVERLAY"
+    held.metadata["paper_risk_overlay"] = "BTC_RECOVERY"
+    held.metadata["btc_recovery_emergency_stop"] = held.stop_loss
+    repository1.update(held)
+
+    second_cycle = observer1.observe_cycle(
+        repository=repository1,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:21:00+00:00",
+    )
+    assert second_cycle["events_recorded"] == 1
+    assert ledger1.phase(first.position_id) == "OVERLAY_ACTIVE"
+    assert ledger1.phase(second.position_id) == "ELIGIBLE"
+    assert [
+        event["event_type"]
+        for event in ledger1.timeline(position_id=first.position_id)
+    ] == ["ELIGIBILITY_CONFIRMED", "OVERLAY_ACTIVATED"]
+    assert [
+        event["event_type"]
+        for event in ledger1.timeline(position_id=second.position_id)
+    ] == ["ELIGIBILITY_CONFIRMED"]
+
+    # Repeated polling must not add events to either position.
+    repeated = observer1.observe_cycle(
+        repository=repository1,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:21:30+00:00",
+    )
+    assert repeated["events_recorded"] == 0
+    assert len(ledger1.timeline()) == 3
+
+    # Both the Paper repository and event ledger are reconstructed independently.
+    repository2 = PositionRepository(str(repository_path))
+    ledger2 = PaperBtcRecoveryEventLedger(store)
+    observer2 = PaperBtcRecoveryRuntimeObserver(ledger2, enabled=True)
+    restored = observer2.observe_cycle(
+        repository=repository2,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:22:00+00:00",
+    )
+    assert restored["events_recorded"] == 0
+    assert ledger2.phase(first.position_id) == "OVERLAY_ACTIVE"
+    assert ledger2.phase(second.position_id) == "ELIGIBLE"
+    assert [event["event_sequence"] for event in ledger2.timeline()] == [1, 2, 3]
+
+    # Close both independent positions. Their terminal events must retain the
+    # global sequence while each position's own lifecycle remains valid.
+    closed_first = repository2.get(first.position_id)
+    closed_second = repository2.get(second.position_id)
+    assert closed_first is not None and closed_second is not None
+    closed_first.status = PositionStatus.CLOSED
+    closed_first.realized_pnl = -0.20
+    closed_first.close_reason = PositionCloseReason.RECOVERY_FAILED
+    closed_first.closed_at = 1_798_192_260.0
+    closed_first.exit_metadata["exit_price"] = 99.0
+    repository2.update(closed_first)
+
+    closed_second.status = PositionStatus.CLOSED
+    closed_second.realized_pnl = 0.15
+    closed_second.close_reason = PositionCloseReason.TAKE_PROFIT
+    closed_second.closed_at = 1_798_192_261.0
+    closed_second.exit_metadata["exit_price"] = 100.3
+    repository2.update(closed_second)
+
+    close_cycle = observer2.observe_cycle(
+        repository=repository2,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:23:00+00:00",
+    )
+    assert close_cycle["events_recorded"] == 2
+    assert ledger2.phase(first.position_id) == "CLOSED"
+    assert ledger2.phase(second.position_id) == "CLOSED"
+    assert [event["event_sequence"] for event in ledger2.timeline()] == [
+        1, 2, 3, 4, 5
+    ]
+    assert [
+        event["event_type"]
+        for event in ledger2.timeline(position_id=first.position_id)
+    ] == ["ELIGIBILITY_CONFIRMED", "OVERLAY_ACTIVATED", "POSITION_CLOSED"]
+    assert [
+        event["event_type"]
+        for event in ledger2.timeline(position_id=second.position_id)
+    ] == ["ELIGIBILITY_CONFIRMED", "POSITION_CLOSED"]
+    closed_events = {
+        event["position_id"]: event
+        for event in ledger2.timeline()
+        if event["event_type"] == "POSITION_CLOSED"
+    }
+    assert closed_events[first.position_id]["context"]["realized_pnl"] == pytest.approx(-0.20)
+    assert closed_events[second.position_id]["context"]["realized_pnl"] == pytest.approx(0.15)
+
+    final_repeat = observer2.observe_cycle(
+        repository=repository2,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:24:00+00:00",
+    )
+    assert final_repeat["events_recorded"] == 0
+    assert len(ledger2.timeline()) == 5
