@@ -1617,6 +1617,35 @@ def test_bybit_and_okx_persist_isolated_btc_recovery_scan_events():
         runner.close()
 
 
+def test_btc_recovery_scan_event_marks_unavailable_btc_context_as_skipped():
+    database = FakeDatabase()
+    runner = _runner(database)
+    try:
+        now = time.time()
+        lab = runner.labs["BYBIT"]
+        position = _prepare_btc_recovery_scan(lab, now)
+        lab._btc_crash_state = lambda _now: (False, False, None)
+
+        lab._update_positions(now)
+
+        unchanged = lab.repository.get(position.position_id)
+        assert unchanged.status is PositionStatus.OPEN
+        events = [
+            payload for (kind, _key), payload in database.rows.items()
+            if kind == "PAPER_LAB_SCAN_EVENT_BYBIT_HOSTED_LAB"
+        ]
+        assert len(events) == 1
+        event = events[0]
+        assert event["evaluation_status"] == "SKIPPED_BTC_CONTEXT_UNAVAILABLE"
+        assert event["block_reason"] == "BTC_CONTEXT_UNAVAILABLE"
+        assert event["btc_feed"]["context_ready"] is False
+        assert event["btc_recovery"]["evaluated"] is False
+        assert event["btc_recovery"]["eligible"] is False
+        assert event["btc_recovery"]["applied"] is False
+    finally:
+        runner.close()
+
+
 def test_scan_event_persistence_failure_never_blocks_btc_recovery():
     runner = _runner(FakeDatabase())
     lab = runner.labs["BYBIT"]
