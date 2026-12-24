@@ -754,3 +754,15 @@ def test_prospective_7c_review_eligibility_requires_50_present_and_absent_per_ve
     assert scalp["venue_results"]["BYBIT"]["PROSPECTIVE_HOLDOUT"]["eligible_for_review"] is False
     assert result["status"] == "REVIEW_ELIGIBLE_AT_LEAST_ONE_VENUE"
 
+def test_build_report_includes_preregistered_holdout_without_database_access():
+    report = replay.build_report([], [], window_days=90)
+
+    assert report["schema_version"] == 4
+    assert report["window_days"] == 90
+    holdout = report["prospective_7c_validation"]
+    assert holdout["status"] == "NOT_STARTED_CUTOFF_IN_FUTURE"
+    assert holdout["cutoff_utc"] == "2027-01-02T00:00:00Z"
+    assert len(holdout["hypotheses"]) == 2
+    for hypothesis in holdout["hypotheses"]:
+        assert set(hypothesis["venue_results"]) == {"MAIN", "BYBIT", "OKX"}
+
