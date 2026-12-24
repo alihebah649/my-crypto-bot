@@ -78,12 +78,25 @@ class PaperBtcRecoveryRuntimeObserver:
             metadata = {}
         if not isinstance(metadata, Mapping):
             raise ValueError("BTC Recovery observer position metadata must be an object")
+        exit_metadata = getattr(position, "exit_metadata", {})
+        if exit_metadata is None:
+            exit_metadata = {}
+        if not isinstance(exit_metadata, Mapping):
+            raise ValueError("BTC Recovery observer position exit_metadata must be an object")
+        raw_exit_price = exit_metadata.get("exit_price")
+        try:
+            recorded_exit_price = float(raw_exit_price)
+        except (TypeError, ValueError, OverflowError):
+            recorded_exit_price = 0.0
+        if not math.isfinite(recorded_exit_price) or recorded_exit_price <= 0:
+            recorded_exit_price = 0.0
         return {
             "position_id": position_id,
             "symbol": symbol,
             "status": _status_name(getattr(position, "status", None)),
             "entry_price": _finite_position_number(position, "entry_price", positive=True),
             "current_price": _finite_position_number(position, "current_price"),
+            "exit_price": recorded_exit_price,
             "stop_loss": _finite_position_number(position, "stop_loss"),
             "quantity": _finite_position_number(position, "quantity", positive=True),
             "realized_pnl": _finite_position_number(position, "realized_pnl"),
@@ -173,8 +186,9 @@ class PaperBtcRecoveryRuntimeObserver:
                         "quantity": snapshot["quantity"],
                         "close_reason": snapshot["close_reason"],
                     }
-                    if snapshot["current_price"] > 0:
-                        close_context["exit_price"] = snapshot["current_price"]
+                    close_price = snapshot["exit_price"] or snapshot["current_price"]
+                    if close_price > 0:
+                        close_context["exit_price"] = close_price
                     result = self.ledger.record_position_closed(
                         position_id=position_id,
                         event_at=observed_at,
