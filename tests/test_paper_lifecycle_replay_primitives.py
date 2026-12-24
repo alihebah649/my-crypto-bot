@@ -161,3 +161,16 @@ def test_replay_clock_rejects_backwards_time_and_recursive_activation():
         with pytest.raises(RuntimeError, match="recursively"):
             with clock.activate():
                 pass
+
+
+def test_candle_book_rejects_duplicate_buckets_after_symbol_normalization():
+    with pytest.raises(ReplayDataError, match="duplicate normalized"):
+        HistoricalCandleBook({
+            "btcusdt": {"5m": [_row(1000, 1299)]},
+            "BTCUSDT": {"5m": [_row(2000, 2299)]},
+        })
+
+
+def test_candle_book_rejects_non_iterable_candle_rows_with_domain_error():
+    with pytest.raises(ReplayDataError, match="must be iterable"):
+        HistoricalCandleBook({"BTCUSDT": {"5m": None}})
