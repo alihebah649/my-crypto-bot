@@ -1611,6 +1611,45 @@ class PaperLifecycleReplay:
         }
 
 
+def run_historical_paper_replay(
+    book: HistoricalCandleBook,
+    *,
+    venue: str,
+    decision_snapshots: Sequence[ReplayDecisionSnapshot],
+    execution_market_conditions: Mapping[tuple[str, int], ReplayMarketConditions],
+    entry_authorizer: Any,
+    initial_cash: float = 1000.0,
+    fee_rate: float = 0.001,
+    slippage_rate: float = 0.0005,
+    risk_config: Any = None,
+    minimum_history: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Run candidate discovery and Paper lifecycle replay as one offline job."""
+    generated = generate_replay_entry_intents(
+        book,
+        venue=venue,
+        decision_snapshots=decision_snapshots,
+        execution_market_conditions=execution_market_conditions,
+        minimum_history=minimum_history,
+    )
+    replay = PaperLifecycleReplay(
+        book,
+        venue=venue,
+        entry_authorizer=entry_authorizer,
+        initial_cash=initial_cash,
+        fee_rate=fee_rate,
+        slippage_rate=slippage_rate,
+        risk_config=risk_config,
+        market_conditions=execution_market_conditions,
+    )
+    report = replay.run(generated["intents"])
+    report["candidate_scan"] = {
+        "expected_market_data_source": generated["expected_market_data_source"],
+        **dict(generated["counts"]),
+    }
+    return report
+
+
 def compare_replay_to_actual_paper_outcomes(
     replay_report: Mapping[str, Any],
     actual_outcomes: Sequence[Mapping[str, Any]],
