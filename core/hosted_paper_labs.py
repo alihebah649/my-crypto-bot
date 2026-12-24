@@ -74,6 +74,9 @@ class _DisabledEvidenceStore:
     def append(self, _record: Mapping[str, Any]) -> bool:
         return False
 
+    def append_many(self, _records: Any) -> int:
+        return 0
+
     def close(self) -> None:
         return None
 
@@ -201,6 +204,8 @@ class _VenueLab:
         self.configured_scan_batch_size = self.scan_batch_size
         self.scan_cursor = 0
         self.latest_scores: dict[str, dict[str, Any]] = {}
+        self.latest_score_observed_at: dict[str, float] = {}
+        self._scan_event_sequence = 0
         self.cycles = 0
         self.scored_symbols = 0
         self.entry_candidates = 0
@@ -266,6 +271,7 @@ class _VenueLab:
             restored = False
             self.outcomes = _DisabledEvidenceStore(max_records=10_000)
             self.entry_captures = _DisabledEvidenceStore(max_records=2_000)
+            self.scan_events = _DisabledEvidenceStore(max_records=50_000)
         else:
             if not database_url:
                 raise ValueError("database_url is required outside monitor-only mode")
@@ -310,6 +316,15 @@ class _VenueLab:
                     "adaptive_scalp_shadow",
                     "closed_candle_windows",
                 ),
+            )
+            # Keep ordered BTC Recovery inputs independently from entry and
+            # outcome evidence. This audit stream never influences trading.
+            self.scan_events = PostgresEvidenceStore(
+                database_url,
+                evidence_type=f"PAPER_LAB_SCAN_EVENT_{venue}_HOSTED_LAB",
+                max_records=50_000,
+                connect_factory=outcome_connect_factory,
+                compress_fields=("btc_1h_closed_candles", "btc_score_snapshot"),
             )
         self.runtime = ShadowTradeManagerRuntime(
             initial_cash=initial_cash,
@@ -668,6 +683,205 @@ class _VenueLab:
         current = float(recent[-1]["close"])
         drop_percent = (current - recent_high) / recent_high * 100.0
         return True, drop_percent <= -3.0, drop_percent
+
+    @staticmethod
+    def _event_float(value: Any) -> float | None:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+
+    def _closed_btc_1h_event_candles(self, now: float) -> list[dict[str, Any]]:
+        """Return the exact last three confirmed BTC 1h closes for audit."""
+        if self.stream is None:
+            return []
+        rows = self.stream.get_kline_history("BTCUSDT", "1h", 60)
+        now_ms = float(now) * 1000.0
+        closed: list[dict[str, Any]] = []
+        for row in rows or ():
+            if not isinstance(row, Mapping):
+                continue
+            if (
+                ("is_closed" in row and not isinstance(row.get("is_closed"), bool))
+                or row.get("is_closed") is False
+            ):
+                continue
+            close_time = self._event_float(row.get("close_time"))
+            close_price = self._event_float(row.get("close"))
+            if (
+                close_time is None
+                or close_time <= 0.0
+                or close_time >= now_ms
+                or close_price is None
+                or close_price <= 0.0
+            ):
+                continue
+            closed.append({
+                "open_time": self._event_float(row.get("open_time")),
+                "close_time": close_time,
+                "close": close_price,
+                "received_at": self._event_float(row.get("received_at")),
+                "is_closed": True,
+            })
+        return closed[-3:]
+
+    def _build_btc_recovery_scan_event(
+        self,
+        position: Any,
+        *,
+        now: float,
+        ticker: Mapping[str, Any] | None,
+        btc_ready: bool,
+        btc_crashing: bool,
+        btc_drop_percent: float | None,
+        protection: Mapping[str, Any] | None,
+        evaluation_status: str = "EVALUATED",
+        block_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Capture venue-local decision inputs without influencing trading."""
+        self._scan_event_sequence += 1
+        position_id = str(position.position_id)
+        current = self._event_float(position.current_price)
+        entry = self._event_float(position.entry_price)
+        stop = self._event_float(position.stop_loss)
+        pnl_percent = (
+            (current - entry) / entry * 100.0
+            if current is not None and entry is not None and entry > 0.0
+            else None
+        )
+        score = self.latest_scores.get("BTCUSDT", {})
+        score = score if isinstance(score, Mapping) else {}
+        score_observed_at = self._event_float(
+            self.latest_score_observed_at.get("BTCUSDT")
+        )
+        score_age = float(now) - score_observed_at if score_observed_at is not None else None
+        score_snapshot = {
+            "swing_score": self._event_float(score.get("swing_score")),
+            "swing_signal": str(score.get("swing_signal") or "").upper(),
+            "rsi5m": self._event_float(score.get("rsi5m")),
+            "swing_reasons": [
+                str(reason) for reason in (score.get("swing_reasons") or [])
+            ] if isinstance(score.get("swing_reasons") or [], (list, tuple)) else [],
+            "mtf_aligned_bullish": bool(score.get("mtf_aligned_bullish")),
+        }
+        protection_snapshot = dict(protection or {})
+        recovery_evaluated = evaluation_status == "EVALUATED"
+        recovery_eligible = bool(
+            recovery_evaluated
+            and btc_ready
+            and entry is not None
+            and pnl_percent is not None
+            and btc_recovery_eligible(
+                score_snapshot,
+                btc_crashing=btc_crashing,
+                pnl_percent=pnl_percent,
+                max_drawdown_percent=BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+            )
+        )
+        stop_condition = bool(
+            current is not None and stop is not None and current <= stop
+        )
+        protection_triggered = bool(protection_snapshot.get("triggered", False))
+        ticker_snapshot = None
+        if isinstance(ticker, Mapping):
+            ticker_snapshot = {
+                "lastPrice": self._event_float(ticker.get("lastPrice")),
+                "bidPrice": self._event_float(ticker.get("bidPrice")),
+                "askPrice": self._event_float(ticker.get("askPrice")),
+                "quoteVolume": self._event_float(ticker.get("quoteVolume")),
+                "received_at": self._event_float(ticker.get("received_at")),
+            }
+        return {
+            "schema_version": 1,
+            "evidence_type": "PAPER_LAB_SCAN_EVENT",
+            "event_kind": "BTC_RECOVERY_SCAN",
+            "record_id": (
+                f"{self.venue}:{position_id}:{self.cycles}:"
+                f"{self._scan_event_sequence}:{int(float(now) * 1000)}"
+            ),
+            "venue": self.venue,
+            "venue_mode": f"{self.venue}_HOSTED_PAPER_LAB",
+            "market_data_policy": f"ISOLATED_{self.venue}_WEBSOCKET",
+            "cycle_number": int(self.cycles),
+            "scan_observed_at": float(now),
+            "evaluation_status": str(evaluation_status),
+            "block_reason": block_reason,
+            "decision_order": [
+                "PAPER_PROFIT_PROTECTION",
+                "BTC_RECOVERY",
+                "PART8_EXIT_WATCHDOG",
+            ],
+            "position_id": position_id,
+            "symbol": str(position.symbol).upper(),
+            "position_before_overlays": {
+                "status": str(getattr(position.status, "name", position.status)),
+                "trade_mode": str(
+                    position.entry_metadata.get(
+                        "trade_mode", position.metadata.get("trade_mode", "UNKNOWN")
+                    )
+                ).upper(),
+                "entry_price": entry,
+                "mark_price": current,
+                "stop_loss_before_overlay": stop,
+                "highest_price": self._event_float(position.highest_price),
+                "max_profit_percent": self._event_float(position.max_profit_percent),
+                "pnl_percent": pnl_percent,
+                "hold_reason": str(position.hold_reason or ""),
+            },
+            "venue_ticker_snapshot": ticker_snapshot,
+            "btc_feed": {
+                "context_ready": bool(btc_ready),
+                "crashing": bool(btc_crashing),
+                "drop_percent": self._event_float(btc_drop_percent),
+                "btc_1h_closed_candles": self._closed_btc_1h_event_candles(now),
+            },
+            "btc_score_snapshot": score_snapshot,
+            "btc_score_observed_at": score_observed_at,
+            "btc_score_age_seconds": self._event_float(score_age),
+            "paper_profit_protection": {
+                **protection_snapshot,
+                "triggered": protection_triggered,
+                "applied": False,
+                "closed_position": False,
+            },
+            "btc_recovery": {
+                "evaluated": recovery_evaluated,
+                "eligible": recovery_eligible,
+                "current_at_or_below_existing_stop": stop_condition,
+                "would_apply_before_part8": bool(
+                    recovery_eligible and stop_condition and not protection_triggered
+                ),
+                "max_drawdown_percent": BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+                "applied": False,
+                "emergency_stop": None,
+                "skipped_due_profit_protection": False,
+            },
+        }
+
+    def _persist_scan_events(self, records: list[dict[str, Any]]) -> None:
+        """Append audit events after lifecycle decisions; failures are non-fatal."""
+        if not records:
+            return
+        try:
+            append_many = getattr(self.scan_events, "append_many", None)
+            if callable(append_many):
+                append_many(records)
+            else:
+                for record in records:
+                    self.scan_events.append(record)
+            if self.scan_events.last_error:
+                logger.warning(
+                    "[HOSTED-PAPER-LAB] scan-event persistence failed venue=%s error=%s",
+                    self.venue,
+                    self.scan_events.last_error,
+                )
+        except Exception as exc:
+            logger.exception(
+                "[HOSTED-PAPER-LAB] scan-event writer raised venue=%s error=%s",
+                self.venue,
+                type(exc).__name__,
+            )
 
     def _active_trade_modes(self, symbol: str) -> set[str]:
         active_statuses = {
@@ -1154,12 +1368,18 @@ class _VenueLab:
         # price is ever passed into a Bybit/OKX Trade Manager runtime.
         active_positions = list(self.repository.get_open_positions())
         all_position_prices_fresh = True
+        ticker_snapshots: dict[str, Mapping[str, Any] | None] = {}
         for position in active_positions:
+            position_key = str(position.position_id)
             ticker = self.stream.get_latest_ticker(position.symbol)
             if not isinstance(ticker, Mapping) or not self._ticker_is_fresh(ticker, now):
+                ticker_snapshots[position_key] = (
+                    dict(ticker) if isinstance(ticker, Mapping) else None
+                )
                 all_position_prices_fresh = False
                 continue
             price = float(ticker.get("lastPrice") or 0.0)
+            ticker_snapshots[position_key] = dict(ticker)
             if price <= 0.0:
                 all_position_prices_fresh = False
                 continue
@@ -1174,9 +1394,10 @@ class _VenueLab:
                 volume_usdt=float(ticker.get("quoteVolume") or 0.0),
                 ema100=float(score.get("ema100") or 0.0),
             )
+        scan_events: list[dict[str, Any]] = []
         if active_positions and all_position_prices_fresh:
             changed_by_overlay = False
-            btc_ready, btc_crashing, _btc_drop = self._btc_crash_state(now)
+            btc_ready, btc_crashing, btc_drop = self._btc_crash_state(now)
 
             # Mirror MAIN's profit-protection overlay before the Part-8
             # watchdog. Each decision uses this lab's own venue mark price.
@@ -1217,6 +1438,17 @@ class _VenueLab:
                     highest_price=position.highest_price,
                     max_profit_percent=position.max_profit_percent,
                 )
+                scan_event = None
+                if str(position.symbol).upper() == "BTCUSDT":
+                    scan_event = self._build_btc_recovery_scan_event(
+                        position,
+                        now=now,
+                        ticker=ticker_snapshots.get(str(position.position_id)),
+                        btc_ready=btc_ready,
+                        btc_crashing=btc_crashing,
+                        btc_drop_percent=btc_drop,
+                        protection=protection,
+                    )
                 if protection.get("triggered"):
                     detail = {
                         "position_id": str(position.position_id),
@@ -1236,16 +1468,28 @@ class _VenueLab:
                     result = self.runtime.facade.execute_decision(
                         position.position_id, decision
                     )
-                    if result is not None and result.status is PositionStatus.CLOSED:
+                    closed_by_protection = bool(
+                        result is not None and result.status is PositionStatus.CLOSED
+                    )
+                    if closed_by_protection:
                         result.exit_metadata["paper_profit_protection"] = True
                         result.exit_metadata["paper_profit_protection_detail"] = detail
                         self.repository.update(result)
                         changed_by_overlay = True
+                    if scan_event is not None:
+                        scan_event["paper_profit_protection"]["applied"] = True
+                        scan_event["paper_profit_protection"]["closed_position"] = (
+                            closed_by_protection
+                        )
+                        scan_event["btc_recovery"]["skipped_due_profit_protection"] = True
+                        scan_events.append(scan_event)
                     continue
 
                 # MAIN's BTC recovery overlay is restricted to BTCUSDT and is
-                # evaluated only with this venue's own fresh BTC signal/price.
+                # evaluated only with this lab's own fresh BTC signal/price.
                 if str(position.symbol).upper() != "BTCUSDT" or not btc_ready:
+                    if scan_event is not None:
+                        scan_events.append(scan_event)
                     continue
                 score = self.latest_scores.get("BTCUSDT", {})
                 pnl_percent = (
@@ -1258,6 +1502,8 @@ class _VenueLab:
                     max_drawdown_percent=BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
                 )
                 if not eligible or current > position.stop_loss:
+                    if scan_event is not None:
+                        scan_events.append(scan_event)
                     continue
                 emergency_stop = btc_recovery_stop(position.entry_price)
                 position.metadata["initial_stop_loss"] = float(
@@ -1270,6 +1516,10 @@ class _VenueLab:
                 position.metadata["paper_risk_overlay"] = "BTC_RECOVERY"
                 position.metadata["btc_recovery_emergency_stop"] = emergency_stop
                 self.repository.update(position)
+                if scan_event is not None:
+                    scan_event["btc_recovery"]["applied"] = True
+                    scan_event["btc_recovery"]["emergency_stop"] = emergency_stop
+                    scan_events.append(scan_event)
                 changed_by_overlay = True
 
             result = (
@@ -1277,6 +1527,9 @@ class _VenueLab:
                 if self.repository.get_open_positions()
                 else None
             )
+            # The payload contains the pre-watchdog decision snapshot. Persist
+            # after exit handling so evidence I/O never delays a stop decision.
+            self._persist_scan_events(scan_events)
             if (
                 changed_by_overlay
                 or int(getattr(result, "closed", 0) or 0) > 0
@@ -1290,6 +1543,21 @@ class _VenueLab:
             # venue event. Keep the position open until all of this lab's
             # active symbols have fresh prices again.
             self._record_block("EXIT_WATCHDOG_VENUE_PRICE_STALE")
+            for position in active_positions:
+                if str(position.symbol).upper() != "BTCUSDT":
+                    continue
+                scan_events.append(self._build_btc_recovery_scan_event(
+                    position,
+                    now=now,
+                    ticker=ticker_snapshots.get(str(position.position_id)),
+                    btc_ready=False,
+                    btc_crashing=False,
+                    btc_drop_percent=None,
+                    protection=None,
+                    evaluation_status="SKIPPED_STALE_VENUE_MARK",
+                    block_reason="EXIT_WATCHDOG_VENUE_PRICE_STALE",
+                ))
+            self._persist_scan_events(scan_events)
 
     def _persist_new_outcomes(self) -> None:
         unresolved_error: str | None = None
@@ -1483,6 +1751,7 @@ class _VenueLab:
                     else "WEBSOCKET"
                 )
                 self.latest_scores[symbol] = score
+                self.latest_score_observed_at[symbol] = current
                 self.scored_symbols += 1
 
             if batch and self.latest_scores:
@@ -1577,6 +1846,7 @@ class _VenueLab:
             "persistence_error": self.persistence_error,
             "outcome_persistence_error": self.outcome_persistence_error,
             "entry_capture_retention_limit": self.entry_captures.max_records,
+            "scan_event_retention_limit": self.scan_events.max_records,
         }
 
     def cancel_warmup(self) -> None:
@@ -1613,6 +1883,7 @@ class _VenueLab:
             self.state.close()
         self.outcomes.close()
         self.entry_captures.close()
+        self.scan_events.close()
 
 
 class HostedPaperLabRunner:
