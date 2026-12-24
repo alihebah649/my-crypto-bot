@@ -214,7 +214,7 @@ Production evaluates BTC Recovery for BTCUSDT only, after the active profit-prot
 - latest BTC strategy snapshot has `swing_score >= 80`, `swing_signal == BUY`, and `rsi5m <= 45`;
 - either `EMA100_TREND` is present in `swing_reasons` or `mtf_aligned_bullish` is true;
 - the venue's BTC crash guard is not active;
-- the BTC position's current net mark is a loss, but no worse than the configured 1.20% drawdown limit;
+- the BTC position's current gross price return is negative, but no worse than the configured 1.20% drawdown limit;
 - the current BTC mark is at or below the position's existing stop.
 
 When eligible, production moves the stop to `entry_price * (1 - 1.20%)`, changes the position to `HOLD`, and records `BTC_RECOVERY_OVERLAY` metadata before invoking the normal Trade Manager exit watchdog. MAIN uses its latest BTC score and the most recent BTC 1h crash-guard result. Hosted labs use their own venue's latest BTC score, current BTC mark, and a BTC 1h receipt that must be no more than 180 seconds old; their BTC ticker must also be fresh.
