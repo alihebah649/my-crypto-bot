@@ -31,7 +31,9 @@ from .paper_lifecycle_replay import (
 @dataclass(frozen=True, slots=True)
 class LifecycleFillRecord:
     position_id: str
+    venue: str
     symbol: str
+    trade_mode: str
     side: str
     phase: str
     reference_price: float
@@ -97,6 +99,7 @@ class PaperTradeManagerReplay:
         fee_rate: float = 0.001,
         execution_model: ReplayExecutionModel | None = None,
         risk_config: RiskConfig | None = None,
+        venue: str = "MAIN",
     ) -> None:
         if not isinstance(candle_book, HistoricalCandleBook):
             raise TypeError("candle_book must be HistoricalCandleBook")
@@ -112,6 +115,10 @@ class PaperTradeManagerReplay:
         if not math.isfinite(fee) or not 0 <= fee < 1:
             raise ValueError("fee_rate must be finite and in [0, 1)")
 
+        normalized_venue = str(venue or "").strip().upper()
+        if normalized_venue not in {"MAIN", "BYBIT", "OKX"}:
+            raise ValueError("venue must be MAIN, BYBIT or OKX")
+        self.venue = normalized_venue
         self.candle_book = candle_book
         self.clock = clock
         self.execution_model = execution_model or ReplayExecutionModel(
@@ -127,6 +134,10 @@ class PaperTradeManagerReplay:
         self._bar_contexts: dict[str, dict[str, Any]] = {}
         self._fill_records: list[LifecycleFillRecord] = []
         self._watchdog_results: list[dict[str, Any]] = []
+        self._entry_attempts = 0
+        self._entry_filled = 0
+        self._entry_rejected = 0
+        self._entry_rejections: list[dict[str, Any]] = []
 
         def candle_loader(symbol: str):
             return [
@@ -228,6 +239,7 @@ class PaperTradeManagerReplay:
         if not math.isfinite(stop) or stop <= 0 or stop >= reference:
             raise ValueError("stop_loss must be positive and below reference entry")
 
+        self._entry_attempts += 1
         context = _market_context(
             atr=market_context.get("atr", 0.0),
             volume_usdt=market_context.get("volume_usdt", 0.0),
@@ -256,6 +268,18 @@ class PaperTradeManagerReplay:
             strategy_snapshot_captured_at=self.clock.now(),
         )
         if position is None:
+            self._entry_rejected += 1
+            diagnostic = self.runtime.last_entry_diagnostics.get(normalized_symbol, {}) or {}
+            self._entry_rejections.append({
+                "symbol": normalized_symbol,
+                "trade_mode": mode,
+                "reason": str(
+                    diagnostic.get("risk_reason")
+                    or diagnostic.get("result")
+                    or "PAPER_RUNTIME_REJECTED"
+                ),
+                "timestamp": self.clock.now(),
+            })
             self.adapter.set_market_price(normalized_symbol, reference)
             return None
 
@@ -266,10 +290,13 @@ class PaperTradeManagerReplay:
             abs_tol=1e-12,
         ):
             raise RuntimeError("Paper adapter fill does not match the replay entry fill model")
+        self._entry_filled += 1
         self._fill_records.append(
             LifecycleFillRecord(
                 position_id=str(position.position_id),
+                venue=self.venue,
                 symbol=normalized_symbol,
+                trade_mode=mode,
                 side="BUY",
                 phase="ENTRY",
                 reference_price=reference,
@@ -303,6 +330,11 @@ class PaperTradeManagerReplay:
         if len(matching) != 1:
             raise RuntimeError("replay close could not uniquely identify its Trade Manager position")
         position = matching[0]
+        trade_mode = str(
+            position.entry_metadata.get("trade_mode")
+            or position.metadata.get("trade_mode")
+            or "UNKNOWN"
+        ).upper()
         gap_positions = context["gap_position_ids"]
         if execution_price is not None and position.position_id in gap_positions:
             reference = float(context["candle"].open)
@@ -327,7 +359,9 @@ class PaperTradeManagerReplay:
             self._fill_records.append(
                 LifecycleFillRecord(
                     position_id=str(position.position_id),
+                    venue=self.venue,
                     symbol=normalized_symbol,
+                    trade_mode=trade_mode,
                     side="SELL",
                     phase=str(context["phase"]),
                     reference_price=reference,
@@ -449,9 +483,38 @@ class PaperTradeManagerReplay:
     def snapshot(self) -> dict[str, Any]:
         closed = self.repository.get_closed_positions()
         active = self.repository.get_open_positions()
+
+        def lane_rows(rows: list[Position], lane: str) -> list[Position]:
+            return [
+                position for position in rows
+                if str(
+                    position.entry_metadata.get("trade_mode")
+                    or position.metadata.get("trade_mode")
+                    or "UNKNOWN"
+                ).upper() == lane
+            ]
+
+        by_trade_mode = {}
+        for lane in ("SCALP", "SWING"):
+            lane_closed = lane_rows(closed, lane)
+            lane_open = lane_rows(active, lane)
+            by_trade_mode[lane] = {
+                "open_positions": len(lane_open),
+                "closed_positions": len(lane_closed),
+                "wins": sum(position.realized_pnl > 0 for position in lane_closed),
+                "losses": sum(position.realized_pnl < 0 for position in lane_closed),
+                "net_pnl_after_fees": sum(float(position.realized_pnl) for position in lane_closed),
+                "fees": sum(float(position.total_fees) for position in lane_closed),
+            }
         return {
+            "venue": self.venue,
             "paper_only": True,
             "live_enabled": False,
+            "entry_attempts_after_external_approval": self._entry_attempts,
+            "entry_filled": self._entry_filled,
+            "entry_rejected_by_trade_manager": self._entry_rejected,
+            "entry_rejections": list(self._entry_rejections),
+            "by_trade_mode": by_trade_mode,
             "cash": float(self.adapter.balance.cash),
             "assets": dict(self.adapter.balance.assets),
             "open_positions": len(active),
