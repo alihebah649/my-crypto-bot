@@ -450,6 +450,7 @@ class ReplayAuthorizationCandidate:
     score: float
     stop_loss: float
     snapshot_captured_at_ms: int
+    strategy_snapshot: Mapping[str, Any] | None = None
 
 
 class PaperLifecycleReplay:
@@ -671,6 +672,7 @@ class PaperLifecycleReplay:
             score=intent.score,
             stop_loss=intent.stop_loss,
             snapshot_captured_at_ms=intent.decision_snapshot_captured_at_ms,
+            strategy_snapshot=intent.strategy_snapshot,
         )
         try:
             # Never expose execution-time spread/quote conditions to the
