@@ -794,3 +794,27 @@ def test_markout_daily_quota_is_independent_for_each_venue():
     assert {row["venue"] for row in bybit.markout_store.shared.rows} == {"BYBIT"}
     assert {row["venue"] for row in okx.markout_store.shared.rows} == {"OKX"}
 
+def test_numeric_boolean_inputs_are_rejected_as_market_data():
+    assert _opportunity(score=True) is None
+    assert _opportunity(price=True) is None
+    assert _opportunity(fee_rate_per_side=True) is None
+
+
+def test_markout_provider_failure_is_not_misreported_as_store_failure():
+    observations = _RestartableFakeEvidenceStore()
+    markouts = _RestartableFakeEvidenceStore()
+    ledger = _ledger(observations=observations, markouts=markouts)
+    ledger.capture_opportunity(_opportunity_at())
+
+    def unavailable_provider(venue, symbol, start_ms, end_ms):
+        raise RuntimeError("temporary venue history unavailable")
+
+    result = ledger.resume_due_markouts(
+        unavailable_provider,
+        as_of_ms=BASE + 2 * INTERVAL_MS,
+    )
+    assert result["status"] == "PARTIAL_ERRORS"
+    assert result["provider_errors"] == 1
+    assert result["store_errors"] == 0
+    assert markouts.shared.rows == []
+
