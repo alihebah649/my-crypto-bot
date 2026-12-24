@@ -105,7 +105,7 @@
         "trade_mode": { "$ref": "#/$defs/tradeMode" },
         "horizon": {
           "type": "string",
-          "enum": ["15M", "30M", "60M", "120M", "240M"]
+          "enum": ["5M", "15M", "30M", "60M", "120M", "240M"]
         },
         "horizon_bars": { "type": "integer", "minimum": 3, "maximum": 48 },
         "horizon_end_time_ms": { "type": "integer", "minimum": 1 },
