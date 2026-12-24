@@ -42,11 +42,21 @@ class EntryV2MarketFacts:
     prior_context_fingerprint_same: bool = False
     new_structure_after_prior_stop: bool = False
     btc_guard: str = "PASS"
+    # Replay inputs may already contain only bars closed before the decision time.
+    # Production callers keep the default forming-candle removal behavior.
+    candles_are_closed: bool = False
 
 
-def _closed(candles: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """Drop the currently forming candle, matching the legacy convention."""
-    return list(candles[:-1]) if len(candles) > 1 else []
+def _closed(
+    candles: Sequence[Mapping[str, Any]],
+    *,
+    already_closed: bool = False,
+) -> list[Mapping[str, Any]]:
+    """Normalize candle windows without dropping a verified historical close."""
+    values = list(candles or [])
+    if already_closed:
+        return values
+    return values[:-1] if len(values) > 1 else []
 
 
 def _recovery_follow_through_shadow(
@@ -55,10 +65,11 @@ def _recovery_follow_through_shadow(
     trade_mode: str,
     recovery_candidate: bool,
     bearish_context: bool,
+    candles_are_closed: bool = False,
 ) -> dict[str, Any]:
     """Counterfactual only: evaluate two closed 5m bars of recovery follow-through."""
     applicable = bool(trade_mode == "SCALP" and recovery_candidate and bearish_context)
-    closed = _closed(candles_5m)
+    closed = _closed(candles_5m, already_closed=candles_are_closed)
     if len(closed) < 2:
         return {
             "schema_version": 1,
@@ -147,10 +158,10 @@ def _location_from_legacy(legacy: Mapping[str, Any]) -> tuple[bool, bool]:
 def build_entry_scenario(facts: EntryV2MarketFacts) -> dict[str, Any]:
     legacy = facts.legacy_result
     candles_by_timeframe = {
-        "5m": _closed(facts.candles_5m),
-        "15m": _closed(facts.candles_15m),
-        "1h": _closed(facts.candles_1h),
-        "4h": _closed(facts.candles_4h),
+        "5m": _closed(facts.candles_5m, already_closed=facts.candles_are_closed),
+        "15m": _closed(facts.candles_15m, already_closed=facts.candles_are_closed),
+        "1h": _closed(facts.candles_1h, already_closed=facts.candles_are_closed),
+        "4h": _closed(facts.candles_4h, already_closed=facts.candles_are_closed),
     }
 
     mtf = analyze_multi_timeframe_context(candles_by_timeframe)
@@ -240,6 +251,7 @@ def build_entry_scenario(facts: EntryV2MarketFacts) -> dict[str, Any]:
         trade_mode=mode,
         entry_price=entry_price,
         candles_by_timeframe=raw_candles_by_timeframe,
+        candles_are_closed=facts.candles_are_closed,
     )
     atr15 = float(legacy.get("atr", 0.0) or 0.0)
     atr_stop = entry_price - (2.0 * atr15) if entry_price > 0.0 and atr15 > 0.0 else None
@@ -272,6 +284,7 @@ def build_entry_scenario(facts: EntryV2MarketFacts) -> dict[str, Any]:
             legacy.get("scalp_recovery_confirmation") or confirmed_reversal
         ),
         bearish_context=bearish_recovery_context,
+        candles_are_closed=facts.candles_are_closed,
     )
 
     return {

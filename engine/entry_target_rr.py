@@ -69,13 +69,22 @@ class TargetRRDecision:
         }
 
 
-def _closed(candles: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+def _closed(
+    candles: Sequence[Mapping[str, Any]],
+    *,
+    already_closed: bool = False,
+) -> list[Mapping[str, Any]]:
     values = list(candles or [])
-    return values[:-1] if len(values) > 1 else []
+    return values if already_closed else (values[:-1] if len(values) > 1 else [])
 
 
-def _pivot_highs(candles: Sequence[Mapping[str, Any]], limit: int) -> list[tuple[float, int]]:
-    closed = _closed(candles)
+def _pivot_highs(
+    candles: Sequence[Mapping[str, Any]],
+    limit: int,
+    *,
+    already_closed: bool = False,
+) -> list[tuple[float, int]]:
+    closed = _closed(candles, already_closed=already_closed)
     if len(closed) < (PIVOT_LEFT + PIVOT_RIGHT + 1):
         return []
     window = closed[-limit:]
@@ -101,6 +110,7 @@ def calculate_target_rr(
     entry_price: float,
     stop_loss: float,
     candles_by_timeframe: Mapping[str, Sequence[Mapping[str, Any]]],
+    candles_are_closed: bool = False,
 ) -> TargetRRDecision:
     """Choose the nearest closed pivot-high that satisfies the lane RR floor."""
     mode = str(trade_mode or "").upper()
@@ -123,7 +133,11 @@ def calculate_target_rr(
     timeframe_priority = {timeframe: index for index, timeframe in enumerate(LANE_TIMEFRAMES[mode])}
     candidates: list[TargetCandidate] = []
     for timeframe in LANE_TIMEFRAMES[mode]:
-        pivots = _pivot_highs(candles_by_timeframe.get(timeframe, ()), WINDOW_LIMITS[(mode, timeframe)])
+        pivots = _pivot_highs(
+            candles_by_timeframe.get(timeframe, ()),
+            WINDOW_LIMITS[(mode, timeframe)],
+            already_closed=candles_are_closed,
+        )
         for price, index in pivots:
             if price <= entry:
                 continue

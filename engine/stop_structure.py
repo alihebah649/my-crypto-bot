@@ -20,12 +20,21 @@ class StructuralStopCandidate:
     def to_dict(self)->dict[str,Any]:
         return {"trade_mode":self.trade_mode,"price":self.price,"source":self.source,"timeframe":self.timeframe,"candle_index":self.candle_index}
 
-def _closed(candles:Sequence[Mapping[str,Any]])->list[Mapping[str,Any]]:
-    values=list(candles or [])
-    return values[:-1] if len(values)>1 else []
+def _closed(
+    candles: Sequence[Mapping[str, Any]],
+    *,
+    already_closed: bool = False,
+) -> list[Mapping[str, Any]]:
+    values = list(candles or [])
+    return values if already_closed else (values[:-1] if len(values) > 1 else [])
 
-def _pivot_lows(candles:Sequence[Mapping[str,Any]],limit:int=48)->list[tuple[float,int]]:
-    closed=_closed(candles)
+def _pivot_lows(
+    candles: Sequence[Mapping[str, Any]],
+    limit: int = 48,
+    *,
+    already_closed: bool = False,
+) -> list[tuple[float, int]]:
+    closed = _closed(candles, already_closed=already_closed)
     if len(closed)<3:return []
     window=closed[-limit:]
     pivots=[]
@@ -39,7 +48,13 @@ def _pivot_lows(candles:Sequence[Mapping[str,Any]],limit:int=48)->list[tuple[flo
             pivots.append((low,index))
     return pivots
 
-def calculate_structural_stop_candidate(*,trade_mode:str,entry_price:float,candles_by_timeframe:Mapping[str,Sequence[Mapping[str,Any]]])->StructuralStopCandidate:
+def calculate_structural_stop_candidate(
+    *,
+    trade_mode: str,
+    entry_price: float,
+    candles_by_timeframe: Mapping[str, Sequence[Mapping[str, Any]]],
+    candles_are_closed: bool = False,
+) -> StructuralStopCandidate:
     mode=str(trade_mode or "").upper()
     try:
         entry=float(entry_price or 0.0)
@@ -48,7 +63,14 @@ def calculate_structural_stop_candidate(*,trade_mode:str,entry_price:float,candl
     if not math.isfinite(entry) or entry <= 0:
         return StructuralStopCandidate(mode,None,None,None,None)
     for timeframe in LANE_STOP_TIMEFRAMES.get(mode,()):
-        eligible=[(p,i) for p,i in _pivot_lows(candles_by_timeframe.get(timeframe,())) if p>0 and p<entry]
+        eligible = [
+            (price, index)
+            for price, index in _pivot_lows(
+                candles_by_timeframe.get(timeframe, ()),
+                already_closed=candles_are_closed,
+            )
+            if price > 0 and price < entry
+        ]
         if eligible:
             price,index=max(eligible,key=lambda item:item[1])
             return StructuralStopCandidate(mode,price,f"{timeframe}_PIVOT_LOW",timeframe,index)

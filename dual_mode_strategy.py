@@ -336,8 +336,20 @@ def _invalid_market_score(symbol, price, reason):
     }
 
 
-def score_symbol(symbol, ticker, candles_15m, candles_5m, candles_1h=None, candles_4h=None):
+def score_symbol(
+    symbol,
+    ticker,
+    candles_15m,
+    candles_5m,
+    candles_1h=None,
+    candles_4h=None,
+    *,
+    captured_at=None,
+):
     """Score one symbol while preserving the original four-argument contract.
+
+    ``captured_at`` is an optional point-in-time epoch (seconds) used by offline
+    replay. Production callers omit it and keep the existing wall-clock behavior.
 
     5m remains the scalp trigger. 15m remains the setup timeframe. 1h and 4h
     are context only and can penalize a weak counter-trend recovery, but they
@@ -349,10 +361,10 @@ def score_symbol(symbol, ticker, candles_15m, candles_5m, candles_1h=None, candl
     if price is None or price <= 0:
         return _invalid_market_score(symbol, price, "INVALID_TICKER_PRICE")
 
-    c15_raw = _closed_candles(candles_15m)
-    c5_raw = _closed_candles(candles_5m)
-    c1h_raw = _closed_candles(candles_1h) if candles_1h else []
-    c4h_raw = _closed_candles(candles_4h) if candles_4h else []
+    c15_raw = _closed_candles(candles_15m, captured_at=captured_at)
+    c5_raw = _closed_candles(candles_5m, captured_at=captured_at)
+    c1h_raw = _closed_candles(candles_1h, captured_at=captured_at) if candles_1h else []
+    c4h_raw = _closed_candles(candles_4h, captured_at=captured_at) if candles_4h else []
     c15 = _validated_candles(c15_raw)
     c5 = _validated_candles(c5_raw)
     c1h = _validated_candles(c1h_raw)
