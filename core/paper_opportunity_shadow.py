@@ -697,6 +697,8 @@ class OpportunityShadowSamplingPolicy:
     def evaluate(self, record: Mapping[str, Any], *, venue: str) -> dict[str, Any]:
         """Return a stable accept/reject decision for one valid observation."""
         normalized_venue = str(venue or "").strip().upper()
+        if normalized_venue not in VALID_VENUES:
+            return {"selected": False, "reason": "INVALID_VENUE"}
         if not isinstance(record, Mapping) or not PaperOpportunityShadowLedger._valid_observation(
             record, normalized_venue
         ):
