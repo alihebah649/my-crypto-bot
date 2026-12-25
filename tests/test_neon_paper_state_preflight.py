@@ -24,6 +24,14 @@ def test_state_key_matches_runtime_precedence(monkeypatch):
     assert _state_key() == "render-service"
 
 
+def test_explicit_state_key_overrides_environment_without_mutating_it(monkeypatch):
+    monkeypatch.setenv("PAPER_RUNTIME_STATE_KEY", "main-runtime-key")
+    monkeypatch.setenv("RENDER_SERVICE_ID", "main-render-service")
+    assert _state_key("bybit-runtime-key") == "bybit-runtime-key"
+    assert _state_key("okx-runtime-key") == "okx-runtime-key"
+    assert _state_key() == "main-runtime-key"
+
+
 def test_closed_positions_only_returns_closed_positions_within_runtime_window():
     now = time.time()
     payload = {
