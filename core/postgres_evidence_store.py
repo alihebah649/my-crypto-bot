@@ -197,11 +197,22 @@ class PostgresEvidenceStore:
                 """,
                 (self.evidence_type,),
             ).fetchall()
-            raw_records = [
-                dict(row[0]) for row in preflight_rows
-                if isinstance(row[0], Mapping)
-            ]
+            raw_records = []
+            for index, row in enumerate(preflight_rows):
+                if (
+                    not isinstance(row, (tuple, list))
+                    or not row
+                    or not isinstance(row[0], Mapping)
+                ):
+                    raise ValueError(
+                        f"BTC Recovery preflight row {index + 1} payload must be a JSON object"
+                    )
+                raw_records.append(dict(row[0]))
             records = self._decode_rows(raw_records)
+            if len(records) != len(preflight_rows):
+                raise ValueError(
+                    "BTC Recovery preflight did not decode every stored row"
+                )
             # Lazy import avoids coupling the general evidence-store module to
             # the BTC Recovery observer at import time.
             from core.paper_btc_recovery_preflight import (
