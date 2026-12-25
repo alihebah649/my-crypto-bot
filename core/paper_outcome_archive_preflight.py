@@ -14,6 +14,8 @@ from typing import Any
 _REQUIRED_NUMERIC_PAIRS = {
     "quantity": ("quantity", "quantity"),
     "entry_price": ("entry_price", "entry_price"),
+    "highest_price": ("highest_price", "highest_price"),
+    "max_profit_percent": ("max_profit_percent", "max_profit_percent"),
     "gross_pnl": ("gross_pnl", "gross_pnl"),
     "realized_pnl": ("realized_pnl", "realized_pnl"),
     "fees": ("total_fees", "fees"),
