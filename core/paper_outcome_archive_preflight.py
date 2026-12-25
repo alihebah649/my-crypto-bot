@@ -113,6 +113,7 @@ def analyze_paper_outcome_archive_reconciliation(
     window_days: int = 40,
     archive_total_records: int | None = None,
     outcome_total_records: int | None = None,
+    preexisting_invalid_archive_records: int = 0,
 ) -> dict[str, Any]:
     """Compare recent CLOSED positions to their durable PAPER_OUTCOME rows.
 
@@ -132,6 +133,7 @@ def analyze_paper_outcome_archive_reconciliation(
     archive_recent, invalid_archive, duplicate_archive = _valid_recent_records(
         archive_records, cutoff, now
     )
+    invalid_archive += max(0, int(preexisting_invalid_archive_records))
 
     normalized_outcomes: list[dict[str, Any]] = []
     invalid_outcomes = 0
