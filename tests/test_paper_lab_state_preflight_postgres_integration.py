@@ -13,8 +13,12 @@ import uuid
 
 import pytest
 
+from core.paper_execution_adapter import PaperExecutionAdapter
+from core.paper_lab_state import PostgresPaperLabState
 from core.postgres_evidence_store import PostgresEvidenceStore
 from scripts.neon_paper_lab_state_preflight import run_preflight
+from trade_manager.models import Position, PositionSide, PositionStatus
+from trade_manager.repository import PositionRepository
 
 
 _TEST_DSN_ENV = "PAPER_BTC_RECOVERY_TEST_DATABASE_URL"
@@ -258,3 +262,111 @@ def test_real_postgres_preflight_blocks_missing_venue_snapshot(
     assert report["status"] == "BLOCKED"
     assert report["reason"] == "PAPER_LAB_STATE_SNAPSHOT_MISSING"
     assert report["records_found"] == 0
+
+
+
+def _lab_connect_factory(dsn, schema):
+    import psycopg
+
+    def connect_factory(_database_url):
+        return psycopg.connect(
+            dsn,
+            connect_timeout=5,
+            options=f"-c search_path={schema}",
+        )
+
+    return connect_factory
+
+
+def _open_position(position_id: str, symbol: str, price: float) -> Position:
+    return Position(
+        position_id=position_id,
+        symbol=symbol,
+        side=PositionSide.LONG,
+        status=PositionStatus.OPEN,
+        quantity=0.25,
+        entry_price=price,
+        current_price=price,
+        stop_loss=price * 0.98,
+        take_profit=price * 1.04,
+        entry_metadata={"venue_mode": "ISOLATED_VENUE_LAB"},
+        metadata={"trade_mode": "SCALP"},
+    )
+
+
+def test_real_postgres_venue_lab_save_preflight_and_restore_remain_isolated(
+    real_paper_lab_schema,
+    monkeypatch,
+):
+    """Exercise actual lab persistence, readonly scan, and restoration on PostgreSQL."""
+    dsn, schema = real_paper_lab_schema
+    monkeypatch.setenv("PAPER_EVIDENCE_DATABASE_URL", dsn)
+    connect_factory = _lab_connect_factory(dsn, schema)
+
+    original = {}
+    for venue, cash, symbol, asset_amount in (
+        ("BYBIT", 980.0, "BTCUSDT", 0.01),
+        ("OKX", 970.0, "ETHUSDT", 0.2),
+    ):
+        adapter = PaperExecutionAdapter(initial_cash=1000.0, fee_rate=0.001)
+        adapter.balance.cash = cash
+        adapter.balance.assets = {symbol: asset_amount}
+        repository = PositionRepository()
+        position_id = f"{venue.lower()}-real-pg-position"
+        repository.add(_open_position(position_id, symbol, 100.0))
+        state = PostgresPaperLabState(
+            dsn,
+            venue=venue,
+            connect_factory=connect_factory,
+        )
+        assert state.save(adapter, repository) is True
+        state.close()
+        original[venue] = (cash, symbol, asset_amount, position_id)
+
+    # Validate snapshots with the actual read-only evidence-store path.
+    factory = _store_factory(dsn, schema)
+    for venue in ("BYBIT", "OKX"):
+        code, report = run_preflight(venue=venue, store_factory=factory)
+        assert code == 0
+        assert report["status"] == "PASS"
+        assert report["venue"] == venue
+        assert report["active_positions"] == 1
+
+    # Restore each snapshot through the production lab state class and make
+    # sure neither account can see the other venue's balance, assets, or IDs.
+    restored_ids = {}
+    for venue in ("BYBIT", "OKX"):
+        cash, symbol, asset_amount, position_id = original[venue]
+        restored_adapter = PaperExecutionAdapter(
+            initial_cash=1000.0,
+            fee_rate=0.001,
+        )
+        restored_repository = PositionRepository()
+        restored_state = PostgresPaperLabState(
+            dsn,
+            venue=venue,
+            connect_factory=connect_factory,
+        )
+        try:
+            assert restored_state.load_into(
+                restored_adapter,
+                restored_repository,
+                require_existing=True,
+            ) is True
+            assert restored_adapter.balance.cash == pytest.approx(cash)
+            assert restored_adapter.balance.assets == {
+                symbol: pytest.approx(asset_amount)
+            }
+            restored_position = restored_repository.get(position_id)
+            assert restored_position is not None
+            assert restored_position.status is PositionStatus.OPEN
+            restored_ids[venue] = {
+                position.position_id
+                for position in restored_repository.get_open_positions()
+            }
+        finally:
+            restored_state.close()
+
+    assert restored_ids["BYBIT"] == {"bybit-real-pg-position"}
+    assert restored_ids["OKX"] == {"okx-real-pg-position"}
+    assert restored_ids["BYBIT"].isdisjoint(restored_ids["OKX"])
