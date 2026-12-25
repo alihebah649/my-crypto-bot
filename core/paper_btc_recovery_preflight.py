@@ -40,13 +40,13 @@ def analyze_btc_recovery_sequence_records(rows: Any) -> dict[str, Any]:
         "duplicate_capture_ids": 0,
         "history_errors": [],
     }
-    if rows is None:
-        rows = []
     if not isinstance(rows, (list, tuple)):
         return {
             "status": BLOCKED_HISTORY_INTEGRITY,
             **empty,
-            "history_errors": ["History records must be a list."],
+            "history_errors": [
+                "History records must be a list; a missing result is not an empty history."
+            ],
         }
 
     result = dict(empty)
