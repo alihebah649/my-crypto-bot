@@ -538,7 +538,9 @@ def test_protection_observer_watchdog_order_survives_evidence_outage_and_recover
         "OVERLAY_ACTIVATED",
         "POSITION_CLOSED",
     ]
-\n\ndef test_exit_watchdog_exception_is_not_swallowed_by_observation_binding():
+
+
+def test_exit_watchdog_exception_is_not_swallowed_by_observation_binding():
     store = MemoryEvidenceStore()
     observer = PaperBtcRecoveryRuntimeObserver(
         PaperBtcRecoveryEventLedger(store),
