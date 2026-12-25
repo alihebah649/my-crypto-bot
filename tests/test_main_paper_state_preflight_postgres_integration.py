@@ -173,10 +173,10 @@ def _install_readonly_connection(monkeypatch, dsn, schema, psycopg):
     probes = []
 
     def connect(database_url, *args, **kwargs):
+        kwargs["options"] = f"-c search_path={schema}"
         scoped = original_connect(
             database_url,
             *args,
-            options=f"-c search_path={schema}",
             **kwargs,
         )
         wrapped = _ReadOnlyWriteProbeConnection(scoped)
