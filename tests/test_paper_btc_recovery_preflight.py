@@ -103,3 +103,25 @@ def test_records_analyzer_is_pure_and_accepts_clean_event_rows():
     result = analyze_btc_recovery_sequence_records(rows)
     assert result["status"] == READY_FOR_INDEX
     assert rows == before
+
+
+
+def test_missing_history_result_is_not_misclassified_as_empty_clean_history():
+    from core.paper_btc_recovery_preflight import (
+        analyze_btc_recovery_sequence_records,
+    )
+
+    class MissingResultStore:
+        evidence_type = EVIDENCE_TYPE
+        last_error = None
+
+        def read_all_readonly(self):
+            return None
+
+    direct = analyze_btc_recovery_sequence_records(None)
+    via_store = analyze_btc_recovery_sequence_preflight(MissingResultStore())
+
+    assert direct["status"] == BLOCKED_HISTORY_INTEGRITY
+    assert "missing result" in direct["history_errors"][0]
+    assert via_store["status"] == BLOCKED_HISTORY_INTEGRITY
+    assert via_store["row_count"] == 0
