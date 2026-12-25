@@ -68,10 +68,12 @@ def analyze_paper_lab_state_records(records: Any, venue: str) -> dict[str, Any]:
         return _report("BLOCKED", "PAPER_LAB_STATE_RECORD_ID_MISMATCH", normalized_venue)
     if record.get("venue") != normalized_venue:
         return _report("BLOCKED", "PAPER_LAB_STATE_VENUE_MISMATCH", normalized_venue)
-    try:
-        version = int(record.get("schema_version", 0))
-    except (TypeError, ValueError, OverflowError):
-        version = 0
+    raw_version = record.get("schema_version")
+    version = (
+        raw_version
+        if isinstance(raw_version, int) and not isinstance(raw_version, bool)
+        else 0
+    )
     if version != SCHEMA_VERSION:
         return _report("BLOCKED", "PAPER_LAB_STATE_SCHEMA_UNSUPPORTED", normalized_venue)
 
