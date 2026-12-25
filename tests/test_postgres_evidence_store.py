@@ -908,6 +908,29 @@ def test_btc_recovery_schema_creation_preflights_clean_history_before_index():
     assert db.btc_sequence_unique_index_created is True
 
 
+def test_btc_recovery_schema_creation_blocks_non_object_payloads():
+    db = _FakeDatabase()
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, "malformed-payload")] = ["not", "an", "event"]
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+
+    assert store.read_all() == []
+    assert store.last_error is not None
+    assert "payload must be a JSON object" in store.last_error
+    assert db.btc_sequence_unique_index_created is False
+    assert db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, "malformed-payload")] == [
+        "not", "an", "event"
+    ]
+
+
+
 def test_btc_recovery_schema_creation_blocks_duplicate_legacy_sequences():
     db = _FakeDatabase()
     first = _btc_recovery_eligibility_record("p1", 1, 1_800_000_000_001)
