@@ -53,3 +53,18 @@ python scripts/neon_paper_lab_state_preflight.py --venue OKX
 ## حالة الدمج والتشغيل
 
 التغييرات ضمن PR #314 بوصفها أدوات تشخيصية فقط. لا يتم دمج PR أو نشره أو ربط مراقب BTC Recovery بالتشغيل الإنتاجي من خلال هذه الأدوات.
+
+
+## MAIN: اختبار PostgreSQL الفعلي والاستعادة
+
+أُضيف اختبار تكامل مستقل لـMAIN:
+
+- يحفظ لقطة MAIN باستخدام `PostgresPaperRuntimeStateStore` الحقيقي في مخطط PostgreSQL مؤقت.
+- يحفظ سجل مركز مغلق حديث مع Manifest مكتمل وعدد مطابق.
+- ينشئ مخزناً جديداً ويستعيد لقطة الحساب وأرشيف المراكز للتحقق من الاستمرارية بعد إعادة إنشاء الكائن.
+- يشغّل `scripts/neon_paper_state_preflight.py` على اتصال PostgreSQL الحقيقي داخل معاملة READ ONLY.
+- يحاول الاختبار تنفيذ `CREATE TABLE` بعد بدء معاملة القراءة فقط، ويتأكد أن PostgreSQL يرفضه، وأن الجدول لم يُنشأ.
+- يختبر أيضاً عدم تطابق عدد السجلات مع Manifest؛ النتيجة يجب أن تكون `HISTORY_ARCHIVE_INCOMPLETE` مع بقاء القيمة التالفة كما هي دون إصلاح تلقائي.
+- يتحقق من أن غياب الجداول ينتج `RUNTIME_SCHEMA_INCOMPLETE` دون إنشاء الجداول.
+
+تُنفّذ هذه الاختبارات فقط على خدمة PostgreSQL 16 المؤقتة في GitHub Actions باستخدام `PAPER_BTC_RECOVERY_TEST_DATABASE_URL`. لا تستخدم اتصال Neon المستضاف ولا تغيّر مفاتيح MAIN أو BYBIT أو OKX.
