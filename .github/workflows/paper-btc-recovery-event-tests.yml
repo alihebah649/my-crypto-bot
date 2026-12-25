@@ -94,5 +94,5 @@ jobs:
             tests/test_paper_btc_recovery_preflight.py \
             tests/test_neon_btc_recovery_event_preflight.py \
             tests/test_postgres_evidence_store.py \
-            tests/test_paper_outcome_archive_preflight.py \\
+            tests/test_paper_outcome_archive_preflight.py \
             tests/test_neon_paper_outcome_archive_preflight.py
