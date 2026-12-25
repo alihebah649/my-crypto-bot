@@ -158,26 +158,6 @@ def _runtime_payload() -> dict:
     }
 
 
-def _persist_outcome(dsn, connect, evidence_type: str, position: Position, venue: str):
-    record = build_paper_outcome_evidence(position)
-    if venue != "MAIN":
-        record["venue"] = venue
-        record["venue_mode"] = f"{venue}_HOSTED_PAPER_LAB"
-        record["market_data_policy"] = f"ISOLATED_{venue}_WEBSOCKET"
-    store = PostgresEvidenceStore(
-        dsn,
-        evidence_type=evidence_type,
-        max_records=50_000 if venue == "MAIN" else 10_000,
-        connect_factory=connect,
-        compress_fields=_COMPRESS_FIELDS,
-    )
-    try:
-        assert store.append(record) is True, store.last_error
-    finally:
-        store.close()
-    return record
-
-
 def _seed_all_three_venues(dsn, schema, *, mismatch_venue: str | None = None):
     connect = _connect_factory(dsn, schema)
     now = time.time()
@@ -311,6 +291,7 @@ def test_real_postgres_reconciles_main_bybit_and_okx_without_any_write(
     _seed_all_three_venues(dsn, schema)
     monkeypatch.setenv("PAPER_EVIDENCE_DATABASE_URL", dsn)
     monkeypatch.setenv("PAPER_RUNTIME_STATE_KEY", "main-paper-service-key")
+    monkeypatch.setenv("PAPER_VENUE_MODE", "MIXED")
     monkeypatch.setenv("DATABASE_URL", "postgresql://must-not-be-used.invalid/other")
 
     probes, original_connect = _install_readonly_probe(monkeypatch, dsn, schema, psycopg)
@@ -363,6 +344,7 @@ def test_real_postgres_blocks_pnl_mismatch_and_never_repairs_it(
     _seed_all_three_venues(dsn, schema, mismatch_venue="BYBIT")
     monkeypatch.setenv("PAPER_EVIDENCE_DATABASE_URL", dsn)
     monkeypatch.setenv("PAPER_RUNTIME_STATE_KEY", "main-paper-service-key")
+    monkeypatch.setenv("PAPER_VENUE_MODE", "MIXED")
 
     probes, original_connect = _install_readonly_probe(monkeypatch, dsn, schema, psycopg)
     code, report = run_preflight()
