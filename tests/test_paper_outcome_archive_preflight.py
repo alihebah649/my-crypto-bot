@@ -14,6 +14,8 @@ def _archive(position_id="pos-1"):
         "symbol": "BTCUSDT",
         "quantity": 0.25,
         "entry_price": 100.0,
+        "highest_price": 106.0,
+        "max_profit_percent": 6.0,
         "exit_price": 105.0,
         "stop_loss": 98.0,
         "take_profit": 108.0,
@@ -32,6 +34,8 @@ def _outcome(position_id="pos-1", **changes):
         "symbol": "BTCUSDT",
         "quantity": 0.25,
         "entry_price": 100.0,
+        "highest_price": 106.0,
+        "max_profit_percent": 6.0,
         # Outcome exit_price can reflect the last tranche while the history
         # archive stores a weighted average for reconciled partial fills.
         "exit_price": 110.0,
@@ -153,3 +157,23 @@ def test_records_outside_the_recent_window_are_not_cross_compared():
     assert report["status"] == "PASS"
     assert report["recent_closed_archive_records"] == 0
     assert report["recent_outcome_records"] == 0
+
+
+def test_peak_price_and_max_profit_are_reconciled():
+    changed = _outcome(
+        highest_price=105.0,
+        max_profit_percent=5.0,
+    )
+    report = analyze_paper_outcome_archive_reconciliation(
+        "MAIN",
+        [_archive()],
+        [changed],
+        now_epoch=NOW,
+    )
+
+    assert report["status"] == "BLOCKED"
+    assert report["records_with_field_mismatches"] == 1
+    assert report["mismatch_field_counts"] == {
+        "highest_price": 1,
+        "max_profit_percent": 1,
+    }
