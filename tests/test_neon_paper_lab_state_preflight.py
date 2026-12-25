@@ -85,6 +85,14 @@ def test_invalid_or_missing_lab_snapshot_fails_closed(records, venue, reason):
     assert report["reason"] == reason
 
 
+def test_boolean_schema_version_is_rejected_as_corrupt():
+    row = _record("BYBIT")
+    row["schema_version"] = True
+    report = analyze_paper_lab_state_records([row], "BYBIT")
+    assert report["status"] == "BLOCKED"
+    assert report["reason"] == "PAPER_LAB_STATE_SCHEMA_UNSUPPORTED"
+
+
 def test_corrupt_compressed_payload_is_blocked_without_leaking_payload():
     row = _record()
     row["state_payload"] = base64.b64encode(b"not-gzip").decode("ascii")
