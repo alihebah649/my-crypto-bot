@@ -6,6 +6,7 @@ Run it in the MAIN service environment before enabling the Neon-backed runtime.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -23,7 +24,10 @@ REQUIRED_TABLES = {
 HISTORY_BATCH_SIZE = 500
 
 
-def _state_key() -> str:
+def _state_key(override: str | None = None) -> str:
+    """Resolve one isolated runtime key; an explicit CLI key takes precedence."""
+    if override is not None:
+        return str(override).strip()
     return str(
         os.getenv("PAPER_RUNTIME_STATE_KEY")
         or os.getenv("RENDER_SERVICE_ID")
@@ -107,13 +111,13 @@ def _validate_history_rows(
     return actual_count, sorted(recent_ids)
 
 
-def run_preflight() -> tuple[int, dict[str, Any]]:
+def run_preflight(*, state_key: str | None = None) -> tuple[int, dict[str, Any]]:
     dsn = str(
         os.getenv("PAPER_EVIDENCE_DATABASE_URL")
         or os.getenv("DATABASE_URL")
         or ""
     ).strip()
-    key = _state_key()
+    key = _state_key(state_key)
     if not dsn:
         return 3, {"status": "BLOCKED", "reason": "DATABASE_URL_NOT_CONFIGURED", "read_only": True}
     if not key:
@@ -279,6 +283,17 @@ def run_preflight() -> tuple[int, dict[str, Any]]:
 
 
 if __name__ == "__main__":
-    exit_code, report = run_preflight()
+    parser = argparse.ArgumentParser(
+        description="Read-only preflight for exactly one Paper runtime state key."
+    )
+    parser.add_argument(
+        "--state-key",
+        help=(
+            "Explicit isolated key to inspect (for example MAIN, or the exact "
+            "BYBIT/OKX runtime key). If omitted, use runtime environment precedence."
+        ),
+    )
+    args = parser.parse_args()
+    exit_code, report = run_preflight(state_key=args.state_key)
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     sys.exit(exit_code)
