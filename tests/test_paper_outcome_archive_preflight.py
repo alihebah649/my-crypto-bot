@@ -127,8 +127,8 @@ def test_duplicate_archive_and_outcome_position_ids_are_counted():
         "MAIN",
         [_archive(), _archive()],
         [
-            {"identity_key": "pos-1", "payload": _outcome()["payload"]},
-            {"identity_key": "pos-1", "payload": _outcome()["payload"]},
+            {"identity_key": "pos-1", "payload": _outcome(venue=None, venue_mode="MIXED")["payload"]},
+            {"identity_key": "pos-1", "payload": _outcome(venue=None, venue_mode="MIXED")["payload"]},
         ],
         now_epoch=NOW,
     )
@@ -141,7 +141,7 @@ def test_duplicate_archive_and_outcome_position_ids_are_counted():
 def test_records_outside_the_recent_window_are_not_cross_compared():
     old = NOW - 60 * 86400
     archive = {**_archive(), "closed_at": old}
-    outcome = _outcome(closed_at=old)
+    outcome = _outcome(closed_at=old, venue=None, venue_mode="MIXED")
     report = analyze_paper_outcome_archive_reconciliation(
         "MAIN",
         [archive],
