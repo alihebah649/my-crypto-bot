@@ -161,6 +161,8 @@ def test_records_outside_the_recent_window_are_not_cross_compared():
 
 def test_peak_price_and_max_profit_are_reconciled():
     changed = _outcome(
+        venue=None,
+        venue_mode="MIXED",
         highest_price=105.0,
         max_profit_percent=5.0,
     )
