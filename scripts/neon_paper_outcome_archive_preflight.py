@@ -56,7 +56,7 @@ def _status_name(value: Any) -> str:
 
 
 def _closed_at(position: Mapping[str, Any]) -> float | None:
-    value = position.get("closed_at") or position.get("opened_at")
+    value = position.get("closed_at")
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -134,8 +134,16 @@ def _load_main_recent_history(
     return recent_records, actual_count, invalid_count, None
 
 
-def _read_evidence_rows(conn: Any, *, cutoff: float, now: float):
-    evidence_types = sorted(set(OUTCOME_TYPES.values()) | set(LAB_STATE_TYPES.values()))
+def _read_evidence_rows(
+    conn: Any,
+    *,
+    cutoff: float,
+    now: float,
+    main_outcome_type: str,
+):
+    outcome_types = dict(OUTCOME_TYPES)
+    outcome_types["MAIN"] = str(main_outcome_type)
+    evidence_types = sorted(set(outcome_types.values()) | set(LAB_STATE_TYPES.values()))
     grouped_outcomes: dict[str, list[dict[str, Any]]] = {venue: [] for venue in OUTCOME_TYPES}
     grouped_states: dict[str, list[dict[str, Any]]] = {venue: [] for venue in LAB_STATE_TYPES}
     outcome_totals = {venue: 0 for venue in OUTCOME_TYPES}
@@ -159,7 +167,7 @@ def _read_evidence_rows(conn: Any, *, cutoff: float, now: float):
             for evidence_type, identity_key, raw_payload in batch:
                 kind = str(evidence_type or "")
                 venue = next(
-                    (name for name, value in OUTCOME_TYPES.items() if value == kind),
+                    (name for name, value in outcome_types.items() if value == kind),
                     None,
                 )
                 state_venue = next(
@@ -371,13 +379,23 @@ def run_preflight(
                     "read_only": True,
                 }
 
+            main_mode = str(os.getenv("PAPER_VENUE_MODE") or "MIXED").strip().upper()
+            main_outcome_type = (
+                "PAPER_OUTCOME" if main_mode == "MIXED"
+                else f"PAPER_OUTCOME_{main_mode}"
+            )
             (
                 outcomes_by_venue,
                 lab_states,
                 outcome_totals,
                 invalid_outcomes_from_decode,
                 invalid_lab_states,
-            ) = _read_evidence_rows(conn, cutoff=cutoff, now=now)
+            ) = _read_evidence_rows(
+                conn,
+                cutoff=cutoff,
+                now=now,
+                main_outcome_type=main_outcome_type,
+            )
 
             archive_inputs = {"MAIN": main_archive}
             archive_totals = {"MAIN": main_archive_total}
@@ -394,6 +412,8 @@ def run_preflight(
                 archive_inputs[venue] = recent
                 archive_totals[venue] = total_closed
                 invalid_archive_counts[venue] = 0
+                if invalid_lab_states[venue]:
+                    state_error = "LAB_STATE_SNAPSHOT_INVALID"
                 if state_error:
                     state_errors[venue] = state_error
 
@@ -414,8 +434,8 @@ def run_preflight(
                 window_days=int(window_days),
                 archive_total_records=archive_totals[venue],
                 outcome_total_records=outcome_totals[venue],
+                preexisting_invalid_archive_records=invalid_archive_counts[venue],
             )
-            report["invalid_archive_records"] += invalid_archive_counts[venue]
             if venue in state_errors:
                 report["status"] = "BLOCKED"
                 report["reason"] = state_errors[venue]
