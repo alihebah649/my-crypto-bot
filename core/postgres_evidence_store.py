@@ -744,11 +744,22 @@ class PostgresEvidenceStore:
                         """,
                         (self.evidence_type,),
                     ).fetchall()
-                    raw_records = [
-                        dict(row[0]) for row in rows
-                        if isinstance(row[0], Mapping)
-                    ]
+                    raw_records = []
+                    for index, row in enumerate(rows):
+                        if (
+                            not isinstance(row, (tuple, list))
+                            or not row
+                            or not isinstance(row[0], Mapping)
+                        ):
+                            raise ValueError(
+                                f"read-only evidence row {index + 1} payload must be a JSON object"
+                            )
+                        raw_records.append(dict(row[0]))
                     records = self._decode_rows(raw_records)
+                    if len(records) != len(rows):
+                        raise ValueError(
+                            "read-only evidence scan did not decode every stored row"
+                        )
                     conn.commit()
                     self._record_read_payloads("read_all_readonly", records)
                     self.last_error = None
