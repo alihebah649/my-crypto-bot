@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+import json
+import time
 
 import pytest
 
 from core.paper_btc_recovery_cycle_binding import PaperBtcRecoveryCycleBinding
 from core.paper_btc_recovery_events import PaperBtcRecoveryEventLedger
 from core.paper_btc_recovery_runtime_observer import PaperBtcRecoveryRuntimeObserver
-from core.paper_risk_overlay import btc_recovery_stop
+from core.paper_risk_overlay import (
+    BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+    btc_recovery_eligible,
+    btc_recovery_stop,
+    profit_protection_snapshot,
+    record_profit_protection_net_floor_shadow,
+)
+from trade_manager.risk_manager import PositionExitDecision, PositionExitReason
 from trade_manager.models import PositionStatus
 from trade_manager.shadow_integration import ShadowTradeManagerRuntime
 
@@ -76,6 +88,45 @@ def _runtime(path):
         persistence_dir=str(path),
         paper_state_store_enabled=False,
     )
+
+
+
+
+def _production_paper_exit_protection(runtime):
+    """Execute the exact deployed protection function with local dependencies.
+
+    Do not import shadow_main.py: its module body starts the hosted Paper
+    application. Extract only the function's AST and inject local objects.
+    """
+    source_path = Path(__file__).resolve().parents[1] / "shadow_main.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    function_node = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_apply_paper_exit_protection"
+    )
+    module = ast.Module(body=[function_node], type_ignores=[])
+    namespace = {
+        "runtime": runtime,
+        "PositionStatus": PositionStatus,
+        "record_profit_protection_net_floor_shadow": record_profit_protection_net_floor_shadow,
+        "profit_protection_snapshot": profit_protection_snapshot,
+        "PositionExitDecision": PositionExitDecision,
+        "PositionExitReason": PositionExitReason,
+        "btc_recovery_eligible": btc_recovery_eligible,
+        "BTC_RECOVERY_MAX_DRAWDOWN_PERCENT": BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
+        "btc_recovery_stop": btc_recovery_stop,
+        "_last_btc_guard": {"crashing": False},
+        "_legacy": SimpleNamespace(
+            latest_scores={"BTCUSDT": _score()},
+            market_state={},
+            logger=SimpleNamespace(info=lambda *args, **kwargs: None),
+        ),
+        "json": json,
+        "time": time,
+    }
+    exec(compile(module, str(source_path), "exec"), namespace)
+    return namespace["_apply_paper_exit_protection"]
 
 
 def test_default_binding_does_not_read_repository_or_evidence():
@@ -341,7 +392,153 @@ def test_evidence_store_failure_does_not_block_original_exit_watchdog(tmp_path):
     assert ledger.phase(opened.position_id) is None
 
 
-def test_exit_watchdog_exception_is_not_swallowed_by_observation_binding():
+
+
+def test_protection_observer_watchdog_order_survives_evidence_outage_and_recovers(tmp_path):
+    runtime = _runtime(tmp_path / "paper")
+    runtime.update_market("BTCUSDT", **_market(100.0))
+    opened = runtime.open_position("BTCUSDT", 100.0, 99.5, "SWING")
+    assert opened is not None
+
+    store = MemoryEvidenceStore()
+    ledger = PaperBtcRecoveryEventLedger(store)
+    observer = PaperBtcRecoveryRuntimeObserver(ledger, enabled=True)
+    binding = PaperBtcRecoveryCycleBinding(observer, enabled=True)
+    apply_protection = _production_paper_exit_protection(runtime)
+
+    # Cycle 1: run the deployed protection function first. Price is below the
+    # BTC recovery eligibility drawdown bound but still above the original
+    # stop, so protection leaves the position OPEN. The observer then records
+    # eligibility, and the original watchdog callback must see that phase.
+    runtime.update_market("BTCUSDT", **_market(99.6))
+    apply_protection()
+    first = runtime.repository.get(opened.position_id)
+    assert first is not None
+    assert first.status is PositionStatus.OPEN
+    assert first.stop_loss == pytest.approx(99.5)
+
+    order = []
+
+    def first_watchdog():
+        order.append("watchdog_after_eligibility")
+        assert ledger.phase(opened.position_id) == "ELIGIBLE"
+        assert ledger.timeline(position_id=opened.position_id)[-1]["event_type"] == (
+            "ELIGIBILITY_CONFIRMED"
+        )
+        return "WATCHDOG_AFTER_ELIGIBILITY"
+
+    first_cycle = binding.observe_then_continue_exit_watchdog(
+        repository=runtime.repository,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:30:00+00:00",
+        exit_watchdog=first_watchdog,
+    )
+    assert first_cycle["observation"]["events_recorded"] == 1
+    assert first_cycle["exit_watchdog_result"] == "WATCHDOG_AFTER_ELIGIBILITY"
+    assert order == ["watchdog_after_eligibility"]
+
+    # Cycle 2: the same production protection function applies HOLD and the
+    # emergency stop before the binding is called. Then deliberately fail the
+    # evidence append; the watchdog must still run and see the real HOLD state.
+    runtime.update_market("BTCUSDT", **_market(99.0))
+    apply_protection()
+    held = runtime.repository.get(opened.position_id)
+    assert held is not None
+    assert held.status is PositionStatus.HOLD
+    assert held.hold_reason == "BTC_RECOVERY_OVERLAY"
+    expected_emergency_stop = btc_recovery_stop(held.entry_price)
+    assert held.stop_loss == pytest.approx(expected_emergency_stop)
+    held_before_observation = _position_state(held)
+    account_before_observation = runtime.execution_adapter.export_snapshot()
+    store.fail_append = True
+
+    def watchdog_after_failed_observation():
+        order.append("watchdog_after_observer_error")
+        current = runtime.repository.get(opened.position_id)
+        assert current is not None
+        assert current.status is PositionStatus.HOLD
+        assert _position_state(current) == held_before_observation
+        assert runtime.execution_adapter.export_snapshot() == account_before_observation
+        # The failed append must not be mistaken for a confirmed activation.
+        assert ledger.phase(opened.position_id) == "ELIGIBLE"
+        return "WATCHDOG_AFTER_OBSERVER_ERROR"
+
+    failed_cycle = binding.observe_then_continue_exit_watchdog(
+        repository=runtime.repository,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:31:00+00:00",
+        exit_watchdog=watchdog_after_failed_observation,
+    )
+    assert failed_cycle["observation"]["status"] == "OBSERVER_ERROR"
+    assert failed_cycle["observation"]["error_type"] == "RuntimeError"
+    assert failed_cycle["exit_watchdog_result"] == "WATCHDOG_AFTER_OBSERVER_ERROR"
+    assert order[-1] == "watchdog_after_observer_error"
+
+    # Cycle 3: restore evidence storage. The same binding/observer and Ledger
+    # recover from durable history; the observed OPEN -> HOLD transition is
+    # appended before the original watchdog callback runs.
+    store.fail_append = False
+
+    def watchdog_after_recovered_activation():
+        order.append("watchdog_after_activation")
+        assert ledger.phase(opened.position_id) == "OVERLAY_ACTIVE"
+        activation = ledger.timeline(position_id=opened.position_id)[-1]
+        assert activation["event_type"] == "OVERLAY_ACTIVATED"
+        assert activation["context"]["stop_loss_before"] == pytest.approx(99.5)
+        assert activation["context"]["stop_loss_after"] == pytest.approx(
+            expected_emergency_stop
+        )
+        return "WATCHDOG_AFTER_ACTIVATION"
+
+    recovered_cycle = binding.observe_then_continue_exit_watchdog(
+        repository=runtime.repository,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:32:00+00:00",
+        exit_watchdog=watchdog_after_recovered_activation,
+    )
+    assert recovered_cycle["observation"]["status"] == "OK"
+    assert recovered_cycle["observation"]["events_recorded"] == 1
+    assert recovered_cycle["exit_watchdog_result"] == "WATCHDOG_AFTER_ACTIVATION"
+    assert order[-1] == "watchdog_after_activation"
+
+    # Cycle 4: Paper closes the position; the close event must be persisted
+    # before the original watchdog callback is entered.
+    closed = runtime.facade.close_position(opened.position_id, 99.2)
+    assert closed is not None
+    assert closed.status is PositionStatus.CLOSED
+
+    def watchdog_after_close():
+        order.append("watchdog_after_close")
+        assert ledger.phase(opened.position_id) == "CLOSED"
+        assert ledger.timeline(position_id=opened.position_id)[-1]["event_type"] == (
+            "POSITION_CLOSED"
+        )
+        return "WATCHDOG_AFTER_CLOSE"
+
+    close_cycle = binding.observe_then_continue_exit_watchdog(
+        repository=runtime.repository,
+        score_by_symbol={"BTCUSDT": _score()},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:33:00+00:00",
+        exit_watchdog=watchdog_after_close,
+    )
+    assert close_cycle["observation"]["events_recorded"] == 1
+    assert close_cycle["exit_watchdog_result"] == "WATCHDOG_AFTER_CLOSE"
+    assert order == [
+        "watchdog_after_eligibility",
+        "watchdog_after_observer_error",
+        "watchdog_after_activation",
+        "watchdog_after_close",
+    ]
+    assert [row["event_type"] for row in ledger.timeline(position_id=opened.position_id)] == [
+        "ELIGIBILITY_CONFIRMED",
+        "OVERLAY_ACTIVATED",
+        "POSITION_CLOSED",
+    ]
+\n\ndef test_exit_watchdog_exception_is_not_swallowed_by_observation_binding():
     store = MemoryEvidenceStore()
     observer = PaperBtcRecoveryRuntimeObserver(
         PaperBtcRecoveryEventLedger(store),
