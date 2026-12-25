@@ -6,6 +6,7 @@ environment variables such as DATABASE_URL or PAPER_EVIDENCE_DATABASE_URL.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import threading
 import uuid
@@ -15,8 +16,14 @@ import pytest
 from core.paper_btc_recovery_events import (
     EVIDENCE_TYPE,
     PaperBtcRecoveryEventLedger,
+    build_btc_recovery_event,
 )
 from core.postgres_evidence_store import PostgresEvidenceStore
+from core.paper_btc_recovery_preflight import (
+    READY_FOR_INDEX,
+    READ_ERROR,
+    analyze_btc_recovery_sequence_preflight,
+)
 
 
 _TEST_DSN_ENV = "PAPER_BTC_RECOVERY_TEST_DATABASE_URL"
@@ -118,6 +125,189 @@ def real_postgres_schema():
         with psycopg.connect(dsn, connect_timeout=5) as connection:
             connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
             connection.commit()
+
+
+
+class _ReadOnlyWriteProbeConnection:
+    """Assert PostgreSQL actually rejects DDL inside the preflight transaction."""
+
+    def __init__(self, connection):
+        self._connection = connection
+        self.write_blocked = False
+
+    def execute(self, query, params=()):
+        result = self._connection.execute(query, params)
+        normalized = " ".join(str(query).split()).upper()
+        if normalized.startswith("SET TRANSACTION READ ONLY"):
+            self._connection.execute("SAVEPOINT btc_preflight_readonly_probe")
+            try:
+                self._connection.execute(
+                    "CREATE TABLE btc_preflight_forbidden_write (id INTEGER)"
+                )
+            except Exception as exc:
+                self._connection.execute(
+                    "ROLLBACK TO SAVEPOINT btc_preflight_readonly_probe"
+                )
+                if getattr(exc, "sqlstate", None) != "25006":
+                    raise
+                self.write_blocked = True
+            else:
+                self._connection.execute(
+                    "ROLLBACK TO SAVEPOINT btc_preflight_readonly_probe"
+                )
+                raise AssertionError(
+                    "PostgreSQL accepted DDL inside the read-only preflight transaction"
+                )
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+def _preflight_store(dsn, schema, *, probe_read_only=False):
+    import psycopg
+
+    probes = []
+
+    def connect_factory(_database_url):
+        connection = psycopg.connect(
+            dsn,
+            connect_timeout=5,
+            options=f"-c search_path={schema}",
+        )
+        if probe_read_only:
+            wrapped = _ReadOnlyWriteProbeConnection(connection)
+            probes.append(wrapped)
+            return wrapped
+        return connection
+
+    store = PostgresEvidenceStore(
+        dsn,
+        evidence_type=EVIDENCE_TYPE,
+        max_records=1000,
+        connect_factory=connect_factory,
+    )
+    return store, probes
+
+
+def _create_evidence_table_and_seed_event(dsn, schema):
+    import psycopg
+
+    event = build_btc_recovery_event(
+        position_id="btc-readonly-preflight",
+        event_type="ELIGIBILITY_CONFIRMED",
+        event_at="2026-12-24T12:20:00+00:00",
+        context={
+            "eligible": True,
+            "pnl_percent": -0.8,
+            "swing_score": 88.0,
+            "rsi5m": 42.0,
+            "btc_crashing": False,
+            "swing_signal": "BUY",
+            "mtf_aligned_bullish": True,
+            "ema100_trend": True,
+        },
+    )
+    event["event_sequence"] = 1
+    with psycopg.connect(
+        dsn,
+        connect_timeout=5,
+        options=f"-c search_path={schema}",
+    ) as connection:
+        connection.execute(
+            """
+            CREATE TABLE paper_evidence (
+                id BIGSERIAL PRIMARY KEY,
+                evidence_type TEXT NOT NULL,
+                identity_key TEXT NOT NULL,
+                recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                payload JSONB NOT NULL,
+                UNIQUE (evidence_type, identity_key)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO paper_evidence (evidence_type, identity_key, payload)
+            VALUES (%s, %s, %s::jsonb)
+            """,
+            (EVIDENCE_TYPE, event["capture_id"], json.dumps(event)),
+        )
+        connection.commit()
+    return event
+
+
+def test_real_postgres_readonly_preflight_preserves_history_and_rejects_ddl(
+    real_postgres_schema,
+):
+    dsn, schema = real_postgres_schema
+    expected_event = _create_evidence_table_and_seed_event(dsn, schema)
+    store, probes = _preflight_store(dsn, schema, probe_read_only=True)
+
+    try:
+        result = analyze_btc_recovery_sequence_preflight(store)
+
+        assert result["status"] == READY_FOR_INDEX
+        assert result["row_count"] == 1
+        assert result["sequence_gaps"] == []
+        assert store.last_error is None
+        assert store._initialized is False
+        assert len(probes) == 1
+        assert probes[0].write_blocked is True
+
+        import psycopg
+
+        with psycopg.connect(
+            dsn,
+            connect_timeout=5,
+            options=f"-c search_path={schema}",
+        ) as connection:
+            rows = connection.execute(
+                "SELECT payload FROM paper_evidence WHERE evidence_type = %s",
+                (EVIDENCE_TYPE,),
+            ).fetchall()
+            index_rows = connection.execute(
+                """
+                SELECT indexname
+                FROM pg_indexes
+                WHERE schemaname = %s
+                  AND indexname = 'idx_paper_btc_recovery_event_sequence_unique'
+                """,
+                (schema,),
+            ).fetchall()
+
+        assert len(rows) == 1
+        assert rows[0][0] == expected_event
+        assert index_rows == []
+    finally:
+        store.close()
+
+
+def test_real_postgres_readonly_preflight_does_not_create_a_missing_table(
+    real_postgres_schema,
+):
+    dsn, schema = real_postgres_schema
+    store, probes = _preflight_store(dsn, schema, probe_read_only=True)
+
+    try:
+        result = analyze_btc_recovery_sequence_preflight(store)
+
+        assert result["status"] == READ_ERROR
+        assert store.last_error is not None
+        assert store._initialized is False
+        assert len(probes) == 2
+        assert all(probe.write_blocked for probe in probes)
+
+        import psycopg
+
+        with psycopg.connect(dsn, connect_timeout=5) as connection:
+            relation = connection.execute(
+                "SELECT to_regclass(%s)",
+                (f"{schema}.paper_evidence",),
+            ).fetchone()[0]
+        assert relation is None
+    finally:
+        store.close()
 
 
 def test_real_postgres_two_stale_writers_reserve_distinct_sequences(real_postgres_schema):
