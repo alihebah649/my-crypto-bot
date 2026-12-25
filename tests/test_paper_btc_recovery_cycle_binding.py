@@ -406,79 +406,78 @@ def test_protection_observer_watchdog_order_survives_evidence_outage_and_recover
     binding = PaperBtcRecoveryCycleBinding(observer, enabled=True)
     apply_protection = _production_paper_exit_protection(runtime)
 
-    # Cycle 1: run the deployed protection function first. Price is below the
-    # BTC recovery eligibility drawdown bound but still above the original
-    # stop, so protection leaves the position OPEN. The observer then records
-    # eligibility, and the original watchdog callback must see that phase.
-    runtime.update_market("BTCUSDT", **_market(99.6))
-    apply_protection()
-    first = runtime.repository.get(opened.position_id)
-    assert first is not None
-    assert first.status is PositionStatus.OPEN
-    assert first.stop_loss == pytest.approx(99.5)
-
     order = []
+
+    # Cycle 1: the new composition entrypoint must run the actual protection
+    # function before it observes eligibility and enters the original watchdog.
+    runtime.update_market("BTCUSDT", **_market(99.6))
 
     def first_watchdog():
         order.append("watchdog_after_eligibility")
+        current = runtime.repository.get(opened.position_id)
+        assert current is not None
+        assert current.status is PositionStatus.OPEN
+        assert current.stop_loss == pytest.approx(99.5)
         assert ledger.phase(opened.position_id) == "ELIGIBLE"
         assert ledger.timeline(position_id=opened.position_id)[-1]["event_type"] == (
             "ELIGIBILITY_CONFIRMED"
         )
         return "WATCHDOG_AFTER_ELIGIBILITY"
 
-    first_cycle = binding.observe_then_continue_exit_watchdog(
+    first_cycle = binding.protect_then_observe_then_continue_exit_watchdog(
+        exit_protection=apply_protection,
+        exit_watchdog=first_watchdog,
         repository=runtime.repository,
         score_by_symbol={"BTCUSDT": _score()},
         btc_crashing=False,
         observed_at="2026-12-24T10:30:00+00:00",
-        exit_watchdog=first_watchdog,
     )
     assert first_cycle["observation"]["events_recorded"] == 1
     assert first_cycle["exit_watchdog_result"] == "WATCHDOG_AFTER_ELIGIBILITY"
     assert order == ["watchdog_after_eligibility"]
 
-    # Cycle 2: the same production protection function applies HOLD and the
-    # emergency stop before the binding is called. Then deliberately fail the
-    # evidence append; the watchdog must still run and see the real HOLD state.
+    # Cycle 2: production protection applies HOLD before observation. The
+    # evidence append then fails, but the original watchdog still runs against
+    # the already-protected Paper position and account state.
     runtime.update_market("BTCUSDT", **_market(99.0))
-    apply_protection()
-    held = runtime.repository.get(opened.position_id)
-    assert held is not None
-    assert held.status is PositionStatus.HOLD
-    assert held.hold_reason == "BTC_RECOVERY_OVERLAY"
-    expected_emergency_stop = btc_recovery_stop(held.entry_price)
-    assert held.stop_loss == pytest.approx(expected_emergency_stop)
-    held_before_observation = _position_state(held)
-    account_before_observation = runtime.execution_adapter.export_snapshot()
+    expected_emergency_stop = btc_recovery_stop(opened.entry_price)
+    account_before_cycle = runtime.execution_adapter.export_snapshot()
     store.fail_append = True
+    held_state_seen_by_watchdog = []
 
     def watchdog_after_failed_observation():
         order.append("watchdog_after_observer_error")
         current = runtime.repository.get(opened.position_id)
         assert current is not None
         assert current.status is PositionStatus.HOLD
-        assert _position_state(current) == held_before_observation
-        assert runtime.execution_adapter.export_snapshot() == account_before_observation
-        # The failed append must not be mistaken for a confirmed activation.
+        assert current.hold_reason == "BTC_RECOVERY_OVERLAY"
+        assert current.stop_loss == pytest.approx(expected_emergency_stop)
+        state = _position_state(current)
+        held_state_seen_by_watchdog.append(state)
+        assert runtime.execution_adapter.export_snapshot() == account_before_cycle
+        # Failed evidence must not be treated as a committed activation.
         assert ledger.phase(opened.position_id) == "ELIGIBLE"
         return "WATCHDOG_AFTER_OBSERVER_ERROR"
 
-    failed_cycle = binding.observe_then_continue_exit_watchdog(
+    failed_cycle = binding.protect_then_observe_then_continue_exit_watchdog(
+        exit_protection=apply_protection,
+        exit_watchdog=watchdog_after_failed_observation,
         repository=runtime.repository,
         score_by_symbol={"BTCUSDT": _score()},
         btc_crashing=False,
         observed_at="2026-12-24T10:31:00+00:00",
-        exit_watchdog=watchdog_after_failed_observation,
     )
     assert failed_cycle["observation"]["status"] == "OBSERVER_ERROR"
     assert failed_cycle["observation"]["error_type"] == "RuntimeError"
     assert failed_cycle["exit_watchdog_result"] == "WATCHDOG_AFTER_OBSERVER_ERROR"
     assert order[-1] == "watchdog_after_observer_error"
+    current_after_failed_cycle = runtime.repository.get(opened.position_id)
+    assert current_after_failed_cycle is not None
+    assert _position_state(current_after_failed_cycle) == held_state_seen_by_watchdog[0]
+    assert runtime.execution_adapter.export_snapshot() == account_before_cycle
 
-    # Cycle 3: restore evidence storage. The same binding/observer and Ledger
-    # recover from durable history; the observed OPEN -> HOLD transition is
-    # appended before the original watchdog callback runs.
+    # Cycle 3: restore storage. Protection still executes first; then the same
+    # observer reloads durable history and commits activation before watchdog.
     store.fail_append = False
 
     def watchdog_after_recovered_activation():
@@ -490,22 +489,26 @@ def test_protection_observer_watchdog_order_survives_evidence_outage_and_recover
         assert activation["context"]["stop_loss_after"] == pytest.approx(
             expected_emergency_stop
         )
+        current = runtime.repository.get(opened.position_id)
+        assert current is not None
+        assert current.status is PositionStatus.HOLD
         return "WATCHDOG_AFTER_ACTIVATION"
 
-    recovered_cycle = binding.observe_then_continue_exit_watchdog(
+    recovered_cycle = binding.protect_then_observe_then_continue_exit_watchdog(
+        exit_protection=apply_protection,
+        exit_watchdog=watchdog_after_recovered_activation,
         repository=runtime.repository,
         score_by_symbol={"BTCUSDT": _score()},
         btc_crashing=False,
         observed_at="2026-12-24T10:32:00+00:00",
-        exit_watchdog=watchdog_after_recovered_activation,
     )
     assert recovered_cycle["observation"]["status"] == "OK"
     assert recovered_cycle["observation"]["events_recorded"] == 1
     assert recovered_cycle["exit_watchdog_result"] == "WATCHDOG_AFTER_ACTIVATION"
     assert order[-1] == "watchdog_after_activation"
 
-    # Cycle 4: Paper closes the position; the close event must be persisted
-    # before the original watchdog callback is entered.
+    # Cycle 4: the protection function runs first (and ignores CLOSED rows),
+    # then the close event is recorded before the original watchdog is entered.
     closed = runtime.facade.close_position(opened.position_id, 99.2)
     assert closed is not None
     assert closed.status is PositionStatus.CLOSED
@@ -518,12 +521,13 @@ def test_protection_observer_watchdog_order_survives_evidence_outage_and_recover
         )
         return "WATCHDOG_AFTER_CLOSE"
 
-    close_cycle = binding.observe_then_continue_exit_watchdog(
+    close_cycle = binding.protect_then_observe_then_continue_exit_watchdog(
+        exit_protection=apply_protection,
+        exit_watchdog=watchdog_after_close,
         repository=runtime.repository,
         score_by_symbol={"BTCUSDT": _score()},
         btc_crashing=False,
         observed_at="2026-12-24T10:33:00+00:00",
-        exit_watchdog=watchdog_after_close,
     )
     assert close_cycle["observation"]["events_recorded"] == 1
     assert close_cycle["exit_watchdog_result"] == "WATCHDOG_AFTER_CLOSE"
@@ -539,6 +543,37 @@ def test_protection_observer_watchdog_order_survives_evidence_outage_and_recover
         "POSITION_CLOSED",
     ]
 
+
+def test_protection_exception_prevents_observation_and_watchdog():
+    store = MemoryEvidenceStore()
+    observer = PaperBtcRecoveryRuntimeObserver(
+        PaperBtcRecoveryEventLedger(store),
+        enabled=True,
+    )
+    binding = PaperBtcRecoveryCycleBinding(observer, enabled=True)
+    calls = []
+
+    def failing_protection():
+        calls.append("protection")
+        raise RuntimeError("original Paper protection failure")
+
+    def forbidden_watchdog():
+        calls.append("watchdog")
+        return "SHOULD_NOT_RUN"
+
+    with pytest.raises(RuntimeError, match="original Paper protection failure"):
+        binding.protect_then_observe_then_continue_exit_watchdog(
+            exit_protection=failing_protection,
+            exit_watchdog=forbidden_watchdog,
+            repository=ForbiddenRepository(),
+            score_by_symbol={},
+            btc_crashing=False,
+            observed_at="2026-12-24T10:34:00+00:00",
+        )
+
+    assert calls == ["protection"]
+    assert store.read_calls == 0
+    assert store.append_calls == 0
 
 def test_exit_watchdog_exception_is_not_swallowed_by_observation_binding():
     store = MemoryEvidenceStore()
