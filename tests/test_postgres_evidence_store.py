@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 
 from core.postgres_evidence_store import PostgresEvidenceStore, safe_database_error
+from core.paper_btc_recovery_events import (
+    EVIDENCE_TYPE as BTC_RECOVERY_EVIDENCE_TYPE,
+    build_btc_recovery_event,
+)
 from core import render_egress_metrics
 
 
@@ -24,6 +28,9 @@ class _FakeDatabase:
         self.schema_created = False
         self.count_queries = 0
         self.upsert_queries = 0
+        self.read_only_transactions = 0
+        self.read_only_selects = 0
+        self.btc_sequence_unique_index_created = False
 
 
 class _FakeConnection:
@@ -32,12 +39,33 @@ class _FakeConnection:
     def __init__(self, db: _FakeDatabase):
         self.db = db
         self.in_transaction = False
+        self.read_only = False
 
     def execute(self, sql, params=()):
         normalized = " ".join(str(sql).split()).upper()
         self.in_transaction = True
+        if normalized.startswith("SET TRANSACTION READ ONLY"):
+            self.read_only = True
+            self.db.read_only_transactions += 1
+            return _FakeResult()
+        if self.read_only and normalized.startswith((
+            "CREATE ", "INSERT ", "UPDATE ", "DELETE ", "ALTER ", "DROP "
+        )):
+            raise AssertionError("write statement attempted in READ ONLY transaction")
         if normalized.startswith("CREATE TABLE"):
             self.db.schema_created = True
+            return _FakeResult()
+        if normalized.startswith("CREATE UNIQUE INDEX"):
+            if "IDX_PAPER_BTC_RECOVERY_EVENT_SEQUENCE_UNIQUE" in normalized:
+                sequences = [
+                    int(payload["event_sequence"])
+                    for (kind, _), payload in self.db.rows.items()
+                    if kind == BTC_RECOVERY_EVIDENCE_TYPE
+                    and payload.get("event_sequence") is not None
+                ]
+                if len(sequences) != len(set(sequences)):
+                    raise RuntimeError("duplicate BTC Recovery event sequence")
+                self.db.btc_sequence_unique_index_created = True
             return _FakeResult()
         if normalized.startswith("CREATE INDEX"):
             return _FakeResult()
@@ -70,6 +98,8 @@ class _FakeConnection:
             ]
             return _FakeResult(rows=rows)
         if normalized.startswith("SELECT PAYLOAD"):
+            if self.read_only:
+                self.db.read_only_selects += 1
             evidence_type = params[0]
             if "IDENTITY_KEY = %S" in normalized:
                 identity_key = params[1]
@@ -251,9 +281,16 @@ def test_existing_identity_keys_checks_presence_without_fetching_payloads():
     assert after_reads["query_count"] == before_reads["query_count"] + 1
     assert after_reads["returned_row_count"] == before_reads["returned_row_count"] + 1
     assert after_queries["query_count"] == before_queries["query_count"] + 1
-    assert after_queries["query_count_by_evidence_type_operation"][
-        "PAPER_OUTCOME_EXISTENCE:existing_identity_keys"
-    ] >= 1
+    before_operations = before_queries["query_count_by_evidence_type_operation"]
+    after_operations = after_queries["query_count_by_evidence_type_operation"]
+    operation_delta = (
+        after_operations.get("PAPER_OUTCOME_EXISTENCE:existing_identity_keys", 0)
+        - before_operations.get("PAPER_OUTCOME_EXISTENCE:existing_identity_keys", 0)
+    )
+    overflow_delta = after_operations.get("OTHER", 0) - before_operations.get("OTHER", 0)
+    # The process-local diagnostics intentionally cap operation cardinality
+    # and aggregate additional keys into OTHER after 40 distinct entries.
+    assert operation_delta == 1 or overflow_delta == 1
     assert after_reads["json_payload_bytes_returned"] - before_reads["json_payload_bytes_returned"] == len(
         b"POS-EXISTING"
     )
@@ -754,3 +791,185 @@ def test_safe_database_error_redacts_embedded_connection_urls_and_key_value_secr
     assert "paper" not in key_value
     assert "password=[REDACTED]" in key_value
     assert "user=[REDACTED]" in key_value
+
+
+def test_read_all_readonly_does_not_initialize_schema_or_issue_ddl():
+    db = _FakeDatabase()
+    record = {"event_sequence": 1, "event_id": "event-1"}
+    db.rows[("PAPER_BTC_RECOVERY_EVENT", "event-1")] = record
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_BTC_RECOVERY_EVENT",
+        connect_factory=connect,
+    )
+
+    assert store.read_all_readonly() == [record]
+    assert store.last_error is None
+    assert db.schema_created is False
+    assert db.read_only_transactions == 1
+    assert db.read_only_selects == 1
+    assert store._initialized is False
+
+
+def test_read_all_readonly_rejects_non_object_json_payload_without_ddl():
+    db = _FakeDatabase()
+    # JSONB can hold arrays/scalars unless the application validates the shape.
+    # A corrupt payload must never be silently omitted from a readiness scan.
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, "malformed-payload")] = ["not", "an", "event"]
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+
+    assert store.read_all_readonly() == []
+    assert store.last_error is not None
+    assert "payload must be a JSON object" in store.last_error
+    assert db.schema_created is False
+    assert db.read_only_transactions == 2
+    assert db.read_only_selects == 2
+    assert store._initialized is False
+
+
+
+def test_read_all_readonly_fails_closed_when_table_is_missing():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    original_execute = _FakeConnection.execute
+
+    def missing_table_execute(self, sql, params=()):
+        normalized = " ".join(str(sql).split()).upper()
+        if normalized.startswith("SELECT PAYLOAD") and not self.db.schema_created:
+            raise RuntimeError("relation paper_evidence does not exist")
+        return original_execute(self, sql, params)
+
+    _FakeConnection.execute = missing_table_execute
+    try:
+        store = PostgresEvidenceStore(
+            "postgres://secret@example.invalid/db",
+            evidence_type="PAPER_BTC_RECOVERY_EVENT",
+            connect_factory=connect,
+        )
+        assert store.read_all_readonly() == []
+        assert store.last_error is not None
+        assert db.schema_created is False
+    finally:
+        _FakeConnection.execute = original_execute
+
+
+def _btc_recovery_eligibility_record(position_id, sequence, event_at_ms):
+    record = build_btc_recovery_event(
+        position_id=position_id,
+        event_type="ELIGIBILITY_CONFIRMED",
+        event_at=event_at_ms,
+        context={
+            "eligible": True,
+            "pnl_percent": -1.0,
+            "swing_score": 80,
+            "rsi5m": 40,
+            "btc_crashing": False,
+            "swing_signal": "BUY",
+            "mtf_aligned_bullish": True,
+            "ema100_trend": True,
+        },
+    )
+    record["event_sequence"] = sequence
+    return record
+
+
+def test_btc_recovery_schema_creation_preflights_clean_history_before_index():
+    db = _FakeDatabase()
+    first = _btc_recovery_eligibility_record("p1", 1, 1_800_000_000_001)
+    second = _btc_recovery_eligibility_record("p2", 2, 1_800_000_000_002)
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, first["capture_id"])] = first
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, second["capture_id"])] = second
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+    assert store.read_all() == [first, second]
+    assert store.last_error is None
+    assert db.btc_sequence_unique_index_created is True
+
+
+def test_btc_recovery_schema_creation_blocks_non_object_payloads():
+    db = _FakeDatabase()
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, "malformed-payload")] = ["not", "an", "event"]
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+
+    assert store.read_all() == []
+    assert store.last_error is not None
+    assert "payload must be a JSON object" in store.last_error
+    assert db.btc_sequence_unique_index_created is False
+    assert db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, "malformed-payload")] == [
+        "not", "an", "event"
+    ]
+
+
+
+def test_btc_recovery_schema_creation_blocks_duplicate_legacy_sequences():
+    db = _FakeDatabase()
+    first = _btc_recovery_eligibility_record("p1", 1, 1_800_000_000_001)
+    second = _btc_recovery_eligibility_record("p2", 1, 1_800_000_000_002)
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, first["capture_id"])] = first
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, second["capture_id"])] = second
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+    assert store.read_all() == []
+    assert store.last_error is not None
+    assert "BLOCKED_DUPLICATE_SEQUENCE" in store.last_error
+    assert db.btc_sequence_unique_index_created is False
+    assert len(db.rows) == 2
+
+
+def test_btc_recovery_schema_creation_blocks_legacy_sequence_gaps():
+    db = _FakeDatabase()
+    first = _btc_recovery_eligibility_record("p1", 1, 1_800_000_000_001)
+    third = _btc_recovery_eligibility_record("p2", 3, 1_800_000_000_003)
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, first["capture_id"])] = first
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, third["capture_id"])] = third
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+    assert store.read_all() == []
+    assert store.last_error is not None
+    assert "BLOCKED_HISTORY_INTEGRITY" in store.last_error
+    assert db.btc_sequence_unique_index_created is False
+    assert len(db.rows) == 2

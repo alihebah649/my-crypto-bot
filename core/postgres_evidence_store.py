@@ -182,6 +182,62 @@ class PostgresEvidenceStore:
             ON paper_evidence (evidence_type, recorded_at, id)
             """
         )
+        # BTC Recovery index creation must not silently bless legacy history.
+        # Validate stored events before the unique index DDL; any problem aborts
+        # this transaction and leaves the old evidence rows untouched.
+        if self.evidence_type == "PAPER_BTC_RECOVERY_EVENT":
+            preflight_rows = self._execute(
+                conn,
+                "btc_recovery_sequence_preflight",
+                """
+                SELECT payload
+                FROM paper_evidence
+                WHERE evidence_type = %s
+                ORDER BY id ASC
+                """,
+                (self.evidence_type,),
+            ).fetchall()
+            raw_records = []
+            for index, row in enumerate(preflight_rows):
+                if (
+                    not isinstance(row, (tuple, list))
+                    or not row
+                    or not isinstance(row[0], Mapping)
+                ):
+                    raise ValueError(
+                        f"BTC Recovery preflight row {index + 1} payload must be a JSON object"
+                    )
+                raw_records.append(dict(row[0]))
+            records = self._decode_rows(raw_records)
+            if len(records) != len(preflight_rows):
+                raise ValueError(
+                    "BTC Recovery preflight did not decode every stored row"
+                )
+            # Lazy import avoids coupling the general evidence-store module to
+            # the BTC Recovery observer at import time.
+            from core.paper_btc_recovery_preflight import (
+                READY_FOR_INDEX,
+                analyze_btc_recovery_sequence_records,
+            )
+            preflight = analyze_btc_recovery_sequence_records(records)
+            if preflight["status"] != READY_FOR_INDEX:
+                raise RuntimeError(
+                    "BTC Recovery sequence index preflight blocked: "
+                    + str(preflight["status"])
+                )
+
+            # Independent Ledger instances can assign the same next sequence.
+            # The unique index is only for this append-only evidence type.
+            self._execute(
+                conn,
+                "create_btc_recovery_sequence_unique_index",
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_btc_recovery_event_sequence_unique
+                ON paper_evidence (((payload ->> 'event_sequence')::BIGINT))
+                WHERE evidence_type = 'PAPER_BTC_RECOVERY_EVENT'
+                  AND payload ? 'event_sequence'
+                """
+            )
         conn.commit()
         self._initialized = True
 
@@ -658,6 +714,75 @@ class PostgresEvidenceStore:
                     self._reset_connection()
                     self._initialized = False
                     rows_out = []
+                    if attempt == 1:
+                        return []
+        return []
+
+
+    def read_all_readonly(self) -> list[dict[str, Any]]:
+        """Read evidence without schema setup or database writes.
+
+        Intended for migration/preflight checks. Requires an idle connection,
+        starts a PostgreSQL READ ONLY transaction, and deliberately does not
+        call _ensure_schema(); a missing table therefore fails closed.
+        """
+        with self._lock:
+            for attempt in range(2):
+                conn = None
+                try:
+                    conn = self._connect()
+                    if getattr(conn, "in_transaction", False):
+                        raise RuntimeError(
+                            "read-only evidence scan requires an idle connection"
+                        )
+                    info = getattr(conn, "info", None)
+                    transaction_status = getattr(info, "transaction_status", None)
+                    if transaction_status is not None and int(transaction_status) != 0:
+                        raise RuntimeError(
+                            "read-only evidence scan requires an idle connection"
+                        )
+
+                    # This must be the first statement. Do not call _ensure_schema().
+                    conn.execute("SET TRANSACTION READ ONLY")
+                    rows = self._execute(
+                        conn,
+                        "read_all_readonly",
+                        """
+                        SELECT payload
+                        FROM paper_evidence
+                        WHERE evidence_type = %s
+                        ORDER BY id ASC
+                        """,
+                        (self.evidence_type,),
+                    ).fetchall()
+                    raw_records = []
+                    for index, row in enumerate(rows):
+                        if (
+                            not isinstance(row, (tuple, list))
+                            or not row
+                            or not isinstance(row[0], Mapping)
+                        ):
+                            raise ValueError(
+                                f"read-only evidence row {index + 1} payload must be a JSON object"
+                            )
+                        raw_records.append(dict(row[0]))
+                    records = self._decode_rows(raw_records)
+                    if len(records) != len(rows):
+                        raise ValueError(
+                            "read-only evidence scan did not decode every stored row"
+                        )
+                    conn.commit()
+                    self._record_read_payloads("read_all_readonly", records)
+                    self.last_error = None
+                    return records
+                except Exception as exc:
+                    self.last_error = safe_database_error(exc)
+                    if conn is not None:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    self._reset_connection()
                     if attempt == 1:
                         return []
         return []

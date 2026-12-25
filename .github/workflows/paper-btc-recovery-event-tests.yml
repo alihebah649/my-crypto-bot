@@ -1,0 +1,98 @@
+name: Paper BTC Recovery Event Ledger Tests
+
+on:
+  pull_request:
+    paths:
+      - "core/paper_btc_recovery_events.py"
+      - "core/paper_btc_recovery_runtime_observer.py"
+      - "core/paper_btc_recovery_cycle_binding.py"
+      - "core/paper_risk_overlay.py"
+      - "tests/test_paper_btc_recovery_events.py"
+      - "tests/test_paper_btc_recovery_postgres_integration.py"
+      - "tests/test_paper_btc_recovery_runtime_observer.py"
+      - "tests/test_paper_btc_recovery_cycle_binding.py"
+      - "tests/test_paper_risk_overlay.py"
+      - "tests/test_runtime_recovery_after_restart.py"
+      - "core/paper_btc_recovery_preflight.py"
+      - "scripts/neon_btc_recovery_event_preflight.py"
+      - "core/postgres_evidence_store.py"
+      - "tests/test_paper_btc_recovery_preflight.py"
+      - "tests/test_neon_btc_recovery_event_preflight.py"
+      - "core/postgres_paper_runtime_state_store.py"
+      - "scripts/neon_paper_state_preflight.py"
+      - "tests/test_neon_paper_state_preflight.py"
+      - "tests/test_postgres_paper_runtime_state_store.py"
+      - "tests/test_main_paper_state_preflight_postgres_integration.py"
+      - "core/paper_outcome_archive_preflight.py"
+      - "scripts/neon_paper_outcome_archive_preflight.py"
+      - "tests/test_neon_paper_outcome_archive_preflight.py"
+      - "tests/test_paper_outcome_archive_preflight.py"
+      - "tests/test_paper_outcome_archive_preflight_postgres_integration.py"
+      - "core/paper_lab_state.py"
+      - "scripts/neon_paper_lab_state_preflight.py"
+      - "tests/test_neon_paper_lab_state_preflight.py"
+      - "tests/test_paper_lab_state_preflight_postgres_integration.py"
+      - "docs/NEON_PAPER_STATE_PREFLIGHT_AR.md"
+      - "tests/test_postgres_evidence_store.py"
+      - "docs/BTC_RECOVERY_EVENT_LEDGER_AR.md"
+      - ".github/workflows/paper-btc-recovery-event-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  btc-recovery-event-ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: btc_recovery_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d btc_recovery_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout tested ref
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          fetch-depth: 1
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
+      - name: Run real PostgreSQL concurrency tests
+        env:
+          PAPER_BTC_RECOVERY_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/btc_recovery_test
+        run: |
+          python -m pytest -q \
+            tests/test_paper_btc_recovery_postgres_integration.py \
+            tests/test_paper_lab_state_preflight_postgres_integration.py \
+            tests/test_main_paper_state_preflight_postgres_integration.py \
+            tests/test_paper_outcome_archive_preflight_postgres_integration.py
+      - name: Run BTC recovery event ledger and Paper lifecycle tests
+        run: |
+          python -m pytest -q \
+            tests/test_paper_btc_recovery_events.py \
+            tests/test_paper_btc_recovery_runtime_observer.py \
+            tests/test_paper_btc_recovery_cycle_binding.py \
+            tests/test_paper_risk_overlay.py \
+            tests/test_runtime_recovery_after_restart.py \
+            tests/test_paper_btc_recovery_preflight.py \
+            tests/test_neon_btc_recovery_event_preflight.py \
+            tests/test_postgres_evidence_store.py \
+            tests/test_paper_outcome_archive_preflight.py \
+            tests/test_neon_paper_outcome_archive_preflight.py
