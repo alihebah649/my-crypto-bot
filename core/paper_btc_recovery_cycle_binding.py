@@ -24,9 +24,11 @@ class PaperBtcRecoveryCycleBinding:
 
     Keep one binding and one observer instance across cycles so the observer
     can detect transitions between consecutive PositionRepository snapshots.
-    The caller should invoke `observe_after_exit_protection` immediately after
-    MAIN's existing `_apply_paper_exit_protection()` call and before the
-    original exit watchdog. This class is not wired into shadow_main.py.
+    The `protect_then_observe_then_continue_exit_watchdog` entrypoint provides
+    the full callback order: existing Paper protection, optional observation,
+    then original exit watchdog. The lower-level observation methods remain
+    available for callers that already execute protection separately.
+    This class is not wired into shadow_main.py.
     """
 
     def __init__(
