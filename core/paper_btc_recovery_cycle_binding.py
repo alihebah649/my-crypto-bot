@@ -118,4 +118,42 @@ class PaperBtcRecoveryCycleBinding:
         }
 
 
+    def protect_then_observe_then_continue_exit_watchdog(
+        self,
+        *,
+        exit_protection: Any,
+        exit_watchdog: Any,
+        repository: Any,
+        score_by_symbol: Mapping[str, Any],
+        btc_crashing: bool,
+        observed_at: Any,
+    ) -> dict[str, Any]:
+        """Run the existing Paper protection, advisory observation, then watchdog.
+
+        This helper defines the required call order without wiring itself into
+        shadow_main.py. Protection errors propagate and prevent both observation
+        and watchdog invocation; observer errors remain advisory and do not
+        prevent the original watchdog; watchdog errors continue to propagate.
+        """
+        if not callable(exit_protection):
+            raise ValueError("existing Paper exit protection callback must be callable")
+        if not callable(exit_watchdog):
+            raise ValueError("original exit watchdog callback must be callable")
+
+        protection_result = exit_protection()
+        observation = self.observe_after_exit_protection(
+            repository=repository,
+            score_by_symbol=score_by_symbol,
+            btc_crashing=btc_crashing,
+            observed_at=observed_at,
+        )
+        watchdog_result = exit_watchdog()
+        return {
+            "exit_protection_result": protection_result,
+            "observation": observation,
+            "exit_watchdog_result": watchdog_result,
+        }
+
+
+
 __all__ = ["PaperBtcRecoveryCycleBinding"]
