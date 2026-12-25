@@ -815,6 +815,31 @@ def test_read_all_readonly_does_not_initialize_schema_or_issue_ddl():
     assert store._initialized is False
 
 
+def test_read_all_readonly_rejects_non_object_json_payload_without_ddl():
+    db = _FakeDatabase()
+    # JSONB can hold arrays/scalars unless the application validates the shape.
+    # A corrupt payload must never be silently omitted from a readiness scan.
+    db.rows[(BTC_RECOVERY_EVIDENCE_TYPE, "malformed-payload")] = ["not", "an", "event"]
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type=BTC_RECOVERY_EVIDENCE_TYPE,
+        connect_factory=connect,
+    )
+
+    assert store.read_all_readonly() == []
+    assert store.last_error is not None
+    assert "payload must be a JSON object" in store.last_error
+    assert db.schema_created is False
+    assert db.read_only_transactions == 2
+    assert db.read_only_selects == 2
+    assert store._initialized is False
+
+
+
 def test_read_all_readonly_fails_closed_when_table_is_missing():
     db = _FakeDatabase()
 
