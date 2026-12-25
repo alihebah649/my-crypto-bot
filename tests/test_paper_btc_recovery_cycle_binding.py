@@ -176,6 +176,33 @@ def test_enabled_binding_still_respects_observers_independent_disabled_gate():
     assert store.append_calls == 0
 
 
+
+def test_composed_binding_runs_existing_callbacks_while_observation_is_disabled():
+    store = MemoryEvidenceStore()
+    observer = PaperBtcRecoveryRuntimeObserver(
+        PaperBtcRecoveryEventLedger(store),
+        enabled=True,
+    )
+    binding = PaperBtcRecoveryCycleBinding(observer, enabled=False)
+    calls = []
+
+    result = binding.protect_then_observe_then_continue_exit_watchdog(
+        exit_protection=lambda: calls.append("protection") or "PROTECTION_RAN",
+        exit_watchdog=lambda: calls.append("watchdog") or "WATCHDOG_RAN",
+        repository=ForbiddenRepository(),
+        score_by_symbol={},
+        btc_crashing=False,
+        observed_at="2026-12-24T10:35:00+00:00",
+    )
+
+    assert calls == ["protection", "watchdog"]
+    assert result["exit_protection_result"] == "PROTECTION_RAN"
+    assert result["observation"]["status"] == "DISABLED"
+    assert result["exit_watchdog_result"] == "WATCHDOG_RAN"
+    assert store.read_calls == 0
+    assert store.append_calls == 0
+
+
 def test_binding_requires_injected_observer_before_enablement():
     with pytest.raises(ValueError, match="observer must be injected"):
         PaperBtcRecoveryCycleBinding(enabled=True)
