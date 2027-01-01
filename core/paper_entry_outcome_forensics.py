@@ -694,11 +694,13 @@ def _joined_row(
     rsi5m = _first_number(
         legacy.get("rsi5m"),
         strategy.get("rsi5m"),
+        candidate.get("rsi5m"),
         outcome_forensics.get("rsi5m"),
     )
     volume_ratio_5m = _first_number(
         legacy.get("volume_ratio_5m"),
         strategy.get("volume_ratio_5m"),
+        candidate.get("volume_ratio_5m"),
         outcome_forensics.get("volume_ratio_5m"),
     )
 
