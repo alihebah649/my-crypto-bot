@@ -368,6 +368,7 @@ def test_compact_analytics_endpoint_returns_only_local_aggregates(monkeypatch):
     assert "trades" not in payload
     assert "captures" not in payload
     assert len(response.data) < 4096
+    assert response.headers["Cache-Control"] == "no-store"
     assert store.calls == [30]
 
 
