@@ -181,11 +181,31 @@ jobs:
                       "No counterfactual execution or PnL was simulated.\n"
                   )
           PY
-      - name: Upload full JSON report
+      - name: Prepare aggregate-only report for artifact
+        if: github.event_name == 'workflow_dispatch' && inputs.run_database_replay && always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          source_path = runner_temp / "paper-candle-pattern-replay.json"
+          aggregate_path = runner_temp / "paper-candle-pattern-replay-aggregate.json"
+          if source_path.exists():
+              report = json.loads(source_path.read_text(encoding="utf-8"))
+              # Keep cohort and venue aggregates; never publish per-position IDs,
+              # capture IDs, or trade-level replay rows from this public repository.
+              report.pop("replayed_trade_rows", None)
+              aggregate_path.write_text(
+                  json.dumps(report, indent=2, ensure_ascii=False) + "\\n",
+                  encoding="utf-8",
+              )
+          PY
+      - name: Upload aggregate-only JSON report
         if: github.event_name == 'workflow_dispatch' && inputs.run_database_replay && always()
         uses: actions/upload-artifact@v4
         with:
-          name: paper-candle-pattern-capture-replay
-          path: ${{ runner.temp }}/paper-candle-pattern-replay.json
+          name: paper-candle-pattern-capture-replay-aggregate
+          path: ${{ runner.temp }}/paper-candle-pattern-replay-aggregate.json
           if-no-files-found: warn
           retention-days: 7
