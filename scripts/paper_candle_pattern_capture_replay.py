@@ -1255,9 +1255,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=90)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--allow-external-render-db-egress",
+        action="store_true",
+        help=(
+            "Explicitly permit downloading raw Paper evidence and frozen candle "
+            "captures from the three external Render Postgres databases. This "
+            "uses Render outbound bandwidth; do not use for routine reporting."
+        ),
+    )
     args = parser.parse_args()
     if not 1 <= args.days <= 90:
         parser.error("--days must be between 1 and 90")
+    if not args.allow_external_render_db_egress:
+        raise SystemExit(
+            "Refusing external Render database reads: raw evidence/candle captures "
+            "can consume substantial outbound bandwidth. Use the per-service "
+            "internal aggregation path instead, or pass "
+            "--allow-external-render-db-egress only for an explicitly approved run."
+        )
 
     database_urls = {
         venue: os.environ.get(f"PAPER_{venue}_RENDER_DATABASE_URL", "")
