@@ -197,7 +197,7 @@ jobs:
               # capture IDs, or trade-level replay rows from this public repository.
               report.pop("replayed_trade_rows", None)
               aggregate_path.write_text(
-                  json.dumps(report, indent=2, ensure_ascii=False) + "\\n",
+                  json.dumps(report, indent=2, ensure_ascii=False) + "\n",
                   encoding="utf-8",
               )
           PY
