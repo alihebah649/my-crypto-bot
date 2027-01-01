@@ -748,6 +748,7 @@ class PostgresEvidenceStore:
                     if attempt == 1:
                         return []
         return []
+
     def aggregate_outcomes_window(self, days: int = 7) -> dict[str, Any] | None:
         """Return compact Paper outcome aggregates without transferring raw evidence rows.
 
