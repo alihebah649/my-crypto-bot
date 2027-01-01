@@ -1828,7 +1828,7 @@ def build_compact_stop_loss_entry_diagnostics(
     outcomes: Iterable[Mapping[str, Any]],
     captures: Iterable[Mapping[str, Any]],
     *,
-    max_groups_per_feature: int = 3,
+    max_groups_per_feature: int = 2,
 ) -> dict[str, Any]:
     """Build bounded entry-feature comparisons for STOP_LOSS vs TRAILING_STOP.
 
@@ -1894,22 +1894,23 @@ def build_compact_stop_loss_entry_diagnostics(
     def setup_pattern(row: Mapping[str, Any]) -> str:
         setup = str(row.get("setup_type") or "UNKNOWN").upper()
         pattern = str(row.get("entry_pattern_group") or "UNKNOWN").upper()
-        return f"{setup}|{pattern}"
+        return f"{setup}|{pattern}"[:42]
 
     def htf_bias_stack(row: Mapping[str, Any]) -> str:
         frames = _mapping(row.get("mtf_timeframe_bias"))
-        return "|".join(
-            f"{frame}:{str(frames.get(frame) or 'UNKNOWN').upper()}"
+        return "/".join(
+            f"{frame}={str(frames.get(frame) or 'UNKNOWN').upper()}"
             for frame in ("15m", "1h", "4h")
-        )
+        )[:42]
 
     feature_functions = {
         "entry_v2_shadow_gate": entry_gate,
         "setup_and_entry_pattern": setup_pattern,
-        "higher_timeframe_bias_15m_1h_4h": htf_bias_stack,
-        "score_band": lambda row: str(row.get("score_band") or "UNKNOWN").upper(),
-        "volume_band": lambda row: str(row.get("volume_band") or "UNKNOWN").upper(),
-        "rsi5m_band": lambda row: str(row.get("rsi5m_band") or "UNKNOWN").upper(),
+        "higher_timeframe_bias": htf_bias_stack,
+        "volume_and_rsi_band": lambda row: (
+            f"VOL={str(row.get('volume_band') or 'UNKNOWN').upper()}|"
+            f"RSI={str(row.get('rsi5m_band') or 'UNKNOWN').upper()}"
+        )[:42],
         "expected_rr_band": lambda row: expected_rr_band(row.get("expected_rr")),
     }
 
@@ -1926,13 +1927,13 @@ def build_compact_stop_loss_entry_diagnostics(
 
         total = len(stop_rows) + len(trailing_rows)
         return {
-            "records": total,
-            "stop_loss": len(stop_rows),
-            "trailing_stop": len(trailing_rows),
-            "stop_loss_rate_percent": round(len(stop_rows) / total * 100.0, 1) if total else None,
-            "stop_loss_avg_net_pnl": average(stop_rows),
-            "trailing_stop_avg_net_pnl": average(trailing_rows),
-            "low_sample": total < 5,
+            "n": total,
+            "sl": len(stop_rows),
+            "trail": len(trailing_rows),
+            "sl_pct": round(len(stop_rows) / total * 100.0, 1) if total else None,
+            "sl_avg": average(stop_rows),
+            "trail_avg": average(trailing_rows),
+            "low_n": total < 5,
         }
 
     modes = sorted({
@@ -1947,16 +1948,26 @@ def build_compact_stop_loss_entry_diagnostics(
         ]
         stop_rows = [row for row in mode_rows if str(row.get("close_reason") or "").upper() == "STOP_LOSS"]
         trailing_rows = [row for row in mode_rows if str(row.get("close_reason") or "").upper() == "TRAILING_STOP"]
+        def reason_summary(selected: list[Mapping[str, Any]]) -> dict[str, Any]:
+            values = [
+                value for value in (_number(row.get("net_pnl")) for row in selected)
+                if value is not None
+            ]
+            return {
+                "n": len(selected),
+                "avg_net": round(sum(values) / len(values), 6) if values else None,
+            }
+
         mode_report: dict[str, Any] = {
-            "records": len(mode_rows),
+            "n": len(mode_rows),
             "by_close_reason": {
-                "STOP_LOSS": compact_stats(stop_rows),
-                "TRAILING_STOP": compact_stats(trailing_rows),
+                "STOP_LOSS": reason_summary(stop_rows),
+                "TRAILING_STOP": reason_summary(trailing_rows),
             },
-            "stop_loss_rate_percent": (
+            "sl_pct": (
                 round(len(stop_rows) / len(mode_rows) * 100.0, 1) if mode_rows else None
             ),
-            "entry_context_covered": sum(bool(row.get("entry_context_available")) for row in mode_rows),
+            "context_n": sum(bool(row.get("entry_context_available")) for row in mode_rows),
             "features": {},
         }
         for feature_name, feature_fn in feature_functions.items():
@@ -1993,10 +2004,10 @@ def build_compact_stop_loss_entry_diagnostics(
             "other_close_reasons_excluded": other_close_reason_count,
         },
         "by_trade_mode": by_mode,
+        "feature_groups_per_dimension": int(max_groups_per_feature),
         "interpretation": (
-            "STOP_LOSS rate is descriptive, not causal. Entry-v2 labels are shadow/advisory only. "
-            "Groups with fewer than five combined STOP_LOSS and TRAILING_STOP outcomes are low-sample. "
-            "Only the three most represented values per feature are returned."
+            "Descriptive, not causal. Entry-v2 is shadow/advisory only. "
+            "Groups under five combined outcomes are low-sample; only the most represented values are shown."
         ),
         "trading_logic_changed": False,
         "raw_trade_rows_exported": False,
