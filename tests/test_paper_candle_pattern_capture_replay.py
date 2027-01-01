@@ -384,6 +384,18 @@ def test_load_evidence_fetches_exact_capture_even_when_older_than_outcome_window
             # This row may predate the 30-day outcome window.
         },
     }]
+    authority_rows = [{
+        "evidence_type": "BRAIN_AUTHORITY",
+        "payload": {
+            "capture_id": "capture-from-older-than-30-days",
+            "context": {
+                "entry_v2_shadow": {
+                    f"candle_patterns_{timeframe}": ["8C_SELL_OFF_TO_RECOVERY"]
+                    for timeframe in replay.PROJECT_TIMEFRAMES
+                }
+            },
+        },
+    }]
     calls = []
 
     class FakeCursor:
@@ -408,6 +420,8 @@ def test_load_evidence_fetches_exact_capture_even_when_older_than_outcome_window
                 return FakeCursor(outcome_rows)
             if "ENTRY_V2_CAPTURE" in query:
                 return FakeCursor(capture_rows)
+            if "evidence_type = 'BRAIN_AUTHORITY'" in query:
+                return FakeCursor(authority_rows)
             raise AssertionError(f"Unexpected SQL query: {query}")
 
     fake_psycopg = types.ModuleType("psycopg")
@@ -417,10 +431,13 @@ def test_load_evidence_fetches_exact_capture_even_when_older_than_outcome_window
     monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
     monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
 
-    outcomes, captures = replay.load_evidence("postgresql://test", days=30)
+    outcomes, captures, authority_records = replay.load_evidence("postgresql://test", days=30)
 
     assert len(outcomes) == 1
     assert len(captures) == 1
+    assert len(authority_records) == 1
+    assert authority_records[0]["capture_id"] == "capture-from-older-than-30-days"
+    assert authority_records[0]["_evidence_type"] == "BRAIN_AUTHORITY"
     capture_query, capture_params = next(
         (query, params) for query, params in calls
         if "ENTRY_V2_CAPTURE" in query
@@ -428,6 +445,12 @@ def test_load_evidence_fetches_exact_capture_even_when_older_than_outcome_window
     assert "recorded_at >=" not in capture_query
     assert capture_params == (["capture-from-older-than-30-days"], [], [])
     assert captures[0]["capture_id"] == "capture-from-older-than-30-days"
+    authority_query, authority_params = next(
+        (query, params) for query, params in calls
+        if "evidence_type = 'BRAIN_AUTHORITY'" in query
+    )
+    assert "recorded_at >=" not in authority_query
+    assert authority_params == (["capture-from-older-than-30-days"],)
 
 def test_7c_comparison_and_presence_rollups_exclude_unknown_detector_values():
     rows = [
@@ -757,7 +780,7 @@ def test_prospective_7c_review_eligibility_requires_50_present_and_absent_per_ve
 def test_build_report_includes_preregistered_holdout_without_database_access():
     report = replay.build_report([], [], window_days=90)
 
-    assert report["schema_version"] == 4
+    assert report["schema_version"] == 5
     assert report["window_days"] == 90
     holdout = report["prospective_7c_validation"]
     assert holdout["status"] == "NOT_STARTED_CUTOFF_IN_FUTURE"
@@ -765,4 +788,142 @@ def test_build_report_includes_preregistered_holdout_without_database_access():
     assert len(holdout["hypotheses"]) == 2
     for hypothesis in holdout["hypotheses"]:
         assert set(hypothesis["venue_results"]) == {"MAIN", "BYBIT", "OKX"}
+
+
+
+def _main_authority_snapshot(capture_id, patterns_by_timeframe=None):
+    patterns_by_timeframe = patterns_by_timeframe or {
+        timeframe: ["8C_SELL_OFF_TO_RECOVERY"]
+        for timeframe in replay.PROJECT_TIMEFRAMES
+    }
+    return {
+        "_evidence_type": "BRAIN_AUTHORITY",
+        "capture_id": capture_id,
+        "context": {
+            "entry_v2_shadow": {
+                f"candle_patterns_{timeframe}": list(patterns_by_timeframe[timeframe])
+                for timeframe in replay.PROJECT_TIMEFRAMES
+            }
+        },
+    }
+
+
+def test_main_authority_snapshot_fallback_restores_patterns_without_claiming_raw_replay():
+    outcome = {
+        "_evidence_type": "PAPER_OUTCOME",
+        "position_id": "main-early-1",
+        "symbol": "BTCUSDT",
+        "trade_mode": "SCALP",
+        "opened_at": 1_798_000_000,
+        "realized_pnl": 0.35,
+        "close_reason": "TRAILING_STOP",
+        "brain": {"capture_id": "main-early-capture"},
+    }
+    snapshot = _main_authority_snapshot("main-early-capture")
+
+    report = replay.build_report([outcome], [], authority_records=[snapshot])
+
+    assert report["actual_outcomes_total"] == 1
+    assert report["analyzed_actual_outcomes"] == 0
+    assert report["coverage_by_venue"]["MAIN"]["unmatched"] == 1
+    fallback = report["authority_snapshot_fallback_coverage"]["MAIN"]
+    assert fallback["unmatched_outcomes_considered"] == 1
+    assert fallback["unique_authority_snapshot_links"] == 1
+    assert fallback["usable_four_frame_pattern_summaries"] == 1
+    assert fallback["pattern_frames_available"] == 4
+
+    recovered = next(
+        row for row in report["pattern_presence_vs_absence_authority_snapshot_only"]
+        if row["trade_mode"] == "SCALP"
+        and row["timeframe"] == "5m"
+        and row["pattern"] == "8C_SELL_OFF_TO_RECOVERY"
+        and row["presence"] == "PRESENT"
+    )
+    assert recovered["positions"] == 1
+    assert recovered["net_pnl_after_fees"] == 0.35
+
+    combined = next(
+        row for row in report["pattern_presence_vs_absence_with_authority_snapshot_fallback"]
+        if row["venue"] == "MAIN"
+        and row["trade_mode"] == "SCALP"
+        and row["timeframe"] == "5m"
+        and row["pattern"] == "8C_SELL_OFF_TO_RECOVERY"
+        and row["presence"] == "PRESENT"
+    )
+    assert combined["source_counts"] == {
+        "exact_capture_replay_positions": 0,
+        "authority_snapshot_only_positions": 1,
+    }
+    window_coverage = report["seven_candle_structure_window_coverage"]
+    assert window_coverage["raw_candle_replay_positions"] == 0
+    assert window_coverage["authority_summary_only_positions"] == 1
+    assert window_coverage["authority_summary_only_excluded_from_confirmed_swing_candidate"] == 1
+    assert report["seven_candle_structure_diagnostic"]["sample_sizes"]["raw_replayed_outcomes"] == 0
+    assert report["prospective_7c_validation"]["hypotheses"]
+
+
+def test_main_authority_snapshot_fallback_requires_unique_exact_capture_id():
+    outcome = {
+        "_evidence_type": "PAPER_OUTCOME",
+        "position_id": "main-early-ambiguous",
+        "symbol": "ETHUSDT",
+        "trade_mode": "SWING",
+        "opened_at": 1_798_000_000,
+        "realized_pnl": -0.2,
+        "brain": {"capture_id": "main-ambiguous-capture"},
+    }
+    snapshots = [
+        _main_authority_snapshot("main-ambiguous-capture"),
+        _main_authority_snapshot("main-ambiguous-capture"),
+    ]
+
+    report = replay.build_report([outcome], [], authority_records=snapshots)
+
+    fallback = report["authority_snapshot_fallback_coverage"]["MAIN"]
+    assert fallback["ambiguous_authority_snapshot_links"] == 1
+    assert fallback["usable_four_frame_pattern_summaries"] == 0
+    assert report["pattern_presence_vs_absence_authority_snapshot_only"] == []
+
+
+def test_main_authority_snapshot_patterns_match_exact_capture_replay(monkeypatch):
+    expected_patterns = ["8C_SELL_OFF_TO_RECOVERY", "8C_RALLY_TO_PULLBACK"]
+    monkeypatch.setattr(
+        replay,
+        "analyze_multi_candle_context",
+        lambda candles: {"patterns": expected_patterns, "bias": "BULLISH"},
+    )
+    outcome = {
+        "_evidence_type": "PAPER_OUTCOME",
+        "position_id": "main-position-1",
+        "symbol": "BTCUSDT",
+        "trade_mode": "SCALP",
+        "opened_at": 1_798_000_000,
+        "realized_pnl": 0.5,
+        "brain": {"capture_id": "main-capture-1"},
+    }
+    capture = {
+        "_evidence_type": "ENTRY_V2_CAPTURE",
+        "capture_id": "main-capture-1",
+        "closed_candle_windows": {
+            timeframe: [{} for _ in range(8)]
+            for timeframe in replay.PROJECT_TIMEFRAMES
+        },
+    }
+    snapshot = _main_authority_snapshot(
+        "main-capture-1",
+        {
+            timeframe: list(expected_patterns)
+            for timeframe in replay.PROJECT_TIMEFRAMES
+        },
+    )
+
+    report = replay.build_report([outcome], [capture], authority_records=[snapshot])
+
+    parity = report["authority_snapshot_parity_validation"]
+    assert parity["matched_capture_rows_with_unique_authority_snapshot"] == 1
+    assert parity["frames_compared"] == 4
+    assert parity["frames_matching"] == 4
+    assert parity["frames_mismatching"] == 0
+    assert report["analyzed_actual_outcomes"] == 1
+    assert report["authority_snapshot_fallback_coverage"]["MAIN"]["unmatched_outcomes_considered"] == 0
 
