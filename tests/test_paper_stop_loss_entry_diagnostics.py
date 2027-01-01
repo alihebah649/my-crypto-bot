@@ -85,14 +85,14 @@ def test_compact_diagnostics_compare_stop_loss_and_trailing_by_entry_features():
     assert report["window_basis"] == "PAPER_OUTCOME.closed_at_utc"
     assert report["coverage"]["matched_entry_captures"] == 4
     scalp = report["by_trade_mode"]["SCALP"]
-    assert scalp["records"] == 4
-    assert scalp["by_close_reason"]["STOP_LOSS"]["records"] == 2
-    assert scalp["by_close_reason"]["TRAILING_STOP"]["records"] == 2
-    assert scalp["stop_loss_rate_percent"] == 50.0
-    assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_FAILED:NO_RECLAIM"]["stop_loss"] == 1
-    assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_FAILED:NO_RECLAIM"]["trailing_stop"] == 1
-    assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_APPROVED"]["stop_loss"] == 1
-    assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_APPROVED"]["trailing_stop"] == 1
+    assert scalp["n"] == 4
+    assert scalp["by_close_reason"]["STOP_LOSS"]["n"] == 2
+    assert scalp["by_close_reason"]["TRAILING_STOP"]["n"] == 2
+    assert scalp["sl_pct"] == 50.0
+    assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_FAILED:NO_RECLAIM"]["sl"] == 1
+    assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_FAILED:NO_RECLAIM"]["trail"] == 1
+    assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_APPROVED"]["sl"] == 1
+    assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_APPROVED"]["trail"] == 1
     assert report["raw_trade_rows_exported"] is False
     assert report["raw_candle_rows_exported"] is False
     serialized = str(report)
@@ -118,7 +118,7 @@ def test_compact_diagnostics_keep_unmatched_outcome_in_unknown_groups_and_ignore
     assert report["coverage"]["outcomes_with_entry_context"] == 0
     assert report["coverage"]["other_close_reasons_excluded"] == 1
     scalp = report["by_trade_mode"]["SCALP"]
-    assert scalp["records"] == 1
-    assert scalp["features"]["entry_v2_shadow_gate"]["UNKNOWN"]["stop_loss"] == 1
-    assert scalp["features"]["setup_and_entry_pattern"]["UNKNOWN|UNKNOWN"]["records"] == 1
+    assert scalp["n"] == 1
+    assert scalp["features"]["entry_v2_shadow_gate"]["UNKNOWN"]["sl"] == 1
+    assert scalp["features"]["setup_and_entry_pattern"]["UNKNOWN|UNKNOWN"]["n"] == 1
     assert "position_id" not in str(report)
