@@ -86,8 +86,8 @@ def test_compact_diagnostics_compare_stop_loss_and_trailing_by_entry_features():
     assert report["coverage"]["matched_entry_captures"] == 4
     scalp = report["by_trade_mode"]["SCALP"]
     assert scalp["records"] == 4
-    assert scalp["stop_loss"]["stop_loss"] == 2
-    assert scalp["trailing_stop"]["trailing_stop"] == 2
+    assert scalp["by_close_reason"]["STOP_LOSS"]["records"] == 2
+    assert scalp["by_close_reason"]["TRAILING_STOP"]["records"] == 2
     assert scalp["stop_loss_rate_percent"] == 50.0
     assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_FAILED:NO_RECLAIM"]["stop_loss"] == 1
     assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_FAILED:NO_RECLAIM"]["trailing_stop"] == 1
