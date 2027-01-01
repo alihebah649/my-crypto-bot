@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import threading
+import time
 from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
@@ -45,6 +46,21 @@ def _retryable_archive_error(exc: Exception) -> bool:
             "could not receive data from server",
             "broken pipe",
         )
+    )
+
+
+def _archive_keyset_filter(
+    predicate: str,
+    params: Sequence[Any],
+    last_evidence_type: str | None,
+    last_identity_key: str | None,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build a stable keyset continuation for a lexicographically ordered archive scan."""
+    if last_evidence_type is None or last_identity_key is None:
+        return predicate, tuple(params)
+    return (
+        f"({predicate}) AND (evidence_type, identity_key) > (%s, %s)",
+        tuple(params) + (last_evidence_type, last_identity_key),
     )
 
 
@@ -377,6 +393,7 @@ def import_main_evidence_only_from_archive(
         batch_number = 0
         while True:
             archive = None
+            archive_io_phase = True
             try:
                 archive = _connect_archive_readonly(archive_url, connect_factory)
                 with archive.cursor() as cursor:
@@ -384,18 +401,12 @@ def import_main_evidence_only_from_archive(
                         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                     )
 
-                if last_evidence_type is None or last_identity_key is None:
-                    source_where = predicate
-                    source_params = params
-                else:
-                    source_where = (
-                        f"({predicate}) AND "
-                        "(evidence_type, identity_key) > (%s, %s)"
-                    )
-                    source_params = tuple(params) + (
-                        last_evidence_type,
-                        last_identity_key,
-                    )
+                source_where, source_params = _archive_keyset_filter(
+                    predicate,
+                    params,
+                    last_evidence_type,
+                    last_identity_key,
+                )
 
                 with archive.cursor(
                     name=f"paper_main_evidence_only_{threading.get_ident()}"
@@ -414,6 +425,7 @@ def import_main_evidence_only_from_archive(
                         batch = reader.fetchmany(limit)
                         if not batch:
                             break
+                        archive_io_phase = False
 
                         batch_digest = hashlib.sha256()
                         for row in batch:
@@ -458,6 +470,7 @@ def import_main_evidence_only_from_archive(
                         last_evidence_type = next_evidence_type
                         last_identity_key = next_identity_key
                         batch_number += 1
+                        archive_io_phase = True
 
                         if batch_number % 10 == 0:
                             print(
@@ -482,11 +495,13 @@ def import_main_evidence_only_from_archive(
                 break
             except Exception as exc:
                 if (
-                    not _retryable_archive_error(exc)
+                    not archive_io_phase
+                    or not _retryable_archive_error(exc)
                     or retry_count >= MAX_ARCHIVE_READ_RETRIES
                 ):
                     raise
                 retry_count += 1
+                time.sleep(min(2 ** retry_count, 4))
                 try:
                     if archive is not None:
                         archive.rollback()
