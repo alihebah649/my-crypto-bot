@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       run_database_replay:
-        description: "Run the read-only Neon evidence replay (leave off for offline tests)"
+        description: "Run the read-only replay against the three per-venue Render databases (leave off for offline tests)"
         required: false
         type: boolean
         default: false
@@ -36,8 +36,9 @@ jobs:
       - name: Replay exact frozen captures against actual Paper outcomes
         if: github.event_name == 'workflow_dispatch' && inputs.run_database_replay
         env:
-          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          PAPER_EVIDENCE_DATABASE_URL: ${{ secrets.PAPER_EVIDENCE_DATABASE_URL }}
+          PAPER_MAIN_RENDER_DATABASE_URL: ${{ secrets.PAPER_MAIN_RENDER_DATABASE_URL }}
+          PAPER_BYBIT_RENDER_DATABASE_URL: ${{ secrets.PAPER_BYBIT_RENDER_DATABASE_URL }}
+          PAPER_OKX_RENDER_DATABASE_URL: ${{ secrets.PAPER_OKX_RENDER_DATABASE_URL }}
         run: |
           python scripts/paper_candle_pattern_capture_replay.py --days 90 --output "${RUNNER_TEMP}/paper-candle-pattern-replay.json"
       - name: Publish concise findings
