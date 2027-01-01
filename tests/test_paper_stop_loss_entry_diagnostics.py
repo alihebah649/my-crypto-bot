@@ -93,6 +93,7 @@ def test_compact_diagnostics_compare_stop_loss_and_trailing_by_entry_features():
     assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_FAILED:NO_RECLAIM"]["trail"] == 1
     assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_APPROVED"]["sl"] == 1
     assert scalp["features"]["entry_v2_shadow_gate"]["V2_SHADOW_APPROVED"]["trail"] == 1
+    assert scalp["features"]["volume_and_rsi_band"]["VOL=1_00_TO_1_49|RSI=40_TO_49"]["n"] == 4
     assert report["raw_trade_rows_exported"] is False
     assert report["raw_candle_rows_exported"] is False
     serialized = str(report)
