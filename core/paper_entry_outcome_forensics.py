@@ -588,6 +588,15 @@ def _joined_row(
         risk.get("reward_risk"),
         outcome_v2.get("reward_risk"),
     )
+    expected_rr_source = (
+        "ENTRY_ECONOMICS"
+        if _number(economics.get("reward_risk")) is not None
+        else "ENTRY_SCENARIO_RISK"
+        if _number(risk.get("reward_risk")) is not None
+        else "ENTRY_V2_OUTCOME"
+        if _number(outcome_v2.get("reward_risk")) is not None
+        else "UNAVAILABLE"
+    )
     entry_price = entry or 0.0
     stop_distance = (
         entry_price - stop
@@ -880,6 +889,13 @@ def _joined_row(
         "capture_matched": capture_matched,
         "decision_evidence_source": decision_evidence_source,
         "entry_context_available": bool(capture_matched or outcome_has_entry_context),
+        "entry_context_source": (
+            "ENTRY_CAPTURE"
+            if capture_matched
+            else "OUTCOME_EMBEDDED_CONTEXT"
+            if outcome_has_entry_context
+            else "NO_ENTRY_CONTEXT"
+        ),
         "symbol": symbol,
         "trade_mode": mode,
         "score": score,
@@ -895,6 +911,7 @@ def _joined_row(
         "classification_evidence": classification_evidence,
         "fee_percent_of_entry_notional": fee_percent,
         "expected_rr": expected_rr,
+        "expected_rr_source": expected_rr_source,
         "expected_net_rr_after_fees": expected_net_rr,
         "planned_risk_percent": risk_percent,
         "planned_net_reward_percent": planned_net_reward_percent,
@@ -1943,6 +1960,62 @@ def build_compact_stop_loss_entry_diagnostics(
         for row in joined
     })
     by_mode: dict[str, Any] = {}
+    data_quality_by_mode: dict[str, Any] = {}
+
+    def data_quality_summary(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
+        rr_sources = {
+            "entry_economics": 0,
+            "scenario_risk": 0,
+            "entry_v2_outcome": 0,
+        }
+        for row in rows:
+            source = str(row.get("expected_rr_source") or "").upper()
+            if source == "ENTRY_ECONOMICS":
+                rr_sources["entry_economics"] += 1
+            elif source == "ENTRY_SCENARIO_RISK":
+                rr_sources["scenario_risk"] += 1
+            elif source == "ENTRY_V2_OUTCOME":
+                rr_sources["entry_v2_outcome"] += 1
+
+        def known(value: Any) -> bool:
+            return str(value or "").strip().upper() not in {"", "UNKNOWN", "UNAVAILABLE"}
+
+        htf_frames = ("15m", "1h", "4h")
+        return {
+            "n": len(rows),
+            "exact_capture": sum(
+                str(row.get("entry_context_source") or "") == "ENTRY_CAPTURE"
+                for row in rows
+            ),
+            "embedded_context_only": sum(
+                str(row.get("entry_context_source") or "") == "OUTCOME_EMBEDDED_CONTEXT"
+                for row in rows
+            ),
+            "no_context": sum(
+                str(row.get("entry_context_source") or "") == "NO_ENTRY_CONTEXT"
+                for row in rows
+            ),
+            "rr_known": sum(_number(row.get("expected_rr")) is not None for row in rows),
+            "rr_sources": rr_sources,
+            "pattern_known": sum(
+                known(row.get("setup_type")) and known(row.get("entry_pattern"))
+                for row in rows
+            ),
+            "htf_3of3": sum(
+                all(
+                    str(_mapping(row.get("mtf_timeframe_bias")).get(frame) or "").upper()
+                    in _KNOWN_MTF_BIASES
+                    for frame in htf_frames
+                )
+                for row in rows
+            ),
+            "volume_rsi_2of2": sum(
+                _number(row.get("volume_ratio_5m")) is not None
+                and _number(row.get("rsi5m")) is not None
+                for row in rows
+            ),
+        }
+
     for mode in modes:
         mode_rows = [
             row for row in joined
@@ -1986,6 +2059,7 @@ def build_compact_stop_loss_entry_diagnostics(
                 for label, group_rows in ranked
             }
         by_mode[mode] = mode_report
+        data_quality_by_mode[mode] = data_quality_summary(mode_rows)
 
     return {
         "schema_version": 1,
@@ -2006,6 +2080,7 @@ def build_compact_stop_loss_entry_diagnostics(
             "other_close_reasons_excluded": other_close_reason_count,
         },
         "by_trade_mode": by_mode,
+        "data_quality": data_quality_by_mode,
         "feature_groups_per_dimension": int(max_groups_per_feature),
         "interpretation": (
             "Descriptive, not causal. Entry-v2 is shadow/advisory only. "
