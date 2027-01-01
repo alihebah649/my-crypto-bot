@@ -452,6 +452,53 @@ def test_load_evidence_fetches_exact_capture_even_when_older_than_outcome_window
     assert "recorded_at >=" not in authority_query
     assert authority_params == (["capture-from-older-than-30-days"],)
 
+def test_load_evidence_from_sources_reads_each_venue_from_its_own_database(monkeypatch):
+    calls = []
+    evidence_types = {
+        "MAIN": "PAPER_OUTCOME",
+        "BYBIT": "PAPER_OUTCOME_BYBIT_HOSTED_LAB",
+        "OKX": "PAPER_OUTCOME_OKX_HOSTED_LAB",
+    }
+
+    def fake_load(database_url, days, *, venues):
+        calls.append((database_url, days, venues))
+        venue = venues[0]
+        return ([{"_evidence_type": evidence_types[venue]}], [], [])
+
+    monkeypatch.setattr(replay, "load_evidence", fake_load)
+
+    outcomes, captures, authority = replay.load_evidence_from_sources(
+        {"MAIN": "main-render-db", "BYBIT": "bybit-render-db", "OKX": "okx-render-db"},
+        days=45,
+    )
+
+    assert calls == [
+        ("main-render-db", 45, ("MAIN",)),
+        ("bybit-render-db", 45, ("BYBIT",)),
+        ("okx-render-db", 45, ("OKX",)),
+    ]
+    assert [row["_evidence_type"] for row in outcomes] == list(evidence_types.values())
+    assert captures == []
+    assert authority == []
+
+
+def test_load_evidence_from_sources_fails_closed_when_any_venue_database_is_missing(monkeypatch):
+    def unexpected_load(*_args, **_kwargs):
+        raise AssertionError("A partial source set must not start database reads")
+
+    monkeypatch.setattr(replay, "load_evidence", unexpected_load)
+
+    try:
+        replay.load_evidence_from_sources(
+            {"MAIN": "main-render-db", "BYBIT": "bybit-render-db"},
+            days=30,
+        )
+    except ValueError as exc:
+        assert "exactly MAIN, BYBIT and OKX" in str(exc)
+    else:
+        raise AssertionError("Missing venue database must fail closed")
+
+
 def test_7c_comparison_and_presence_rollups_exclude_unknown_detector_values():
     rows = [
         {
