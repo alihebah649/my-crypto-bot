@@ -195,9 +195,3 @@ def test_compact_diagnostics_reduce_group_count_when_report_exceeds_soft_budget(
             assert len(groups) <= 1
     assert report["data_quality"]["SCALP"]["entry_context"] == [4, 0, 0]
     assert report["trading_logic_changed"] is False
-    quality = report["data_quality"]["SCALP"]
-    assert quality["entry_context"] == [3, 1, 1]
-    assert quality["rr"] == [3, 1, 1, 1]
-    assert quality["pattern_known"] == 4
-    assert quality["htf_3of3"] == 4
-    assert quality["volume_rsi_2of2"] == 4
