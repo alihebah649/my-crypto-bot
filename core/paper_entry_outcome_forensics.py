@@ -1949,8 +1949,10 @@ def build_compact_stop_loss_entry_diagnostics(
         trailing_rows = [row for row in mode_rows if str(row.get("close_reason") or "").upper() == "TRAILING_STOP"]
         mode_report: dict[str, Any] = {
             "records": len(mode_rows),
-            "stop_loss": compact_stats(stop_rows),
-            "trailing_stop": compact_stats(trailing_rows),
+            "by_close_reason": {
+                "STOP_LOSS": compact_stats(stop_rows),
+                "TRAILING_STOP": compact_stats(trailing_rows),
+            },
             "stop_loss_rate_percent": (
                 round(len(stop_rows) / len(mode_rows) * 100.0, 1) if mode_rows else None
             ),
@@ -1993,7 +1995,8 @@ def build_compact_stop_loss_entry_diagnostics(
         "by_trade_mode": by_mode,
         "interpretation": (
             "STOP_LOSS rate is descriptive, not causal. Entry-v2 labels are shadow/advisory only. "
-            "Groups with fewer than five combined STOP_LOSS and TRAILING_STOP outcomes are low-sample."
+            "Groups with fewer than five combined STOP_LOSS and TRAILING_STOP outcomes are low-sample. "
+            "Only the three most represented values per feature are returned."
         ),
         "trading_logic_changed": False,
         "raw_trade_rows_exported": False,
