@@ -123,3 +123,52 @@ def test_compact_diagnostics_keep_unmatched_outcome_in_unknown_groups_and_ignore
     assert scalp["features"]["entry_v2_shadow_gate"]["UNKNOWN"]["sl"] == 1
     assert scalp["features"]["setup_and_entry_pattern"]["UNKNOWN|UNKNOWN"]["n"] == 1
     assert "position_id" not in str(report)
+
+
+def test_compact_diagnostics_report_entry_context_and_reward_risk_provenance():
+    captures = [_capture("C1"), _capture("C2"), _capture("C3")]
+    captures[1]["entry_scenario"]["risk"] = {"reward_risk": 1.7}
+
+    outcomes = [
+        _outcome("POS-C1", "C1", "STOP_LOSS", -0.7),
+        _outcome("POS-C2", "C2", "TRAILING_STOP", 0.4),
+        _outcome("POS-C3", "C3", "STOP_LOSS", -0.6),
+        _outcome("POS-C4", "C4", "TRAILING_STOP", 0.3),
+        _outcome("POS-C5", "", "STOP_LOSS", -0.5),
+    ]
+    outcomes[0]["entry_economics"] = {"reward_risk": 2.1}
+    outcomes[2]["entry_v2"]["reward_risk"] = 1.3
+    outcomes[3]["entry_v2"]["setup_type"] = "REVERSAL"
+    outcomes[3]["strategy"] = {
+        "pattern": "BULLISH_ENGULFING",
+        "pattern_confirmed": True,
+        "mtf_timeframe_bias": {
+            "15m": "BEARISH",
+            "1h": "NEUTRAL",
+            "4h": "BEARISH",
+        },
+        "volume_ratio_5m": 1.2,
+        "rsi5m": 42.0,
+    }
+    outcomes[4].pop("entry_stop_loss", None)
+    outcomes[4].pop("entry_v2", None)
+
+    report = build_compact_stop_loss_entry_diagnostics("MAIN", outcomes, captures)
+
+    quality = report["data_quality"]["SCALP"]
+    assert quality["n"] == 5
+    assert quality["exact_capture"] == 3
+    assert quality["embedded_context_only"] == 1
+    assert quality["no_context"] == 1
+    assert quality["rr_known"] == 3
+    assert quality["rr_sources"] == {
+        "entry_economics": 1,
+        "scenario_risk": 1,
+        "entry_v2_outcome": 1,
+    }
+    assert quality["pattern_known"] == 4
+    assert quality["htf_3of3"] == 4
+    assert quality["volume_rsi_2of2"] == 4
+    assert "POS-C1" not in str(report)
+    assert "C1" not in str(report)
+
