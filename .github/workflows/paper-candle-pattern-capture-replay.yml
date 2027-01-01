@@ -96,6 +96,14 @@ jobs:
                           f"| {coverage['full_four_frame_replay']} | {coverage['unmatched']} "
                           f"| {coverage['ambiguous_capture_link']} |\n"
                       )
+                  fallback = report.get("authority_snapshot_fallback_coverage", {}).get("MAIN", {})
+                  parity = report.get("authority_snapshot_parity_validation", {})
+                  out.write("\n## MAIN pattern-summary recovery (exact Brain capture_id links)\n\n")
+                  out.write(f"- Unmatched outcomes checked: **{fallback.get('unmatched_outcomes_considered', 0)}**\n")
+                  out.write(f"- Unique usable compact snapshots: **{fallback.get('usable_four_frame_pattern_summaries', 0)}**\n")
+                  out.write(f"- Ambiguous snapshot links rejected: **{fallback.get('ambiguous_authority_snapshot_links', 0)}**\n")
+                  out.write(f"- Exact replay parity: **{parity.get('frames_matching', 0)}/{parity.get('frames_compared', 0)} frames**; mismatches: **{parity.get('frames_mismatching', 0)}**\n")
+                  out.write("- Compact snapshots contribute to the separately labeled pattern-summary fallback only; they are excluded from raw candle replay, confirmed 7C swing-point detection and prospective validation.\n\n")
                   out.write("\n## 8C presence vs absence (replayed outcomes only)\n\n")
                   out.write("| Venue | Mode | Frame | Presence | N | W/L | Net after fees |\n")
                   out.write("|---|---|---|---|---:|---:|---:|\n")
