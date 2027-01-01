@@ -253,6 +253,13 @@ def _paper_local_analytics_response(days: int = 7):
             "summary": report,
         }
         response = jsonify(payload)
+        if len(response.get_data()) > 4096:
+            return jsonify({
+                "available": False,
+                "mode": "PAPER_ONLY",
+                "venue": _venue,
+                "reason": "ANALYTICS_RESPONSE_EXCEEDS_4KB_BUDGET",
+            }), 503
         response.headers["Cache-Control"] = "no-store"
         return response, 200
     except Exception as exc:
