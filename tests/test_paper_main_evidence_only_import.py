@@ -8,6 +8,7 @@ from core.paper_main_evidence_only_import import (
     EXPECTED_MAIN_POSTGRES_ID,
     EXPECTED_MAIN_SERVICE_ID,
     _copy_and_verify_batch,
+    _retryable_archive_error,
     _update_digest,
     import_main_evidence_only_from_archive,
     run_main_evidence_only_import_from_environment,
@@ -139,6 +140,20 @@ def test_copy_batch_fails_closed_for_same_timestamp_different_payload():
         match="MAIN_EVIDENCE_SAME_TIMESTAMP_PAYLOAD_CONFLICT.*capture-conflict-42",
     ):
         _copy_and_verify_batch(local, [_row("capture-conflict-42")])
+
+
+def test_archive_ssl_eof_is_recognized_as_a_retryable_read_failure():
+    error = RuntimeError(
+        "OperationalError: consuming input failed: SSL error: unexpected eof while reading"
+    )
+    assert _retryable_archive_error(error)
+
+
+def test_evidence_conflicts_are_not_retried_as_transport_failures():
+    error = RuntimeError(
+        "MAIN_EVIDENCE_SAME_TIMESTAMP_PAYLOAD_CONFLICT:ENTRY_V2_CAPTURE"
+    )
+    assert not _retryable_archive_error(error)
 
 
 def test_main_evidence_digest_is_stable_for_same_ordered_rows():
