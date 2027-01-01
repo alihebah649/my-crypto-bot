@@ -3343,6 +3343,58 @@ def _capture_render_http_response(response):
     return response
 
 
+@app.get("/paper/analytics/summary")
+@app.get("/paper/analytics/summary/<int:days>")
+def _paper_local_analytics_summary(days: int = 7):
+    """Return a bounded outcome summary computed on MAIN's local Render database."""
+    if not 1 <= int(days) <= 90:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "INVALID_ANALYTICS_WINDOW",
+        }), 400
+    store = _paper_outcome_store
+    if store is None or not callable(
+        getattr(store, "aggregate_outcomes_window", None)
+    ):
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "COMPACT_ANALYTICS_UNAVAILABLE",
+        }), 503
+    try:
+        report = store.aggregate_outcomes_window(days=int(days))
+        if getattr(store, "last_error", None) or not isinstance(report, dict):
+            raise RuntimeError("PAPER_OUTCOME_AGGREGATE_READ_FAILED")
+        payload = {
+            "available": True,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "window_days": int(days),
+            "source": "LOCAL_RENDER_POSTGRES_AGGREGATE",
+            "raw_trade_rows_exported": False,
+            "raw_candle_rows_exported": False,
+            "summary": report,
+        }
+        response = jsonify(payload)
+        response.headers["Cache-Control"] = "no-store"
+        return response, 200
+    except Exception as exc:
+        _legacy.logger.warning(
+            "[PAPER-COMPACT-ANALYTICS] unavailable venue=MAIN error=%s",
+            type(exc).__name__,
+        )
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "PAPER_OUTCOME_AGGREGATE_READ_FAILED",
+            "error": type(exc).__name__,
+        }), 503
+
+
 @app.get("/health/paper")
 def _paper_engine_health():
     payload = _paper_engine_health_payload()
