@@ -321,3 +321,111 @@ def test_venue_daily_report_build_surfaces_outcome_store_errors(monkeypatch):
         assert "PAPER_VENUE_OUTCOME_READ_FAILED" in str(exc)
     else:
         raise AssertionError("store errors must not produce empty success reports")
+
+
+
+class _AggregateOutcomeStore:
+    def __init__(self, result=None, error=None):
+        self.result = result or {
+            "window_days": 7,
+            "window_basis": "paper_evidence.recorded_at",
+            "total": {"records": 3, "wins": 2, "losses": 1, "net_pnl": 1.54},
+            "by_trade_mode": {"SCALP": {"records": 2}, "SWING": {"records": 1}},
+            "by_close_reason": {"STOP_LOSS": {"records": 1}},
+        }
+        self.error = error
+        self.calls = []
+
+    @property
+    def last_error(self):
+        return self.error
+
+    def aggregate_outcomes_window(self, days=7):
+        self.calls.append(days)
+        return self.result
+
+
+def test_compact_analytics_endpoint_returns_only_local_aggregates(monkeypatch):
+    store = _AggregateOutcomeStore()
+    runtime = SimpleNamespace(
+        venue="BYBIT",
+        runner=SimpleNamespace(monitor_only=False),
+        lab=SimpleNamespace(outcomes=store),
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+    monkeypatch.setattr(venue_paper_bot, "_venue", "BYBIT")
+
+    response = venue_paper_bot.app.test_client().get("/paper/analytics/summary/30")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["available"] is True
+    assert payload["venue"] == "BYBIT"
+    assert payload["window_days"] == 30
+    assert payload["raw_trade_rows_exported"] is False
+    assert payload["raw_candle_rows_exported"] is False
+    assert payload["summary"]["total"]["net_pnl"] == 1.54
+    assert "trades" not in payload
+    assert "captures" not in payload
+    assert len(response.data) < 4096
+    assert response.headers["Cache-Control"] == "no-store"
+    assert store.calls == [30]
+
+
+def test_compact_analytics_endpoint_uses_seven_day_default(monkeypatch):
+    store = _AggregateOutcomeStore()
+    runtime = SimpleNamespace(
+        venue="OKX",
+        runner=SimpleNamespace(monitor_only=False),
+        lab=SimpleNamespace(outcomes=store),
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+    monkeypatch.setattr(venue_paper_bot, "_venue", "OKX")
+
+    response = venue_paper_bot.app.test_client().get("/paper/analytics/summary")
+
+    assert response.status_code == 200
+    assert response.get_json()["window_days"] == 7
+    assert store.calls == [7]
+
+
+def test_compact_analytics_endpoint_refuses_monitor_only_or_failed_storage(monkeypatch):
+    monitor_store = _AggregateOutcomeStore()
+    monitor_runtime = SimpleNamespace(
+        venue="BYBIT",
+        runner=SimpleNamespace(monitor_only=True),
+        lab=SimpleNamespace(outcomes=monitor_store),
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", monitor_runtime)
+    response = venue_paper_bot.app.test_client().get("/paper/analytics/summary")
+    assert response.status_code == 503
+    assert response.get_json()["reason"] == "PAPER_VENUE_EVIDENCE_UNAVAILABLE"
+    assert monitor_store.calls == []
+
+    failed_store = _AggregateOutcomeStore(error="database unavailable")
+    failed_runtime = SimpleNamespace(
+        venue="BYBIT",
+        runner=SimpleNamespace(monitor_only=False),
+        lab=SimpleNamespace(outcomes=failed_store),
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", failed_runtime)
+    response = venue_paper_bot.app.test_client().get("/paper/analytics/summary")
+    assert response.status_code == 503
+    assert response.get_json()["reason"] == "PAPER_OUTCOME_AGGREGATE_READ_FAILED"
+    assert failed_store.calls == [7]
+
+
+def test_compact_analytics_endpoint_rejects_windows_over_ninety_days(monkeypatch):
+    store = _AggregateOutcomeStore()
+    runtime = SimpleNamespace(
+        venue="BYBIT",
+        runner=SimpleNamespace(monitor_only=False),
+        lab=SimpleNamespace(outcomes=store),
+    )
+    monkeypatch.setattr(venue_paper_bot, "_runtime", runtime)
+
+    response = venue_paper_bot.app.test_client().get("/paper/analytics/summary/91")
+
+    assert response.status_code == 400
+    assert response.get_json()["reason"] == "INVALID_ANALYTICS_WINDOW"
+    assert store.calls == []

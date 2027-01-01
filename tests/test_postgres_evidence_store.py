@@ -24,6 +24,16 @@ class _FakeDatabase:
         self.schema_created = False
         self.count_queries = 0
         self.upsert_queries = 0
+        self.aggregate_queries = 0
+        self.aggregate_rows = [
+            ("TOTAL", "ALL", 3, 3, 2, 1, 0, "1.6", "0.06", "1.54", "2.0", "-0.46"),
+            ("TRADE_MODE", "SCALP", 2, 2, 1, 1, 0, "0.3", "0.03", "0.27", "1.0", "-0.73"),
+            ("TRADE_MODE", "SWING", 1, 1, 1, 0, 0, "1.3", "0.03", "1.27", "1.3", "0"),
+            ("CLOSE_REASON", "STOP_LOSS", 1, 1, 0, 1, 0, "-0.8", "0.01", "-0.81", "0", "-0.81"),
+            ("CLOSE_REASON", "TRAILING_STOP", 2, 2, 2, 0, 0, "2.4", "0.05", "2.35", "2.4", "0"),
+        ]
+        self.last_aggregate_sql = ""
+        self.last_aggregate_params = None
 
 
 class _FakeConnection:
@@ -56,6 +66,11 @@ class _FakeConnection:
                 self.db.rows[key] = json.loads(payload)
                 affected += 1
             return _FakeResult(rowcount=affected)
+        if normalized.startswith("WITH SCOPED AS"):
+            self.db.aggregate_queries += 1
+            self.db.last_aggregate_sql = normalized
+            self.db.last_aggregate_params = params
+            return _FakeResult(rows=self.db.aggregate_rows)
         if normalized.startswith("SELECT COUNT(*)"):
             self.db.count_queries += 1
             evidence_type = params[0]
@@ -754,3 +769,58 @@ def test_safe_database_error_redacts_embedded_connection_urls_and_key_value_secr
     assert "paper" not in key_value
     assert "password=[REDACTED]" in key_value
     assert "user=[REDACTED]" in key_value
+
+
+
+def test_aggregate_outcomes_window_returns_only_database_side_rollups():
+    db = _FakeDatabase()
+
+    def connect(_url):
+        return _FakeConnection(db)
+
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_OUTCOME",
+        connect_factory=connect,
+    )
+
+    report = store.aggregate_outcomes_window(days=7)
+
+    assert db.aggregate_queries == 1
+    assert db.last_aggregate_params == ("PAPER_OUTCOME", 7)
+    assert "RECORDED_AT >= NOW()" in db.last_aggregate_sql
+    assert "GROUPING SETS" in db.last_aggregate_sql
+    assert "SELECT PAYLOAD" not in db.last_aggregate_sql
+    assert "CLOSED_CANDLE_WINDOWS" not in db.last_aggregate_sql
+    assert report["window_days"] == 7
+    assert report["window_basis"] == "paper_evidence.recorded_at"
+    assert report["total"]["records"] == 3
+    assert report["total"]["wins"] == 2
+    assert report["total"]["losses"] == 1
+    assert report["total"]["net_pnl"] == 1.54
+    assert report["total"]["profit_factor"] == 4.3478
+    assert report["by_trade_mode"]["SCALP"]["records"] == 2
+    assert report["by_trade_mode"]["SWING"]["net_pnl"] == 1.27
+    assert report["by_close_reason"]["STOP_LOSS"]["net_pnl"] == -0.81
+    assert store.last_error is None
+
+
+def test_aggregate_outcomes_window_rejects_invalid_or_unbounded_windows():
+    db = _FakeDatabase()
+    store = PostgresEvidenceStore(
+        "postgres://secret@example.invalid/db",
+        evidence_type="PAPER_OUTCOME",
+        connect_factory=lambda _url: _FakeConnection(db),
+    )
+
+    for value in (0, -1, 91, True, "not-a-number"):
+        try:
+            store.aggregate_outcomes_window(days=value)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid analytics window accepted: {value!r}")
+
+    assert db.aggregate_queries == 0
+
+
