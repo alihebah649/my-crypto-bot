@@ -89,7 +89,10 @@ from core.entry_freshness_audit import entry_execution_freshness_allowed
 from core.entry_decision_attribution import build_entry_decision_chain
 from core.paper_outcome_evidence import build_paper_outcome_evidence
 from core.paper_outcome_analysis import build_paper_outcome_analysis
-from core.paper_entry_outcome_forensics import build_linked_entry_outcome_analysis
+from core.paper_entry_outcome_forensics import (
+    build_linked_entry_outcome_analysis,
+    build_compact_stop_loss_entry_diagnostics,
+)
 from core.paper_venue_forensic_report import build_linked_venue_paper_report
 from core.paper_outcome_report import format_paper_outcome_report
 from core.hosted_paper_lab_report import format_hosted_lab_daily_report
@@ -3555,6 +3558,120 @@ def _paper_shadow_evidence_report():
     """On-demand aggregate report for stop/recovery experiments; never an execution gate."""
     payload = _safe_paper_shadow_evidence_report_payload()
     return jsonify(payload), 200 if payload.get("available") else 503
+
+
+
+def _paper_stop_loss_entry_diagnostics_payload(days: int = 30) -> dict[str, Any]:
+    """Build bounded stop-loss entry diagnostics from MAIN's local Render DB."""
+    if not 1 <= int(days) <= 90:
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "INVALID_DIAGNOSTICS_WINDOW",
+        }
+
+    store = globals().get("_paper_outcome_store")
+    if store is None or not callable(getattr(store, "read_time_range", None)):
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "PAPER_OUTCOME_STORE_UNAVAILABLE",
+        }
+
+    capture_store = getattr(
+        globals().get("_entry_v2_runtime_capture"),
+        "capture_store",
+        None,
+    )
+    if capture_store is None or not callable(
+        getattr(capture_store, "read_by_identity_keys", None)
+    ):
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "ENTRY_CAPTURE_SELECTIVE_READ_UNAVAILABLE",
+        }
+
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=int(days))
+    start_text = start.isoformat()
+    end_text = end.isoformat()
+    try:
+        outcomes = _read_forensic_evidence(
+            store, "closed_at_utc", start_text, end_text
+        )
+        capture_ids = {
+            capture_id
+            for outcome in outcomes
+            if isinstance(outcome, Mapping)
+            for capture_id in (_forensic_capture_id(outcome),)
+            if capture_id
+        }
+        captures = (
+            capture_store.read_by_identity_keys(capture_ids)
+            if capture_ids else []
+        )
+        if getattr(capture_store, "last_error", None):
+            raise RuntimeError("ENTRY_CAPTURE_READ_FAILED")
+
+        report = build_compact_stop_loss_entry_diagnostics(
+            "MAIN", outcomes, captures
+        )
+        report.update({
+            "window_days": int(days),
+            "window_start_utc": start_text,
+            "window_end_utc": end_text,
+            "source": "LOCAL_RENDER_POSTGRES_LINKED_AGGREGATE",
+        })
+        return report
+    except Exception as exc:
+        _legacy.logger.warning(
+            "[PAPER-STOP-LOSS-ENTRY-DIAGNOSTICS] unavailable venue=MAIN error=%s",
+            type(exc).__name__,
+        )
+        return {
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "STOP_LOSS_ENTRY_DIAGNOSTICS_READ_FAILED",
+            "error": type(exc).__name__,
+        }
+
+
+@app.get("/paper/analytics/stop-loss-entry-diagnostics")
+def _paper_stop_loss_entry_diagnostics_default():
+    payload = _paper_stop_loss_entry_diagnostics_payload(30)
+    response = jsonify(payload)
+    if len(response.get_data()) > 4096:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "DIAGNOSTICS_RESPONSE_EXCEEDS_4KB_BUDGET",
+        }), 503
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200 if payload.get("available") else 503
+
+
+@app.get("/paper/analytics/stop-loss-entry-diagnostics/<int:days>")
+def _paper_stop_loss_entry_diagnostics(days: int):
+    payload = _paper_stop_loss_entry_diagnostics_payload(days)
+    response = jsonify(payload)
+    if len(response.get_data()) > 4096:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": "MAIN",
+            "reason": "DIAGNOSTICS_RESPONSE_EXCEEDS_4KB_BUDGET",
+        }), 503
+    response.headers["Cache-Control"] = "no-store"
+    status = 200 if payload.get("available") else (
+        400 if payload.get("reason") == "INVALID_DIAGNOSTICS_WINDOW" else 503
+    )
+    return response, status
 
 
 @app.get("/paper/outcome-analysis")
