@@ -827,7 +827,7 @@ def test_prospective_7c_review_eligibility_requires_50_present_and_absent_per_ve
 def test_build_report_includes_preregistered_holdout_without_database_access():
     report = replay.build_report([], [], window_days=90)
 
-    assert report["schema_version"] == 5
+    assert report["schema_version"] == 6
     assert report["window_days"] == 90
     holdout = report["prospective_7c_validation"]
     assert holdout["status"] == "NOT_STARTED_CUTOFF_IN_FUTURE"
