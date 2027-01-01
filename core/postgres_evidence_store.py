@@ -748,6 +748,196 @@ class PostgresEvidenceStore:
                     if attempt == 1:
                         return []
         return []
+    def aggregate_outcomes_window(self, days: int = 7) -> dict[str, Any] | None:
+        """Return compact Paper outcome aggregates without transferring raw evidence rows.
+
+        PostgreSQL filters the indexed evidence window and returns only one total
+        plus bounded categorical rollups. Large compressed evidence fields and
+        frozen candle captures never leave the database for this operation.
+        """
+        if isinstance(days, bool):
+            raise ValueError("days must be an integer between 1 and 90")
+        try:
+            window_days = int(days)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("days must be an integer between 1 and 90") from exc
+        if window_days != days or not 1 <= window_days <= 90:
+            raise ValueError("days must be an integer between 1 and 90")
+
+        sql = """
+            WITH scoped AS (
+                SELECT
+                    COALESCE(NULLIF(BTRIM(payload->>'trade_mode'), ''), 'UNKNOWN') AS trade_mode,
+                    COALESCE(NULLIF(BTRIM(payload->>'close_reason'), ''), 'UNKNOWN') AS close_reason,
+                    CASE
+                        WHEN jsonb_typeof(payload->'realized_pnl') = 'number'
+                        THEN (payload->>'realized_pnl')::numeric
+                    END AS realized_pnl,
+                    CASE
+                        WHEN jsonb_typeof(payload->'gross_pnl') = 'number'
+                        THEN (payload->>'gross_pnl')::numeric
+                    END AS gross_pnl,
+                    CASE
+                        WHEN jsonb_typeof(payload->'fees') = 'number'
+                        THEN (payload->>'fees')::numeric
+                    END AS fees
+                FROM paper_evidence
+                WHERE evidence_type = %s
+                  AND recorded_at >= NOW() - (%s * INTERVAL '1 day')
+            ),
+            rollups AS (
+                SELECT
+                    CASE
+                        WHEN GROUPING(trade_mode) = 1 AND GROUPING(close_reason) = 1
+                            THEN 'TOTAL'
+                        WHEN GROUPING(close_reason) = 1
+                            THEN 'TRADE_MODE'
+                        ELSE 'CLOSE_REASON'
+                    END AS group_type,
+                    CASE
+                        WHEN GROUPING(trade_mode) = 1 AND GROUPING(close_reason) = 1
+                            THEN 'ALL'
+                        WHEN GROUPING(close_reason) = 1
+                            THEN trade_mode
+                        ELSE close_reason
+                    END AS group_key,
+                    COUNT(*)::bigint AS records,
+                    COUNT(realized_pnl)::bigint AS pnl_records,
+                    COUNT(*) FILTER (WHERE realized_pnl > 0)::bigint AS wins,
+                    COUNT(*) FILTER (WHERE realized_pnl < 0)::bigint AS losses,
+                    COUNT(*) FILTER (WHERE realized_pnl = 0)::bigint AS flats,
+                    SUM(gross_pnl)::text AS gross_pnl,
+                    SUM(fees)::text AS fees,
+                    SUM(realized_pnl)::text AS net_pnl,
+                    COALESCE(SUM(realized_pnl) FILTER (WHERE realized_pnl > 0), 0)::text
+                        AS positive_net_pnl,
+                    COALESCE(SUM(realized_pnl) FILTER (WHERE realized_pnl < 0), 0)::text
+                        AS negative_net_pnl
+                FROM scoped
+                GROUP BY GROUPING SETS ((), (trade_mode), (close_reason))
+            )
+            SELECT group_type, group_key, records, pnl_records, wins, losses, flats,
+                   gross_pnl, fees, net_pnl, positive_net_pnl, negative_net_pnl
+            FROM rollups
+            ORDER BY
+                CASE group_type
+                    WHEN 'TOTAL' THEN 0
+                    WHEN 'TRADE_MODE' THEN 1
+                    ELSE 2
+                END,
+                records DESC,
+                group_key
+            LIMIT 50
+        """
+
+        def as_float(value: Any) -> float | None:
+            if value is None:
+                return None
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return number if math.isfinite(number) else None
+
+        def summarize(row: Any) -> dict[str, Any]:
+            records = int(row[2] or 0)
+            pnl_records = int(row[3] or 0)
+            wins = int(row[4] or 0)
+            losses = int(row[5] or 0)
+            flats = int(row[6] or 0)
+            gross_pnl = as_float(row[7])
+            fees = as_float(row[8])
+            net_pnl = as_float(row[9])
+            positive_net = as_float(row[10]) or 0.0
+            negative_net = as_float(row[11]) or 0.0
+            decisive = wins + losses
+            return {
+                "records": records,
+                "pnl_records": pnl_records,
+                "records_missing_net_pnl": max(0, records - pnl_records),
+                "wins": wins,
+                "losses": losses,
+                "flat": flats,
+                "win_rate_percent": round(wins / decisive * 100.0, 2) if decisive else None,
+                "gross_pnl": round(gross_pnl, 6) if gross_pnl is not None else None,
+                "fees": round(fees, 6) if fees is not None else None,
+                "net_pnl": round(net_pnl, 6) if net_pnl is not None and pnl_records else None,
+                "avg_net_pnl_per_trade": (
+                    round(net_pnl / pnl_records, 6)
+                    if net_pnl is not None and pnl_records else None
+                ),
+                "profit_factor": (
+                    round(positive_net / abs(negative_net), 4)
+                    if negative_net < 0 else None
+                ),
+            }
+
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    self._ensure_schema()
+                    conn = self._connect()
+                    rows = self._execute(
+                        conn,
+                        "aggregate_outcomes_window",
+                        sql,
+                        (self.evidence_type, window_days),
+                    ).fetchall()
+                    conn.commit()
+
+                    total = None
+                    by_trade_mode: dict[str, dict[str, Any]] = {}
+                    by_close_reason: dict[str, dict[str, Any]] = {}
+                    compact_rows = []
+                    for row in rows:
+                        if not row or len(row) < 12:
+                            continue
+                        group_type = str(row[0] or "").upper()
+                        group_key = str(row[1] or "UNKNOWN")
+                        summary = summarize(row)
+                        compact_rows.append([
+                            group_type,
+                            group_key,
+                            *[str(value) if value is not None else None for value in row[2:]],
+                        ])
+                        if group_type == "TOTAL":
+                            total = summary
+                        elif group_type == "TRADE_MODE":
+                            by_trade_mode[group_key] = summary
+                        elif group_type == "CLOSE_REASON":
+                            by_close_reason[group_key] = summary
+
+                    if total is None:
+                        raise RuntimeError("PAPER_OUTCOME_AGGREGATE_TOTAL_MISSING")
+                    payload_bytes = len(
+                        json.dumps(
+                            compact_rows,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    )
+                    record_postgres_read(
+                        self.evidence_type,
+                        "aggregate_outcomes_window",
+                        len(compact_rows),
+                        payload_bytes,
+                    )
+                    self.last_error = None
+                    return {
+                        "window_days": window_days,
+                        "window_basis": "paper_evidence.recorded_at",
+                        "total": total,
+                        "by_trade_mode": by_trade_mode,
+                        "by_close_reason": by_close_reason,
+                    }
+                except Exception as exc:
+                    self.last_error = safe_database_error(exc)
+                    self._reset_connection()
+                    self._initialized = False
+                    if attempt == 1:
+                        return None
+        return None
+
     def cached_count(self) -> int:
         """Return an instance-local count for hot-path diagnostics.
 
