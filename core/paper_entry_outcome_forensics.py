@@ -5,6 +5,7 @@ It computes empirical execution economics; it never changes a trade decision.
 """
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,7 @@ _KNOWN_MTF_BIASES = frozenset({
     "UPTREND", "DOWNTREND", "SIDEWAYS", "TRANSITION",
 })
 _ENTRY_TIMEFRAMES = ("5m", "15m", "1h", "4h")
+_STOP_LOSS_ENTRY_DIAGNOSTICS_SOFT_BUDGET_BYTES = 3600
 # Verified Render completion times for the PR #279 corrected candle-ordering code.
 # Entry-structure diagnostics must not mix records opened before these cutoffs.
 _MULTI_CANDLE_CORRECTED_DEPLOYMENT_CUTOFFS_UTC = {
@@ -1982,21 +1984,29 @@ def build_compact_stop_loss_entry_diagnostics(
 
         htf_frames = ("15m", "1h", "4h")
         return {
-            "n": len(rows),
-            "exact_capture": sum(
-                str(row.get("entry_context_source") or "") == "ENTRY_CAPTURE"
-                for row in rows
-            ),
-            "embedded_context_only": sum(
-                str(row.get("entry_context_source") or "") == "OUTCOME_EMBEDDED_CONTEXT"
-                for row in rows
-            ),
-            "no_context": sum(
-                str(row.get("entry_context_source") or "") == "NO_ENTRY_CONTEXT"
-                for row in rows
-            ),
-            "rr_known": sum(_number(row.get("expected_rr")) is not None for row in rows),
-            "rr_sources": rr_sources,
+            # Compact arrays avoid repeating long provenance field names for each mode.
+            # entry_context = [exact_capture, embedded_context_only, no_context]
+            "entry_context": [
+                sum(
+                    str(row.get("entry_context_source") or "") == "ENTRY_CAPTURE"
+                    for row in rows
+                ),
+                sum(
+                    str(row.get("entry_context_source") or "") == "OUTCOME_EMBEDDED_CONTEXT"
+                    for row in rows
+                ),
+                sum(
+                    str(row.get("entry_context_source") or "") == "NO_ENTRY_CONTEXT"
+                    for row in rows
+                ),
+            ],
+            # rr = [known, entry_economics, entry_scenario_risk, entry_v2_outcome]
+            "rr": [
+                sum(_number(row.get("expected_rr")) is not None for row in rows),
+                rr_sources["entry_economics"],
+                rr_sources["scenario_risk"],
+                rr_sources["entry_v2_outcome"],
+            ],
             "pattern_known": sum(
                 known(row.get("setup_type")) and known(row.get("entry_pattern"))
                 for row in rows
@@ -2061,8 +2071,8 @@ def build_compact_stop_loss_entry_diagnostics(
         by_mode[mode] = mode_report
         data_quality_by_mode[mode] = data_quality_summary(mode_rows)
 
-    return {
-        "schema_version": 1,
+    report = {
+        "schema_version": 2,
         "available": True,
         "mode": "PAPER_ONLY",
         "venue": venue_name,
@@ -2084,12 +2094,33 @@ def build_compact_stop_loss_entry_diagnostics(
         "feature_groups_per_dimension": int(max_groups_per_feature),
         "interpretation": (
             "Descriptive, not causal. Entry-v2 is shadow/advisory only. "
-            "Groups under five combined outcomes are low-sample; only the most represented values are shown."
+            "Groups under five combined outcomes are low-sample. "
+            "Data-quality arrays: entry_context=[exact,embedded,missing]; "
+            "rr=[known,economics,scenario_risk,entry_v2]."
         ),
         "trading_logic_changed": False,
         "raw_trade_rows_exported": False,
         "raw_candle_rows_exported": False,
     }
+
+    # Keep the endpoint under its 4 KiB envelope without dropping dimensions,
+    # provenance counts, coverage, or the dominant group in any dimension.
+    serialized_size = len(
+        json.dumps(report, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    if serialized_size > _STOP_LOSS_ENTRY_DIAGNOSTICS_SOFT_BUDGET_BYTES:
+        for mode_report in by_mode.values():
+            features = mode_report.get("features")
+            if not isinstance(features, dict):
+                continue
+            for groups in features.values():
+                if isinstance(groups, dict) and len(groups) > 1:
+                    first_group = next(iter(groups.items()))
+                    groups.clear()
+                    groups[first_group[0]] = first_group[1]
+        report["feature_groups_per_dimension"] = 1
+
+    return report
 
 
 
