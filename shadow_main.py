@@ -15,6 +15,9 @@ from core.postgres_evidence_store import database_url_from_env
 from core.paper_database_archive_bootstrap import (
     bootstrap_from_environment as _bootstrap_paper_archive_database,
 )
+from core.paper_main_evidence_only_import import (
+    run_main_evidence_only_import_from_environment as _import_main_evidence_only_archive,
+)
 from core.paper_database_archive_sync import start_paper_archive_sync_worker
 from core.paper_database_rotation import (
     RotationDeployTriggered as _PaperRotationDeployTriggered,
@@ -34,6 +37,16 @@ except _PaperRotationDeployTriggered:
         flush=True,
     )
     raise SystemExit(0)
+
+try:
+    _import_main_evidence_only_archive()
+except Exception as exc:
+    print(
+        "[PAPER-MAIN-EVIDENCE-ONLY-IMPORT] blocked MAIN startup "
+        f"error={type(exc).__name__}: {exc}",
+        flush=True,
+    )
+    raise
 
 try:
     _bootstrap_paper_archive_database("MAIN")
