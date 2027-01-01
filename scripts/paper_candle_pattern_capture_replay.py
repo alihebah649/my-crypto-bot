@@ -1080,7 +1080,7 @@ def build_report(
         "authority_snapshot_fallback_coverage": authority_fallback_coverage,
         "authority_snapshot_parity_validation": authority_parity,
         "seven_candle_structure_window_coverage": {
-            "full_ohlc_window_positions": len(replay_rows),
+            "raw_candle_replay_positions": len(replay_rows),
             "authority_summary_only_positions": len(authority_snapshot_rows),
             "authority_summary_only_excluded_from_confirmed_swing_candidate": len(authority_snapshot_rows),
             "candidate_structure_source": "closed_candle_windows only",
