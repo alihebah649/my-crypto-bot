@@ -101,10 +101,17 @@ def test_compact_diagnostics_compare_stop_loss_and_trailing_by_entry_features():
 
 
 def test_compact_diagnostics_keep_unmatched_outcome_in_unknown_groups_and_ignore_other_exits():
-    outcomes = [
-        _outcome("POS-UNKNOWN", "", "STOP_LOSS", -0.5),
-        _outcome("POS-TP", "", "TAKE_PROFIT", 0.8),
-    ]
+    unknown_stop = _outcome("POS-UNKNOWN", "", "STOP_LOSS", -0.5)
+    unknown_stop.pop("entry_price", None)
+    unknown_stop.pop("entry_stop_loss", None)
+    unknown_stop.pop("entry_forensics", None)
+    unknown_stop.pop("entry_v2", None)
+    other_exit = _outcome("POS-TP", "", "TAKE_PROFIT", 0.8)
+    other_exit.pop("entry_price", None)
+    other_exit.pop("entry_stop_loss", None)
+    other_exit.pop("entry_forensics", None)
+    other_exit.pop("entry_v2", None)
+    outcomes = [unknown_stop, other_exit]
 
     report = build_compact_stop_loss_entry_diagnostics("BYBIT", outcomes, [])
 
@@ -113,5 +120,5 @@ def test_compact_diagnostics_keep_unmatched_outcome_in_unknown_groups_and_ignore
     scalp = report["by_trade_mode"]["SCALP"]
     assert scalp["records"] == 1
     assert scalp["features"]["entry_v2_shadow_gate"]["UNKNOWN"]["stop_loss"] == 1
-    assert scalp["features"]["setup_and_entry_pattern"]["REVERSAL|UNKNOWN"]["records"] == 1
+    assert scalp["features"]["setup_and_entry_pattern"]["UNKNOWN|UNKNOWN"]["records"] == 1
     assert "position_id" not in str(report)
