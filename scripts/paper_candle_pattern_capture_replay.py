@@ -238,6 +238,88 @@ def _rollup(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _pattern_presence_rollups(
+    rows: list[Mapping[str, Any]],
+    *,
+    include_source_breakdown: bool = False,
+) -> list[dict[str, Any]]:
+    """Roll up recorded pattern tags without conflating their evidence sources."""
+    grouped: dict[tuple[str, str, str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for record in rows:
+        frames = _mapping(record.get("patterns_by_timeframe"))
+        for timeframe in PROJECT_TIMEFRAMES:
+            values = frames.get(timeframe)
+            if not isinstance(values, list):
+                continue
+            present_patterns = {value for value in values if isinstance(value, str)}
+            for pattern in PATTERNS:
+                presence = "PRESENT" if pattern in present_patterns else "ABSENT"
+                key = (
+                    str(record.get("venue") or "UNKNOWN").upper(),
+                    str(record.get("trade_mode") or "UNKNOWN").upper(),
+                    timeframe,
+                    pattern,
+                    presence,
+                )
+                grouped[key].append(record)
+
+    output = []
+    for key, selected in sorted(grouped.items()):
+        venue, mode, timeframe, pattern, presence = key
+        item = {
+            "venue": venue,
+            "trade_mode": mode,
+            "timeframe": timeframe,
+            "pattern": pattern,
+            "presence": presence,
+            **_rollup(selected),
+        }
+        if include_source_breakdown:
+            item["source_counts"] = {
+                "exact_capture_replay_positions": sum(
+                    row.get("pattern_data_source") == "EXACT_CAPTURE_REPLAY"
+                    for row in selected
+                ),
+                "authority_snapshot_only_positions": sum(
+                    row.get("pattern_data_source") == "BRAIN_AUTHORITY_COMPACT_SUMMARY"
+                    for row in selected
+                ),
+            }
+        output.append(item)
+    return output
+
+
+def _authority_snapshot_index(
+    records: list[dict[str, Any]],
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Index compact Brain summaries by exact MAIN capture_id; never fuzzy-match."""
+    by_venue_capture_id: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        if str(record.get("_evidence_type") or "") != "BRAIN_AUTHORITY":
+            continue
+        capture_id = str(record.get("capture_id") or "").strip()
+        if capture_id:
+            by_venue_capture_id[("MAIN", capture_id)].append(record)
+    return by_venue_capture_id
+
+
+def _authority_snapshot_patterns(record: Mapping[str, Any]) -> dict[str, list[str]] | None:
+    """Read the four compact pattern arrays; these are not raw candle windows."""
+    context = _mapping(record.get("context"))
+    shadow = _mapping(context.get("entry_v2_shadow"))
+    if not shadow:
+        return None
+    patterns: dict[str, list[str]] = {}
+    for timeframe in PROJECT_TIMEFRAMES:
+        values = shadow.get(f"candle_patterns_{timeframe}")
+        if not isinstance(values, list) or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            return None
+        patterns[timeframe] = sorted({value.strip() for value in values})
+    return patterns
+
+
 def _cluster_groups(
     rows: list[Mapping[str, Any]], tolerance_seconds: float = 600.0
 ) -> list[list[Mapping[str, Any]]]:
@@ -309,6 +391,37 @@ def _capture_index(
         if capture_id:
             by_venue_capture_id[(venue, capture_id)].append(capture)
     return by_venue_position, by_venue_capture_id
+
+
+def _authority_snapshot_index(
+    records: list[dict[str, Any]],
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Index compact Brain summaries by exact MAIN capture_id; never fuzzy-match."""
+    by_venue_capture_id: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        if str(record.get("_evidence_type") or "") != "BRAIN_AUTHORITY":
+            continue
+        capture_id = str(record.get("capture_id") or "").strip()
+        if capture_id:
+            by_venue_capture_id[("MAIN", capture_id)].append(record)
+    return by_venue_capture_id
+
+
+def _authority_snapshot_patterns(record: Mapping[str, Any]) -> dict[str, list[str]] | None:
+    """Read the four compact pattern arrays; these are not raw candle windows."""
+    context = _mapping(record.get("context"))
+    shadow = _mapping(context.get("entry_v2_shadow"))
+    if not shadow:
+        return None
+    patterns: dict[str, list[str]] = {}
+    for timeframe in PROJECT_TIMEFRAMES:
+        values = shadow.get(f"candle_patterns_{timeframe}")
+        if not isinstance(values, list) or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            return None
+        patterns[timeframe] = sorted({value.strip() for value in values})
+    return patterns
 
 
 def _find_capture(
@@ -789,6 +902,7 @@ def build_report(
     outcomes: list[dict[str, Any]],
     captures: list[dict[str, Any]],
     window_days: int = 30,
+    authority_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     actual_rows: list[dict[str, Any]] = []
     replay_rows: list[dict[str, Any]] = []
@@ -808,6 +922,28 @@ def build_report(
         for venue in VENUES
     }
     by_venue_position, by_venue_capture_id = _capture_index(captures)
+    authority_by_venue_capture_id = _authority_snapshot_index(authority_records or [])
+    authority_snapshot_rows: list[dict[str, Any]] = []
+    authority_fallback_coverage: dict[str, dict[str, int]] = {
+        venue: {
+            "unmatched_outcomes_considered": 0,
+            "unique_authority_snapshot_links": 0,
+            "usable_four_frame_pattern_summaries": 0,
+            "ambiguous_authority_snapshot_links": 0,
+            "missing_or_invalid_authority_snapshots": 0,
+            "pattern_frames_available": 0,
+        }
+        for venue in VENUES
+    }
+    authority_parity = {
+        "matched_capture_rows_with_unique_authority_snapshot": 0,
+        "frames_compared": 0,
+        "frames_matching": 0,
+        "frames_mismatching": 0,
+        "missing_authority_snapshots": 0,
+        "ambiguous_authority_snapshots": 0,
+        "invalid_authority_snapshots": 0,
+    }
 
     for source in outcomes:
         venue = OUTCOME_TYPES.get(str(source.get("_evidence_type") or ""))
@@ -839,6 +975,30 @@ def build_report(
                 coverage[venue]["ambiguous_capture_link"] += 1
             else:
                 coverage[venue]["unmatched"] += 1
+                if venue == "MAIN":
+                    fallback = authority_fallback_coverage[venue]
+                    fallback["unmatched_outcomes_considered"] += 1
+                    authority_matches = (
+                        authority_by_venue_capture_id.get(("MAIN", outcome_capture_id), [])
+                        if outcome_capture_id else []
+                    )
+                    if len(authority_matches) > 1:
+                        fallback["ambiguous_authority_snapshot_links"] += 1
+                    elif len(authority_matches) == 1:
+                        fallback["unique_authority_snapshot_links"] += 1
+                        snapshot_patterns = _authority_snapshot_patterns(authority_matches[0])
+                        if snapshot_patterns is None:
+                            fallback["missing_or_invalid_authority_snapshots"] += 1
+                        else:
+                            fallback["usable_four_frame_pattern_summaries"] += 1
+                            fallback["pattern_frames_available"] += len(snapshot_patterns)
+                            authority_snapshot_rows.append({
+                                **actual,
+                                "patterns_by_timeframe": snapshot_patterns,
+                                "pattern_data_source": "BRAIN_AUTHORITY_COMPACT_SUMMARY",
+                            })
+                    else:
+                        fallback["missing_or_invalid_authority_snapshots"] += 1
             continue
 
         coverage[venue]["exact_capture_match"] += 1
@@ -868,6 +1028,29 @@ def build_report(
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
 
+        if venue == "MAIN":
+            authority_matches = authority_by_venue_capture_id.get(("MAIN", outcome_capture_id), [])
+            if len(authority_matches) > 1:
+                authority_parity["ambiguous_authority_snapshots"] += 1
+            elif len(authority_matches) == 1:
+                authority_patterns = _authority_snapshot_patterns(authority_matches[0])
+                if authority_patterns is None:
+                    authority_parity["invalid_authority_snapshots"] += 1
+                else:
+                    authority_parity["matched_capture_rows_with_unique_authority_snapshot"] += 1
+                    for timeframe, analyzed_frame in analyzed_frames.items():
+                        authority_parity["frames_compared"] += 1
+                        replay_patterns = sorted({
+                            value for value in (analyzed_frame.get("patterns") or [])
+                            if isinstance(value, str)
+                        })
+                        if authority_patterns.get(timeframe) == replay_patterns:
+                            authority_parity["frames_matching"] += 1
+                        else:
+                            authority_parity["frames_mismatching"] += 1
+            else:
+                authority_parity["missing_authority_snapshots"] += 1
+
         if len(analyzed_frames) == 4:
             coverage[venue]["full_four_frame_replay"] += 1
         elif analyzed_frames:
@@ -884,6 +1067,7 @@ def build_report(
                 timeframe: sorted(set(frame.get("patterns") or []))
                 for timeframe, frame in analyzed_frames.items()
             },
+            "pattern_data_source": "EXACT_CAPTURE_REPLAY",
             "bias_by_timeframe": {
                 timeframe: str(frame.get("bias") or "UNKNOWN").upper()
                 for timeframe, frame in analyzed_frames.items()
@@ -900,13 +1084,12 @@ def build_report(
                     f'{record["venue"]}|{record["trade_mode"]}|{timeframe}|{pattern}|{presence}'
                 ].append(record)
 
-    pattern_stats = []
-    for key, rows in sorted(grouped.items()):
-        venue, mode, timeframe, pattern, presence = key.split("|")
-        pattern_stats.append({
-            "venue": venue, "trade_mode": mode, "timeframe": timeframe,
-            "pattern": pattern, "presence": presence, **_rollup(rows),
-        })
+    pattern_stats = _pattern_presence_rollups(replay_rows)
+    authority_snapshot_pattern_stats = _pattern_presence_rollups(authority_snapshot_rows)
+    combined_pattern_stats = _pattern_presence_rollups(
+        replay_rows + authority_snapshot_rows,
+        include_source_breakdown=True,
+    )
 
     outcomes_by_venue = {
         venue: _rollup([row for row in actual_rows if row["venue"] == venue])
@@ -919,7 +1102,7 @@ def build_report(
     cross_venue = _cross_venue_cluster_summary(actual_rows)
 
     return {
-        "schema_version": 4,
+        "schema_version": 5,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "source": "Neon paper_evidence; exact capture_id / hosted-lab position_id joins for candle replay",
         "window_days": window_days,
@@ -932,25 +1115,41 @@ def build_report(
         "outcomes_in_cross_venue_clusters_approx_10m": cross_venue["outcomes"],
         "cross_venue_cluster_venue_combinations": cross_venue["venue_combinations"],
         "pattern_presence_vs_absence": pattern_stats,
+        "pattern_presence_vs_absence_authority_snapshot_only": authority_snapshot_pattern_stats,
+        "pattern_presence_vs_absence_with_authority_snapshot_fallback": combined_pattern_stats,
+        "authority_snapshot_fallback_coverage": authority_fallback_coverage,
+        "authority_snapshot_parity_validation": authority_parity,
+        "seven_candle_structure_window_coverage": {
+            "full_ohlc_window_positions": len(replay_rows),
+            "authority_summary_only_positions": len(authority_snapshot_rows),
+            "authority_summary_only_excluded_from_confirmed_swing_candidate": len(authority_snapshot_rows),
+            "candidate_structure_source": "closed_candle_windows only",
+        },
         "seven_candle_structure_diagnostic": _seven_candle_structure_diagnostic(replay_rows),
         "prospective_7c_validation": _prospective_7c_holdout_diagnostic(replay_rows),
         "replayed_trade_rows": replay_rows,
         "interpretation": (
             "outcomes_by_venue includes every actual Paper outcome in the query window, "
-            "whether or not a frozen capture exists. Main outcomes are linked by exact capture_id; "
-            "hosted-lab outcomes are linked by exact venue-scoped position_id to the capture row "
-            "written when that Paper position opened. Only unique exact links are accepted; ambiguous "
-            "links are excluded. Pattern groups include only outcomes with usable frozen windows. "
-            "Pattern groups overlap across timeframes and are not independent samples. PAPER_OUTCOME "
-            "realized_pnl is actual Paper net PnL after fees. No alternate entry, fill, exit, "
-            "or counterfactual PnL is simulated. Cross-venue groups are approximate same-symbol/mode "
-            "matches within 10 minutes and require at least two venues."
+            "whether or not a frozen capture exists. Main raw candle replays use exact capture_id; "
+            "hosted-lab replays use exact venue-scoped position_id. The authority-snapshot fallback "
+            "uses only a unique exact capture_id link to BRAIN_AUTHORITY compact pattern arrays. "
+            "Those arrays are validated against the raw replay for overlapping MAIN captures, but "
+            "they do not contain raw OHLC windows and are not used by the confirmed 7C swing detector "
+            "or prospective holdout. pattern_presence_vs_absence is raw-replay-only; the separate "
+            "with-authority-fallback field adds summary-only MAIN rows. Pattern groups overlap across "
+            "timeframes and are not independent samples. PAPER_OUTCOME realized_pnl is actual Paper "
+            "net PnL after fees. No alternate entry, fill, exit, or counterfactual PnL is simulated. "
+            "Cross-venue groups are approximate same-symbol/mode matches within 10 minutes and require "
+            "at least two venues."
         ),
         "safety": "READ_ONLY; no exchange calls, database writes, strategy changes, or order execution",
     }
 
 
-def load_evidence(database_url: str, days: int = 30) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def load_evidence(
+    database_url: str,
+    days: int = 30,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     try:
         import psycopg
         from psycopg.rows import dict_row
@@ -1014,7 +1213,23 @@ def load_evidence(database_url: str, days: int = 30) -> tuple[list[dict[str, Any
             payload["_evidence_type"] = row["evidence_type"]
             captures.append(payload)
 
-    return outcomes, captures
+        authority_rows = conn.execute(
+            """
+            SELECT evidence_type, payload
+            FROM paper_evidence
+            WHERE evidence_type = 'BRAIN_AUTHORITY'
+              AND payload->>'capture_id' = ANY(%s)
+            """,
+            (sorted(capture_ids["MAIN"]),),
+        ).fetchall()
+
+        authority_records: list[dict[str, Any]] = []
+        for row in authority_rows:
+            payload = PostgresEvidenceStore._restore_storage_record(dict(row["payload"]))
+            payload["_evidence_type"] = row["evidence_type"]
+            authority_records.append(payload)
+
+    return outcomes, captures, authority_records
 
 
 def main() -> int:
@@ -1027,8 +1242,13 @@ def main() -> int:
     database_url = os.environ.get("NEON_DATABASE_URL") or os.environ.get("PAPER_EVIDENCE_DATABASE_URL")
     if not database_url:
         raise SystemExit("Missing NEON_DATABASE_URL (or PAPER_EVIDENCE_DATABASE_URL) GitHub Actions secret.")
-    outcomes, captures = load_evidence(database_url, args.days)
-    report = build_report(outcomes, captures, window_days=args.days)
+    outcomes, captures, authority_records = load_evidence(database_url, args.days)
+    report = build_report(
+        outcomes,
+        captures,
+        window_days=args.days,
+        authority_records=authority_records,
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps({
@@ -1036,6 +1256,8 @@ def main() -> int:
         "outcomes_by_venue": report["outcomes_by_venue"],
         "coverage_by_venue": report["coverage_by_venue"],
         "analyzed_actual_outcomes": report["analyzed_actual_outcomes"],
+        "main_authority_pattern_fallback": report["authority_snapshot_fallback_coverage"]["MAIN"],
+        "authority_snapshot_parity_validation": report["authority_snapshot_parity_validation"],
         "cross_venue_signal_clusters_approx_10m": report["cross_venue_signal_clusters_approx_10m"],
         "outcomes_in_cross_venue_clusters_approx_10m": report["outcomes_in_cross_venue_clusters_approx_10m"],
         "output": str(args.output),
