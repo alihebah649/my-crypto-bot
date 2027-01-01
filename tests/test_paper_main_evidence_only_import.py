@@ -31,7 +31,7 @@ class _BatchCursor:
 
     def execute(self, sql, params=None):
         self.connection.verifications.append((sql, params))
-        if "source.evidence_type" in sql:
+        if "source.recorded_at::text" in sql:
             self.rows = list(self.connection.conflicts)
         else:
             self.row = (
