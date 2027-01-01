@@ -23,6 +23,7 @@ from core.paper_database_rotation import (
     start_paper_database_rotation_worker,
 )
 from core.paper_venue_forensic_report import build_venue_shadow_experiment_report
+from core.paper_entry_outcome_forensics import build_compact_stop_loss_entry_diagnostics
 from core.paper_structural_stop_comparison import build_structural_stop_comparison_report
 from core.paper_price_action_pattern_reporting import build_price_action_pattern_report
 from core.hosted_paper_lab_report import format_hosted_lab_daily_report
@@ -275,6 +276,116 @@ def _paper_local_analytics_response(days: int = 7):
             "reason": "PAPER_OUTCOME_AGGREGATE_READ_FAILED",
             "error": type(exc).__name__,
         }), 503
+
+
+
+def _paper_stop_loss_entry_diagnostics_response(days: int = 30):
+    """Return bounded, venue-local entry-feature cohorts for stop-loss outcomes."""
+    if not 1 <= int(days) <= 90:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "INVALID_DIAGNOSTICS_WINDOW",
+        }), 400
+    runtime = _runtime
+    if runtime is None:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_BOT_NOT_READY",
+        }), 503
+    if runtime.runner.monitor_only:
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_VENUE_EVIDENCE_UNAVAILABLE",
+        }), 503
+
+    outcomes_store = runtime.lab.outcomes
+    captures_store = runtime.lab.entry_captures
+    if not callable(getattr(outcomes_store, "read_time_range", None)):
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "PAPER_OUTCOME_STORE_UNAVAILABLE",
+        }), 503
+    if not callable(getattr(captures_store, "read_by_payload_values", None)):
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "ENTRY_CAPTURE_SELECTIVE_READ_UNAVAILABLE",
+        }), 503
+
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=int(days))
+    start_text = start.isoformat()
+    end_text = end.isoformat()
+    try:
+        # Read only closed outcomes in this venue's local Render Postgres.
+        outcomes = outcomes_store.read_time_range(
+            "closed_at_utc", start_text, end_text
+        )
+        if getattr(outcomes_store, "last_error", None):
+            raise RuntimeError("PAPER_OUTCOME_READ_FAILED")
+        position_ids = {
+            str(row.get("position_id") or "").strip()
+            for row in outcomes
+            if isinstance(row, dict) and str(row.get("position_id") or "").strip()
+        }
+        # Fetch only entry captures referenced by the selected outcomes.
+        captures = captures_store.read_by_payload_values("position_id", position_ids)
+        if getattr(captures_store, "last_error", None):
+            raise RuntimeError("ENTRY_CAPTURE_READ_FAILED")
+
+        report = build_compact_stop_loss_entry_diagnostics(
+            _venue or runtime.venue,
+            outcomes,
+            captures,
+        )
+        report.update({
+            "window_days": int(days),
+            "window_start_utc": start_text,
+            "window_end_utc": end_text,
+            "source": "LOCAL_RENDER_POSTGRES_LINKED_AGGREGATE",
+        })
+        response = jsonify(report)
+        if len(response.get_data()) > 4096:
+            return jsonify({
+                "available": False,
+                "mode": "PAPER_ONLY",
+                "venue": _venue,
+                "reason": "DIAGNOSTICS_RESPONSE_EXCEEDS_4KB_BUDGET",
+            }), 503
+        response.headers["Cache-Control"] = "no-store"
+        return response, 200
+    except Exception as exc:
+        logger.warning(
+            "[PAPER-STOP-LOSS-ENTRY-DIAGNOSTICS] unavailable venue=%s error=%s",
+            _venue,
+            type(exc).__name__,
+        )
+        return jsonify({
+            "available": False,
+            "mode": "PAPER_ONLY",
+            "venue": _venue,
+            "reason": "STOP_LOSS_ENTRY_DIAGNOSTICS_READ_FAILED",
+            "error": type(exc).__name__,
+        }), 503
+
+
+@app.get("/paper/analytics/stop-loss-entry-diagnostics")
+def paper_stop_loss_entry_diagnostics_default():
+    return _paper_stop_loss_entry_diagnostics_response(30)
+
+
+@app.get("/paper/analytics/stop-loss-entry-diagnostics/<int:days>")
+def paper_stop_loss_entry_diagnostics(days: int):
+    return _paper_stop_loss_entry_diagnostics_response(days)
 
 
 @app.get("/paper/analytics/summary")
