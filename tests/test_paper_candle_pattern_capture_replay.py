@@ -384,7 +384,18 @@ def test_load_evidence_fetches_exact_capture_even_when_older_than_outcome_window
             # This row may predate the 30-day outcome window.
         },
     }]
-    authority_rows = []
+    authority_rows = [{
+        "evidence_type": "BRAIN_AUTHORITY",
+        "payload": {
+            "capture_id": "capture-from-older-than-30-days",
+            "context": {
+                "entry_v2_shadow": {
+                    f"candle_patterns_{timeframe}": ["8C_SELL_OFF_TO_RECOVERY"]
+                    for timeframe in replay.PROJECT_TIMEFRAMES
+                }
+            },
+        },
+    }]
     calls = []
 
     class FakeCursor:
@@ -424,7 +435,9 @@ def test_load_evidence_fetches_exact_capture_even_when_older_than_outcome_window
 
     assert len(outcomes) == 1
     assert len(captures) == 1
-    assert authority_records == []
+    assert len(authority_records) == 1
+    assert authority_records[0]["capture_id"] == "capture-from-older-than-30-days"
+    assert authority_records[0]["_evidence_type"] == "BRAIN_AUTHORITY"
     capture_query, capture_params = next(
         (query, params) for query, params in calls
         if "ENTRY_V2_CAPTURE" in query
