@@ -482,6 +482,27 @@ def test_load_evidence_from_sources_reads_each_venue_from_its_own_database(monke
     assert authority == []
 
 
+def test_cli_refuses_external_render_reads_without_explicit_bandwidth_opt_in(monkeypatch, tmp_path):
+    import sys
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "paper_candle_pattern_capture_replay.py",
+            "--output",
+            str(tmp_path / "report.json"),
+        ],
+    )
+
+    try:
+        replay.main()
+    except SystemExit as exc:
+        assert "Refusing external Render database reads" in str(exc)
+    else:
+        raise AssertionError("CLI must fail closed without explicit outbound-egress opt-in")
+
+
 def test_load_evidence_from_sources_fails_closed_when_any_venue_database_is_missing(monkeypatch):
     def unexpected_load(*_args, **_kwargs):
         raise AssertionError("A partial source set must not start database reads")
