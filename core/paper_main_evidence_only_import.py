@@ -519,7 +519,6 @@ def import_main_evidence_only_from_archive(
         final_digest = source_digest
         if source_rows <= 0 or verified_rows != source_rows:
             raise RuntimeError("MAIN_ARCHIVE_EVIDENCE_EMPTY_OR_INCOMPLETE")
-        final_digest = digest.hexdigest()
         _write_import_marker(
             local,
             normalized_source_id,
