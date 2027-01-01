@@ -18,6 +18,7 @@ class _BatchCursor:
     def __init__(self, connection):
         self.connection = connection
         self.row = None
+        self.rows = []
 
     def __enter__(self):
         return self
@@ -30,15 +31,26 @@ class _BatchCursor:
 
     def execute(self, sql, params=None):
         self.connection.verifications.append((sql, params))
-        self.row = (self.connection.verified_count,)
+        if "source.recorded_at::text" in sql:
+            self.rows = list(self.connection.conflicts)
+        else:
+            self.row = (
+                self.connection.verified_count,
+                self.connection.target_newer_count,
+            )
 
     def fetchone(self):
         return self.row
 
+    def fetchall(self):
+        return self.rows
+
 
 class _BatchConnection:
-    def __init__(self, verified_count):
+    def __init__(self, verified_count, target_newer_count=0, conflicts=()):
         self.verified_count = verified_count
+        self.target_newer_count = target_newer_count
+        self.conflicts = tuple(conflicts)
         self.writes = []
         self.verifications = []
         self.commits = 0
@@ -93,25 +105,40 @@ def test_environment_import_refuses_existing_full_account_bootstrap(monkeypatch)
         run_main_evidence_only_import_from_environment()
 
 
-def test_copy_batch_does_not_overwrite_conflicting_existing_evidence():
-    local = _BatchConnection(verified_count=1)
-    verified = _copy_and_verify_batch(local, [_row()])
+def test_copy_batch_uses_newer_timestamp_as_evidence_authority():
+    local = _BatchConnection(verified_count=1, target_newer_count=1)
+    verified, target_newer = _copy_and_verify_batch(local, [_row()])
 
     assert verified == 1
+    assert target_newer == 1
     insert_sql, insert_rows = local.writes[0]
-    assert "ON CONFLICT (evidence_type, identity_key) DO NOTHING" in insert_sql
-    assert "DO UPDATE" not in insert_sql
+    assert "ON CONFLICT (evidence_type, identity_key) DO UPDATE SET" in insert_sql
+    assert "WHERE EXCLUDED.recorded_at > paper_evidence.recorded_at" in insert_sql
     assert insert_rows[0][0:2] == ("ENTRY_V2_CAPTURE", "capture-1")
     verify_sql, _ = local.verifications[0]
+    assert "target.recorded_at > source.recorded_at" in verify_sql
     assert "target.payload = source.payload" in verify_sql
     assert "paper_runtime_state" not in insert_sql + verify_sql
     assert "paper_position_history" not in insert_sql + verify_sql
 
 
-def test_copy_batch_fails_closed_when_an_existing_identity_differs():
-    local = _BatchConnection(verified_count=0)
-    with pytest.raises(RuntimeError, match="ROW_CONFLICT_OR_VERIFY_MISMATCH"):
-        _copy_and_verify_batch(local, [_row()])
+def test_copy_batch_fails_closed_for_same_timestamp_different_payload():
+    local = _BatchConnection(
+        verified_count=0,
+        conflicts=[
+            (
+                "ENTRY_V2_CAPTURE",
+                "capture-conflict-42",
+                "2026-10-06 12:00:00+00",
+                "2026-10-06 12:00:00+00",
+            )
+        ],
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="MAIN_EVIDENCE_SAME_TIMESTAMP_PAYLOAD_CONFLICT.*capture-conflict-42",
+    ):
+        _copy_and_verify_batch(local, [_row("capture-conflict-42")])
 
 
 def test_main_evidence_digest_is_stable_for_same_ordered_rows():
