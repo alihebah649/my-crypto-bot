@@ -1823,8 +1823,188 @@ def build_linked_entry_outcome_analysis(
     }
 
 
+def build_compact_stop_loss_entry_diagnostics(
+    venue: str,
+    outcomes: Iterable[Mapping[str, Any]],
+    captures: Iterable[Mapping[str, Any]],
+    *,
+    max_groups_per_feature: int = 3,
+) -> dict[str, Any]:
+    """Build bounded entry-feature comparisons for STOP_LOSS vs TRAILING_STOP.
+
+    This is descriptive Paper-only attribution. It deliberately returns grouped
+    values only, never position IDs, capture IDs, raw payloads, or candle rows.
+    Entry-v2 labels remain shadow/advisory evidence and are not treated as
+    actual veto decisions.
+    """
+    venue_name = str(venue or "").strip().upper()
+    if venue_name not in {"MAIN", "BYBIT", "OKX"}:
+        raise ValueError(f"unsupported Paper venue: {venue_name or 'EMPTY'}")
+    if not 1 <= int(max_groups_per_feature) <= 5:
+        raise ValueError("MAX_GROUPS_PER_FEATURE_OUT_OF_RANGE")
+
+    outcome_rows = [row for row in outcomes if isinstance(row, Mapping)]
+    capture_rows = [row for row in captures if isinstance(row, Mapping)]
+    by_id, by_position = _capture_index(capture_rows)
+
+    joined: list[dict[str, Any]] = []
+    matched_capture_count = 0
+    context_covered_count = 0
+    other_close_reason_count = 0
+    for outcome in outcome_rows:
+        if str(outcome.get("status") or "CLOSED").upper() != "CLOSED":
+            continue
+        position_id = str(outcome.get("position_id") or "").strip()
+        capture_id = _capture_id_from_outcome(outcome)
+        capture = by_id.get(capture_id) if capture_id else None
+        if capture is None and position_id:
+            capture = by_position.get(position_id)
+        if capture:
+            matched_capture_count += 1
+        row = _joined_row(venue_name, outcome, capture or {})
+        if row.get("entry_context_available"):
+            context_covered_count += 1
+        close_reason = str(row.get("close_reason") or "UNKNOWN").upper()
+        if close_reason not in {"STOP_LOSS", "TRAILING_STOP"}:
+            other_close_reason_count += 1
+            continue
+        if _number(row.get("net_pnl")) is None:
+            continue
+        joined.append(row)
+
+    def expected_rr_band(value: Any) -> str:
+        number = _number(value)
+        if number is None:
+            return "UNKNOWN"
+        if number < 1.5:
+            return "BELOW_1_5"
+        if number < 2.0:
+            return "1_5_TO_2"
+        return "2_PLUS"
+
+    def entry_gate(row: Mapping[str, Any]) -> str:
+        approved = row.get("entry_v2_approved_shadow")
+        if approved is True:
+            return "V2_SHADOW_APPROVED"
+        if approved is False:
+            failed = str(row.get("entry_v2_failed_gate_shadow") or "NONE").upper()
+            return f"V2_SHADOW_FAILED:{failed}" if failed not in {"", "NONE"} else "V2_SHADOW_NOT_APPROVED"
+        return "UNKNOWN"
+
+    def setup_pattern(row: Mapping[str, Any]) -> str:
+        setup = str(row.get("setup_type") or "UNKNOWN").upper()
+        pattern = str(row.get("entry_pattern_group") or "UNKNOWN").upper()
+        return f"{setup}|{pattern}"
+
+    def htf_bias_stack(row: Mapping[str, Any]) -> str:
+        frames = _mapping(row.get("mtf_timeframe_bias"))
+        return "|".join(
+            f"{frame}:{str(frames.get(frame) or 'UNKNOWN').upper()}"
+            for frame in ("15m", "1h", "4h")
+        )
+
+    feature_functions = {
+        "entry_v2_shadow_gate": entry_gate,
+        "setup_and_entry_pattern": setup_pattern,
+        "higher_timeframe_bias_15m_1h_4h": htf_bias_stack,
+        "score_band": lambda row: str(row.get("score_band") or "UNKNOWN").upper(),
+        "volume_band": lambda row: str(row.get("volume_band") or "UNKNOWN").upper(),
+        "rsi5m_band": lambda row: str(row.get("rsi5m_band") or "UNKNOWN").upper(),
+        "expected_rr_band": lambda row: expected_rr_band(row.get("expected_rr")),
+    }
+
+    def compact_stats(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
+        stop_rows = [row for row in rows if str(row.get("close_reason") or "").upper() == "STOP_LOSS"]
+        trailing_rows = [row for row in rows if str(row.get("close_reason") or "").upper() == "TRAILING_STOP"]
+
+        def average(selected: list[Mapping[str, Any]]) -> float | None:
+            values = [
+                value for value in (_number(row.get("net_pnl")) for row in selected)
+                if value is not None
+            ]
+            return round(sum(values) / len(values), 6) if values else None
+
+        total = len(stop_rows) + len(trailing_rows)
+        return {
+            "records": total,
+            "stop_loss": len(stop_rows),
+            "trailing_stop": len(trailing_rows),
+            "stop_loss_rate_percent": round(len(stop_rows) / total * 100.0, 1) if total else None,
+            "stop_loss_avg_net_pnl": average(stop_rows),
+            "trailing_stop_avg_net_pnl": average(trailing_rows),
+            "low_sample": total < 5,
+        }
+
+    modes = sorted({
+        str(row.get("trade_mode") or "UNKNOWN").upper()
+        for row in joined
+    })
+    by_mode: dict[str, Any] = {}
+    for mode in modes:
+        mode_rows = [
+            row for row in joined
+            if str(row.get("trade_mode") or "UNKNOWN").upper() == mode
+        ]
+        stop_rows = [row for row in mode_rows if str(row.get("close_reason") or "").upper() == "STOP_LOSS"]
+        trailing_rows = [row for row in mode_rows if str(row.get("close_reason") or "").upper() == "TRAILING_STOP"]
+        mode_report: dict[str, Any] = {
+            "records": len(mode_rows),
+            "stop_loss": compact_stats(stop_rows),
+            "trailing_stop": compact_stats(trailing_rows),
+            "stop_loss_rate_percent": (
+                round(len(stop_rows) / len(mode_rows) * 100.0, 1) if mode_rows else None
+            ),
+            "entry_context_covered": sum(bool(row.get("entry_context_available")) for row in mode_rows),
+            "features": {},
+        }
+        for feature_name, feature_fn in feature_functions.items():
+            buckets: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+            for row in mode_rows:
+                label = str(feature_fn(row) or "UNKNOWN").strip().upper()[:72] or "UNKNOWN"
+                buckets[label].append(row)
+            ranked = sorted(
+                buckets.items(),
+                key=lambda item: (-len(item[1]), item[0]),
+            )[:int(max_groups_per_feature)]
+            mode_report["features"][feature_name] = {
+                label: compact_stats(group_rows)
+                for label, group_rows in ranked
+            }
+        by_mode[mode] = mode_report
+
+    return {
+        "schema_version": 1,
+        "available": True,
+        "mode": "PAPER_ONLY",
+        "venue": venue_name,
+        "scope": "STOP_LOSS_VS_TRAILING_STOP",
+        "window_basis": "PAPER_OUTCOME.closed_at_utc",
+        "coverage": {
+            "outcome_records_read": len(outcome_rows),
+            "closed_outcomes_analyzed": sum(
+                1 for row in outcome_rows
+                if str(row.get("status") or "CLOSED").upper() == "CLOSED"
+            ),
+            "entry_captures_read": len(capture_rows),
+            "matched_entry_captures": matched_capture_count,
+            "outcomes_with_entry_context": context_covered_count,
+            "other_close_reasons_excluded": other_close_reason_count,
+        },
+        "by_trade_mode": by_mode,
+        "interpretation": (
+            "STOP_LOSS rate is descriptive, not causal. Entry-v2 labels are shadow/advisory only. "
+            "Groups with fewer than five combined STOP_LOSS and TRAILING_STOP outcomes are low-sample."
+        ),
+        "trading_logic_changed": False,
+        "raw_trade_rows_exported": False,
+        "raw_candle_rows_exported": False,
+    }
+
+
+
 __all__ = [
     "build_classification_shadow_report",
+    "build_compact_stop_loss_entry_diagnostics",
     "build_linked_entry_outcome_analysis",
     "build_net_floor_sample_progress",
 ]
