@@ -1,3 +1,4 @@
+import core.paper_entry_outcome_forensics as forensics
 from core.paper_entry_outcome_forensics import build_compact_stop_loss_entry_diagnostics
 
 
@@ -156,19 +157,41 @@ def test_compact_diagnostics_report_entry_context_and_reward_risk_provenance():
     report = build_compact_stop_loss_entry_diagnostics("MAIN", outcomes, captures)
 
     quality = report["data_quality"]["SCALP"]
-    assert quality["n"] == 5
-    assert quality["exact_capture"] == 3
-    assert quality["embedded_context_only"] == 1
-    assert quality["no_context"] == 1
-    assert quality["rr_known"] == 3
-    assert quality["rr_sources"] == {
-        "entry_economics": 1,
-        "scenario_risk": 1,
-        "entry_v2_outcome": 1,
-    }
+    assert quality["entry_context"] == [3, 1, 1]
+    assert quality["rr"] == [3, 1, 1, 1]
     assert quality["pattern_known"] == 4
     assert quality["htf_3of3"] == 4
     assert quality["volume_rsi_2of2"] == 4
     assert "POS-C1" not in str(report)
     assert "C1" not in str(report)
 
+
+
+
+def test_compact_diagnostics_reduce_group_count_when_report_exceeds_soft_budget(monkeypatch):
+    monkeypatch.setattr(
+        forensics,
+        "_STOP_LOSS_ENTRY_DIAGNOSTICS_SOFT_BUDGET_BYTES",
+        1,
+    )
+    captures = [
+        _capture("C1"),
+        _capture("C2"),
+        _capture("C3", approved=True),
+        _capture("C4", approved=True),
+    ]
+    outcomes = [
+        _outcome("POS-C1", "C1", "STOP_LOSS", -0.7),
+        _outcome("POS-C2", "C2", "TRAILING_STOP", 0.4),
+        _outcome("POS-C3", "C3", "TRAILING_STOP", 0.5),
+        _outcome("POS-C4", "C4", "STOP_LOSS", -0.6),
+    ]
+
+    report = build_compact_stop_loss_entry_diagnostics("MAIN", outcomes, captures)
+
+    assert report["feature_groups_per_dimension"] == 1
+    for mode_report in report["by_trade_mode"].values():
+        for groups in mode_report["features"].values():
+            assert len(groups) <= 1
+    assert report["data_quality"]["SCALP"]["entry_context"] == [4, 0, 0]
+    assert report["trading_logic_changed"] is False
