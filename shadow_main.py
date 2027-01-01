@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from copy import deepcopy
+from collections.abc import Mapping
 from pathlib import Path
 from flask import request as _flask_request
 
