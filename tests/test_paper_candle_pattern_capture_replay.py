@@ -855,7 +855,7 @@ def test_main_authority_snapshot_fallback_restores_patterns_without_claiming_raw
         "authority_snapshot_only_positions": 1,
     }
     window_coverage = report["seven_candle_structure_window_coverage"]
-    assert window_coverage["full_ohlc_window_positions"] == 0
+    assert window_coverage["raw_candle_replay_positions"] == 0
     assert window_coverage["authority_summary_only_positions"] == 1
     assert window_coverage["authority_summary_only_excluded_from_confirmed_swing_candidate"] == 1
     assert report["seven_candle_structure_diagnostic"]["sample_sizes"]["raw_replayed_outcomes"] == 0
