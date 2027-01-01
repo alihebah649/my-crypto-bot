@@ -1062,9 +1062,10 @@ def build_report(
     cross_venue = _cross_venue_cluster_summary(actual_rows)
 
     return {
-        "schema_version": 5,
+        "schema_version": 6,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "source": "Neon paper_evidence; exact capture_id / hosted-lab position_id joins for candle replay",
+        "source": "Three dedicated per-venue Render Postgres databases; exact capture_id / hosted-lab position_id joins for candle replay",
+        "source_by_venue": {venue: "RENDER_POSTGRES" for venue in VENUES},
         "window_days": window_days,
         "coverage_by_venue": coverage,
         "actual_outcomes_total": len(actual_rows),
@@ -1109,7 +1110,25 @@ def build_report(
 def load_evidence(
     database_url: str,
     days: int = 30,
+    *,
+    venues: tuple[str, ...] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read one database, optionally restricting it to explicit venue evidence."""
+    selected_venues = tuple(
+        str(venue).strip().upper() for venue in (venues or VENUES)
+    )
+    if (
+        not selected_venues
+        or len(set(selected_venues)) != len(selected_venues)
+        or any(venue not in VENUES for venue in selected_venues)
+    ):
+        raise ValueError("venues must contain unique supported venue names")
+
+    selected_outcome_types = [
+        evidence_type
+        for evidence_type, venue in OUTCOME_TYPES.items()
+        if venue in selected_venues
+    ]
     try:
         import psycopg
         from psycopg.rows import dict_row
@@ -1126,7 +1145,7 @@ def load_evidence(
               AND recorded_at >= NOW() - (%s * INTERVAL '1 day')
             ORDER BY recorded_at
             """,
-            (list(OUTCOME_TYPES), int(days)),
+            (selected_outcome_types, int(days)),
         ).fetchall()
 
         outcomes: list[dict[str, Any]] = []
@@ -1147,49 +1166,89 @@ def load_evidence(
             if position_id and venue in ("BYBIT", "OKX"):
                 position_ids[venue].add(position_id)
 
-        capture_rows = conn.execute(
-            """
-            SELECT evidence_type, payload
-            FROM paper_evidence
-            WHERE (
-                    (evidence_type = 'ENTRY_V2_CAPTURE'
-                     AND payload->>'capture_id' = ANY(%s))
-                 OR (evidence_type = 'ENTRY_V2_CAPTURE_BYBIT_HOSTED_LAB'
-                     AND payload->>'position_id' = ANY(%s))
-                 OR (evidence_type = 'ENTRY_V2_CAPTURE_OKX_HOSTED_LAB'
-                     AND payload->>'position_id' = ANY(%s))
-              )
-            """,
-            (
-                sorted(capture_ids["MAIN"]),
-                sorted(position_ids["BYBIT"]),
-                sorted(position_ids["OKX"]),
-            ),
-        ).fetchall()
+        capture_clauses: list[str] = []
+        capture_params: list[list[str]] = []
+        if "MAIN" in selected_venues:
+            capture_clauses.append(
+                "(evidence_type = 'ENTRY_V2_CAPTURE' "
+                "AND payload->>'capture_id' = ANY(%s))"
+            )
+            capture_params.append(sorted(capture_ids["MAIN"]))
+        if "BYBIT" in selected_venues:
+            capture_clauses.append(
+                "(evidence_type = 'ENTRY_V2_CAPTURE_BYBIT_HOSTED_LAB' "
+                "AND payload->>'position_id' = ANY(%s))"
+            )
+            capture_params.append(sorted(position_ids["BYBIT"]))
+        if "OKX" in selected_venues:
+            capture_clauses.append(
+                "(evidence_type = 'ENTRY_V2_CAPTURE_OKX_HOSTED_LAB' "
+                "AND payload->>'position_id' = ANY(%s))"
+            )
+            capture_params.append(sorted(position_ids["OKX"]))
 
         captures: list[dict[str, Any]] = []
-        for row in capture_rows:
-            payload = PostgresEvidenceStore._restore_storage_record(dict(row["payload"]))
-            payload["_evidence_type"] = row["evidence_type"]
-            captures.append(payload)
-
-        authority_rows = conn.execute(
-            """
-            SELECT evidence_type, payload
-            FROM paper_evidence
-            WHERE evidence_type = 'BRAIN_AUTHORITY'
-              AND payload->>'capture_id' = ANY(%s)
-            """,
-            (sorted(capture_ids["MAIN"]),),
-        ).fetchall()
+        if capture_clauses:
+            capture_rows = conn.execute(
+                """
+                SELECT evidence_type, payload
+                FROM paper_evidence
+                WHERE """ + " OR ".join(capture_clauses),
+                tuple(capture_params),
+            ).fetchall()
+            for row in capture_rows:
+                payload = PostgresEvidenceStore._restore_storage_record(dict(row["payload"]))
+                payload["_evidence_type"] = row["evidence_type"]
+                captures.append(payload)
 
         authority_records: list[dict[str, Any]] = []
-        for row in authority_rows:
-            payload = PostgresEvidenceStore._restore_storage_record(dict(row["payload"]))
-            payload["_evidence_type"] = row["evidence_type"]
-            authority_records.append(payload)
+        if "MAIN" in selected_venues:
+            authority_rows = conn.execute(
+                """
+                SELECT evidence_type, payload
+                FROM paper_evidence
+                WHERE evidence_type = 'BRAIN_AUTHORITY'
+                  AND payload->>'capture_id' = ANY(%s)
+                """,
+                (sorted(capture_ids["MAIN"]),),
+            ).fetchall()
+
+            for row in authority_rows:
+                payload = PostgresEvidenceStore._restore_storage_record(dict(row["payload"]))
+                payload["_evidence_type"] = row["evidence_type"]
+                authority_records.append(payload)
 
     return outcomes, captures, authority_records
+
+
+def load_evidence_from_sources(
+    database_urls: Mapping[str, str],
+    days: int = 30,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read MAIN, BYBIT and OKX from their own Render DBs; never use a fallback DB."""
+    normalized = {
+        str(venue).strip().upper(): str(url or "").strip()
+        for venue, url in database_urls.items()
+    }
+    if set(normalized) != set(VENUES):
+        raise ValueError("database_urls must provide exactly MAIN, BYBIT and OKX")
+    missing = [venue for venue in VENUES if not normalized[venue]]
+    if missing:
+        raise ValueError("Missing Render database URL for: " + ", ".join(missing))
+
+    combined_outcomes: list[dict[str, Any]] = []
+    combined_captures: list[dict[str, Any]] = []
+    combined_authority: list[dict[str, Any]] = []
+    for venue in VENUES:
+        outcomes, captures, authority = load_evidence(
+            normalized[venue],
+            days,
+            venues=(venue,),
+        )
+        combined_outcomes.extend(outcomes)
+        combined_captures.extend(captures)
+        combined_authority.extend(authority)
+    return combined_outcomes, combined_captures, combined_authority
 
 
 def main() -> int:
@@ -1199,10 +1258,24 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.days <= 90:
         parser.error("--days must be between 1 and 90")
-    database_url = os.environ.get("NEON_DATABASE_URL") or os.environ.get("PAPER_EVIDENCE_DATABASE_URL")
-    if not database_url:
-        raise SystemExit("Missing NEON_DATABASE_URL (or PAPER_EVIDENCE_DATABASE_URL) GitHub Actions secret.")
-    outcomes, captures, authority_records = load_evidence(database_url, args.days)
+
+    database_urls = {
+        venue: os.environ.get(f"PAPER_{venue}_RENDER_DATABASE_URL", "")
+        for venue in VENUES
+    }
+    missing = [
+        f"PAPER_{venue}_RENDER_DATABASE_URL"
+        for venue in VENUES
+        if not database_urls[venue]
+    ]
+    if missing:
+        raise SystemExit(
+            "Missing required GitHub Actions secrets: " + ", ".join(missing)
+        )
+
+    outcomes, captures, authority_records = load_evidence_from_sources(
+        database_urls, args.days
+    )
     report = build_report(
         outcomes,
         captures,
