@@ -183,7 +183,8 @@ jobs:
                               )
                   out.write(
                       "\n> Actual Paper PnL is net of fees. MAIN links use exact capture_id; hosted labs use exact venue-scoped position_id. "
-                      "Unmatched or ambiguous outcomes remain in actual venue totals but are not assigned patterns. "
+                      "Unmatched or ambiguous outcomes are excluded from raw-capture replay groups. Eligible unmatched MAIN rows may appear "
+                      "only in the separately labeled exact Brain snapshot summary; those compact tags are not raw OHLC replay or 7C evidence. "
                       "Pattern groups overlap across timeframes and must not be summed. Cross-venue matches are approximate "
                       "same-symbol/mode entries within 10 minutes and are not independent trades. "
                       "No counterfactual execution or PnL was simulated.\n"
