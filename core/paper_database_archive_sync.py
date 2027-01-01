@@ -335,7 +335,7 @@ def _sync_position_history(
             FROM paper_position_history
             -- Re-read a short overlap window to avoid losing rows that share
             -- PostgreSQL transaction timestamps but have lexically lower IDs.
-            WHERE updated_at >= %s - INTERVAL '5 minutes'
+            WHERE updated_at >= %s::timestamptz - INTERVAL '5 minutes'
             ORDER BY updated_at, state_key, position_id
             """,
             (last_timestamp,),

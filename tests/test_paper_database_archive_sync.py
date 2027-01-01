@@ -11,6 +11,7 @@ from core.paper_database_archive_sync import (
     archive_sync_interval_seconds,
     start_paper_archive_sync_worker,
     sync_render_database_to_archive,
+    _sync_position_history,
 )
 
 
@@ -131,3 +132,66 @@ def test_same_postgres_database_normalizes_default_port_and_scheme():
     left = "postgres://user:secret@db.example.com/archive"
     right = "postgresql://other:password@db.example.com:5432/archive?sslmode=require"
     assert _same_database(left, right)
+
+
+
+class _ArchiveSyncFakeCursor:
+    def __init__(self, connection, name=None):
+        self.connection = connection
+        self.name = name
+        self.itersize = None
+        self.query = ""
+        self.params = None
+        self._fetchone = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, query, params=None):
+        self.query = query
+        self.params = params
+        self.connection.calls.append((query, params))
+        if "to_regclass" in query:
+            self._fetchone = ("public.paper_position_history",)
+        elif "SELECT last_timestamp" in query:
+            self._fetchone = None
+
+    def fetchone(self):
+        return self._fetchone
+
+    def fetchmany(self, size):
+        return []
+
+    def executemany(self, query, rows):
+        self.connection.calls.append((query, rows))
+
+
+class _ArchiveSyncFakeConnection:
+    def __init__(self):
+        self.calls = []
+        self.last_cursor = None
+
+    def cursor(self, name=None):
+        self.last_cursor = _ArchiveSyncFakeCursor(self, name=name)
+        return self.last_cursor
+
+
+def test_position_history_sync_casts_infinity_fallback_to_timestamp():
+    source = _ArchiveSyncFakeConnection()
+    archive = _ArchiveSyncFakeConnection()
+
+    assert _sync_position_history(
+        source,
+        archive,
+        source_id="srv-venue-example",
+        batch_size=500,
+    ) == 0
+
+    # Venue labs have an empty but provisioned position-history table and no
+    # history cursor. The fallback is the text literal "-infinity"; cast it
+    # explicitly before subtracting the five-minute overlap interval.
+    assert "updated_at >= %s::timestamptz - INTERVAL '5 minutes'" in source.last_cursor.query
+    assert source.last_cursor.params == ("-infinity",)
