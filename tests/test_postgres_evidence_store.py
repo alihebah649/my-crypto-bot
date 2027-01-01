@@ -26,11 +26,14 @@ class _FakeDatabase:
         self.upsert_queries = 0
         self.aggregate_queries = 0
         self.aggregate_rows = [
-            ("TOTAL", "ALL", 3, 3, 2, 1, 0, "1.6", "0.06", "1.54", "2.0", "-0.46"),
-            ("TRADE_MODE", "SCALP", 2, 2, 1, 1, 0, "0.3", "0.03", "0.27", "1.0", "-0.73"),
-            ("TRADE_MODE", "SWING", 1, 1, 1, 0, 0, "1.3", "0.03", "1.27", "1.3", "0"),
-            ("CLOSE_REASON", "STOP_LOSS", 1, 1, 0, 1, 0, "-0.8", "0.01", "-0.81", "0", "-0.81"),
-            ("CLOSE_REASON", "TRAILING_STOP", 2, 2, 2, 0, 0, "2.4", "0.05", "2.35", "2.4", "0"),
+            ("TOTAL", "ALL", None, 3, 3, 2, 1, 0, "1.6", "0.06", "1.54", "2.0", "-0.46"),
+            ("TRADE_MODE", "SCALP", None, 2, 2, 1, 1, 0, "0.3", "0.03", "0.27", "1.0", "-0.73"),
+            ("TRADE_MODE", "SWING", None, 1, 1, 1, 0, 0, "1.3", "0.03", "1.27", "1.3", "0"),
+            ("CLOSE_REASON", "STOP_LOSS", None, 1, 1, 0, 1, 0, "-0.8", "0.01", "-0.81", "0", "-0.81"),
+            ("CLOSE_REASON", "TRAILING_STOP", None, 2, 2, 2, 0, 0, "2.4", "0.05", "2.35", "2.4", "0"),
+            ("TRADE_MODE_CLOSE_REASON", "SCALP", "STOP_LOSS", 1, 1, 0, 1, 0, "-0.8", "0.01", "-0.81", "0", "-0.81"),
+            ("TRADE_MODE_CLOSE_REASON", "SCALP", "TRAILING_STOP", 1, 1, 1, 0, 0, "1.1", "0.02", "1.08", "1.1", "0"),
+            ("TRADE_MODE_CLOSE_REASON", "SWING", "TRAILING_STOP", 1, 1, 1, 0, 0, "1.3", "0.03", "1.27", "1.3", "0"),
         ]
         self.last_aggregate_sql = ""
         self.last_aggregate_params = None
@@ -790,6 +793,7 @@ def test_aggregate_outcomes_window_returns_only_database_side_rollups():
     assert db.last_aggregate_params == ("PAPER_OUTCOME", 7)
     assert "RECORDED_AT >= NOW()" in db.last_aggregate_sql
     assert "GROUPING SETS" in db.last_aggregate_sql
+    assert "(TRADE_MODE, CLOSE_REASON)" in db.last_aggregate_sql
     assert "SELECT PAYLOAD" not in db.last_aggregate_sql
     assert "CLOSED_CANDLE_WINDOWS" not in db.last_aggregate_sql
     assert report["window_days"] == 7
@@ -802,6 +806,10 @@ def test_aggregate_outcomes_window_returns_only_database_side_rollups():
     assert report["by_trade_mode"]["SCALP"]["records"] == 2
     assert report["by_trade_mode"]["SWING"]["net_pnl"] == 1.27
     assert report["by_close_reason"]["STOP_LOSS"]["net_pnl"] == -0.81
+    assert report["by_trade_mode_and_close_reason"]["SCALP"]["STOP_LOSS"]["records"] == 1
+    assert report["by_trade_mode_and_close_reason"]["SCALP"]["STOP_LOSS"]["net_pnl"] == -0.81
+    assert report["by_trade_mode_and_close_reason"]["SCALP"]["TRAILING_STOP"]["net_pnl"] == 1.08
+    assert report["by_trade_mode_and_close_reason"]["SWING"]["TRAILING_STOP"]["net_pnl"] == 1.27
     assert store.last_error is None
 
 

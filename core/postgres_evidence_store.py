@@ -793,15 +793,24 @@ class PostgresEvidenceStore:
                             THEN 'TOTAL'
                         WHEN GROUPING(close_reason) = 1
                             THEN 'TRADE_MODE'
-                        ELSE 'CLOSE_REASON'
+                        WHEN GROUPING(trade_mode) = 1
+                            THEN 'CLOSE_REASON'
+                        ELSE 'TRADE_MODE_CLOSE_REASON'
                     END AS group_type,
                     CASE
                         WHEN GROUPING(trade_mode) = 1 AND GROUPING(close_reason) = 1
                             THEN 'ALL'
                         WHEN GROUPING(close_reason) = 1
                             THEN trade_mode
-                        ELSE close_reason
+                        WHEN GROUPING(trade_mode) = 1
+                            THEN close_reason
+                        ELSE trade_mode
                     END AS group_key,
+                    CASE
+                        WHEN GROUPING(trade_mode) = 0 AND GROUPING(close_reason) = 0
+                            THEN close_reason
+                        ELSE NULL
+                    END AS group_subkey,
                     COUNT(*)::bigint AS records,
                     COUNT(realized_pnl)::bigint AS pnl_records,
                     COUNT(*) FILTER (WHERE realized_pnl > 0)::bigint AS wins,
@@ -815,9 +824,9 @@ class PostgresEvidenceStore:
                     COALESCE(SUM(realized_pnl) FILTER (WHERE realized_pnl < 0), 0)::text
                         AS negative_net_pnl
                 FROM scoped
-                GROUP BY GROUPING SETS ((), (trade_mode), (close_reason))
+                GROUP BY GROUPING SETS ((), (trade_mode), (close_reason), (trade_mode, close_reason))
             )
-            SELECT group_type, group_key, records, pnl_records, wins, losses, flats,
+            SELECT group_type, group_key, group_subkey, records, pnl_records, wins, losses, flats,
                    gross_pnl, fees, net_pnl, positive_net_pnl, negative_net_pnl
             FROM rollups
             ORDER BY
@@ -889,17 +898,20 @@ class PostgresEvidenceStore:
                     total = None
                     by_trade_mode: dict[str, dict[str, Any]] = {}
                     by_close_reason: dict[str, dict[str, Any]] = {}
+                    by_trade_mode_and_close_reason: dict[str, dict[str, dict[str, Any]]] = {}
                     compact_rows = []
                     for row in rows:
-                        if not row or len(row) < 12:
+                        if not row or len(row) < 13:
                             continue
                         group_type = str(row[0] or "").upper()
                         group_key = str(row[1] or "UNKNOWN")
-                        summary = summarize(row)
+                        group_subkey = str(row[2] or "UNKNOWN") if row[2] is not None else None
+                        summary = summarize((row[0], row[1], *row[3:]))
                         compact_rows.append([
                             group_type,
                             group_key,
-                            *[str(value) if value is not None else None for value in row[2:]],
+                            group_subkey,
+                            *[str(value) if value is not None else None for value in row[3:]],
                         ])
                         if group_type == "TOTAL":
                             total = summary
@@ -907,6 +919,8 @@ class PostgresEvidenceStore:
                             by_trade_mode[group_key] = summary
                         elif group_type == "CLOSE_REASON":
                             by_close_reason[group_key] = summary
+                        elif group_type == "TRADE_MODE_CLOSE_REASON" and group_subkey is not None:
+                            by_trade_mode_and_close_reason.setdefault(group_key, {})[group_subkey] = summary
 
                     if total is None:
                         raise RuntimeError("PAPER_OUTCOME_AGGREGATE_TOTAL_MISSING")
@@ -930,6 +944,7 @@ class PostgresEvidenceStore:
                         "total": total,
                         "by_trade_mode": by_trade_mode,
                         "by_close_reason": by_close_reason,
+                        "by_trade_mode_and_close_reason": by_trade_mode_and_close_reason,
                     }
                 except Exception as exc:
                     self.last_error = safe_database_error(exc)
