@@ -393,37 +393,6 @@ def _capture_index(
     return by_venue_position, by_venue_capture_id
 
 
-def _authority_snapshot_index(
-    records: list[dict[str, Any]],
-) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    """Index compact Brain summaries by exact MAIN capture_id; never fuzzy-match."""
-    by_venue_capture_id: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    for record in records:
-        if str(record.get("_evidence_type") or "") != "BRAIN_AUTHORITY":
-            continue
-        capture_id = str(record.get("capture_id") or "").strip()
-        if capture_id:
-            by_venue_capture_id[("MAIN", capture_id)].append(record)
-    return by_venue_capture_id
-
-
-def _authority_snapshot_patterns(record: Mapping[str, Any]) -> dict[str, list[str]] | None:
-    """Read the four compact pattern arrays; these are not raw candle windows."""
-    context = _mapping(record.get("context"))
-    shadow = _mapping(context.get("entry_v2_shadow"))
-    if not shadow:
-        return None
-    patterns: dict[str, list[str]] = {}
-    for timeframe in PROJECT_TIMEFRAMES:
-        values = shadow.get(f"candle_patterns_{timeframe}")
-        if not isinstance(values, list) or any(
-            not isinstance(value, str) or not value.strip() for value in values
-        ):
-            return None
-        patterns[timeframe] = sorted({value.strip() for value in values})
-    return patterns
-
-
 def _find_capture(
     outcome: Mapping[str, Any],
     venue: str,
@@ -1074,15 +1043,6 @@ def build_report(
             },
             "seven_candle_structure_by_timeframe": structure_diagnostics,
         })
-
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for record in replay_rows:
-        for timeframe, patterns in record["patterns_by_timeframe"].items():
-            for pattern in PATTERNS:
-                presence = "PRESENT" if pattern in patterns else "ABSENT"
-                grouped[
-                    f'{record["venue"]}|{record["trade_mode"]}|{timeframe}|{pattern}|{presence}'
-                ].append(record)
 
     pattern_stats = _pattern_presence_rollups(replay_rows)
     authority_snapshot_pattern_stats = _pattern_presence_rollups(authority_snapshot_rows)
