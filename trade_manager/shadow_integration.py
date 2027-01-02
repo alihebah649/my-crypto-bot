@@ -1244,13 +1244,24 @@ class ShadowTradeManagerRuntime:
         if not approval.approved:
             trace.update({"result": "REJECTED_AT_RISK_GATE", "finished_at": time.time()}); return None
         trace["facade"] = "CALLED"
-        market_context = self.market.get(symbol)
         strategy_snapshot_data = strategy_snapshot if isinstance(strategy_snapshot, dict) else {}
+        market_state = getattr(self, "market", None)
+        market_context = (
+            market_state.get(symbol)
+            if callable(getattr(market_state, "get", None))
+            else None
+        )
+        market_last_price = (
+            getattr(market_context, "last_price", None)
+            if market_context is not None else None
+        )
+        if market_last_price is None:
+            market_last_price = strategy_snapshot_data.get("price", entry_price)
         entry_market_snapshot = build_market_snapshot(
             symbol=symbol,
-            last_price=market_context.last_price,
-            bid_price=market_context.bid,
-            ask_price=market_context.ask,
+            last_price=market_last_price,
+            bid_price=getattr(market_context, "bid", None),
+            ask_price=getattr(market_context, "ask", None),
             market_data_source=strategy_snapshot_data.get("market_data_source") or "UNKNOWN",
             market_data_transport=strategy_snapshot_data.get("market_data_transport"),
             captured_at=time.time(),
