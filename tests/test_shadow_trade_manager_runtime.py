@@ -2,6 +2,7 @@
 
 from trade_manager.shadow_integration import ShadowTradeManagerRuntime
 from trade_manager.models import Position, PositionSide, PositionStatus
+from trade_manager.risk_manager import PositionExitDecision, PositionExitReason
 
 
 def test_shadow_runtime_routes_entry_through_part6_and_paper_execution():
@@ -158,3 +159,70 @@ def test_risk_controller_enforces_independent_scalp_and_swing_position_caps():
         correlation_score=0.0,
     )
     assert swing_gate.reject_reason is RiskRejectReason.MAX_OPEN_SWING_POSITIONS
+
+
+
+def test_runtime_records_entry_and_exit_quote_telemetry_without_changing_fills():
+    runtime = ShadowTradeManagerRuntime(initial_cash=1000.0, fee_rate=0.001)
+    runtime.update_market(
+        "BTCUSDT",
+        price=100.0,
+        bid=99.9,
+        ask=100.1,
+        spread_percent=0.2,
+        atr=2.0,
+        volume_usdt=1_000_000.0,
+        ema100=90.0,
+    )
+
+    position = runtime.open_position(
+        "BTCUSDT",
+        100.0,
+        96.0,
+        strategy_snapshot={
+            "market_data_source": "BINANCE",
+            "market_data_transport": "WEBSOCKET",
+        },
+    )
+
+    assert position is not None
+    # Existing Last-price Paper fill remains unchanged.
+    assert position.entry_price == 100.0
+    entry_quote = position.entry_metadata["entry_market_snapshot"]
+    assert entry_quote["last_price"] == 100.0
+    assert entry_quote["bid_price"] == 99.9
+    assert entry_quote["ask_price"] == 100.1
+    assert entry_quote["spread_bps"] == 20.0
+    entry_telemetry = position.entry_metadata["entry_execution_telemetry"]
+    assert entry_telemetry["execution_model"] == "PAPER_LAST_PRICE_NO_SLIPPAGE"
+    assert entry_telemetry["slippage_applied"] is False
+    assert entry_telemetry["commission"] == position.entry_fee
+
+    runtime.update_market(
+        "BTCUSDT",
+        price=94.0,
+        bid=93.9,
+        ask=94.1,
+        spread_percent=(94.1 - 93.9) / 94.0 * 100.0,
+        atr=2.0,
+        volume_usdt=1_000_000.0,
+        ema100=90.0,
+    )
+    closed = runtime.facade.execute_decision(
+        position.position_id,
+        PositionExitDecision(
+            True,
+            PositionExitReason.STOP_LOSS,
+            96.0,
+            "telemetry regression test",
+        ),
+    )
+
+    assert closed is not None and closed.status is PositionStatus.CLOSED
+    exit_quote = closed.exit_metadata["exit_market_snapshot"]
+    assert exit_quote["last_price"] == 94.0
+    assert exit_quote["bid_price"] == 93.9
+    exit_telemetry = closed.exit_metadata["exit_execution_telemetry"]
+    assert exit_telemetry["execution_model"] == "PAPER_DECISION_PRICE_NO_SLIPPAGE"
+    assert exit_telemetry["fill_price"] == 96.0
+    assert exit_telemetry["observed_bid_vs_stop_bps"] < 0

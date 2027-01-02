@@ -26,6 +26,11 @@ from core.paper_execution_adapter import PaperExecutionAdapter
 from core.postgres_evidence_store import database_url_from_env, safe_database_error
 from core.postgres_paper_runtime_state_store import PostgresPaperRuntimeStateStore
 from core.brain_market_regime import derive_market_breadth
+from core.paper_execution_telemetry import (
+    build_entry_execution_telemetry,
+    build_exit_execution_telemetry,
+    build_market_snapshot,
+)
 
 from .calculator import PositionCalculator
 from .controller import PositionController
@@ -411,21 +416,105 @@ class ShadowTradeManagerRuntime:
             self._paper_state_persistence_error = message
             self.reconcile_paper_state()
 
+        def market_snapshot_for_position(position: Position | None) -> dict[str, Any] | None:
+            if position is None:
+                return None
+            try:
+                market = self.market.get(position.symbol)
+                metadata = position.entry_metadata if isinstance(position.entry_metadata, dict) else {}
+                entry_snapshot = metadata.get("entry_market_snapshot", {})
+                if not isinstance(entry_snapshot, dict):
+                    entry_snapshot = {}
+                source = (
+                    metadata.get("execution_market_data_source")
+                    or metadata.get("market_data_source")
+                    or entry_snapshot.get("market_data_source")
+                    or "UNKNOWN"
+                )
+                return build_market_snapshot(
+                    symbol=position.symbol,
+                    last_price=market.last_price,
+                    bid_price=market.bid,
+                    ask_price=market.ask,
+                    market_data_source=str(source),
+                    # MAIN's exit transport is not retained by ShadowMarketState.
+                    captured_at=time.time(),
+                )
+            except Exception:
+                return None
+
+        def attach_exit_telemetry(
+            position: Position | None,
+            market_snapshot: dict[str, Any] | None,
+            *,
+            trigger_price: Any,
+            reason: Any,
+        ) -> None:
+            if position is None or position.status is not PositionStatus.CLOSED:
+                return
+            try:
+                exit_metadata = dict(position.exit_metadata or {})
+                fill_price = exit_metadata.get(
+                    "exit_price",
+                    trigger_price if trigger_price is not None else position.current_price,
+                )
+                reason_name = getattr(reason, "name", str(reason or "UNKNOWN"))
+                exit_metadata["exit_market_snapshot"] = market_snapshot
+                exit_metadata["exit_execution_telemetry"] = build_exit_execution_telemetry(
+                    market_snapshot=market_snapshot,
+                    trigger_price=trigger_price,
+                    fill_price=fill_price,
+                    stop_price=position.stop_loss,
+                    exit_reason=reason_name,
+                    commission=exit_metadata.get("commission"),
+                    commission_estimated=exit_metadata.get("commission_estimated"),
+                    fee_rate=getattr(self.execution_adapter, "fee_rate", None),
+                )
+                position.exit_metadata = exit_metadata
+                self.repository.update(position)
+            except Exception:
+                # Telemetry is diagnostic-only and must never interrupt a
+                # successful Paper close or alter the lifecycle decision.
+                return
+
         def close_position_and_sync(*args: Any, **kwargs: Any) -> Optional[Position]:
+            position_id = kwargs.get("position_id") or (args[0] if args else None)
+            position_before = self.repository.get(str(position_id)) if position_id else None
+            market_snapshot = market_snapshot_for_position(position_before)
+            trigger_price = kwargs.get("exit_price", args[1] if len(args) > 1 else None)
+            reason = kwargs.get("reason", args[2] if len(args) > 2 else None)
             try:
                 result = original_close_position(*args, **kwargs)
             except Exception as exc:
                 mark_history_write_failure(exc)
                 raise
+            attach_exit_telemetry(
+                result,
+                market_snapshot,
+                trigger_price=trigger_price,
+                reason=reason,
+            )
             self.loss_ledger.sync(self.repository.get_closed_positions())
             return result
 
         def execute_decision_and_sync(*args: Any, **kwargs: Any) -> Optional[Position]:
+            position_id = kwargs.get("position_id") or (args[0] if args else None)
+            decision = kwargs.get("decision", args[1] if len(args) > 1 else None)
+            position_before = self.repository.get(str(position_id)) if position_id else None
+            market_snapshot = market_snapshot_for_position(position_before)
+            trigger_price = getattr(decision, "price", None)
+            reason = getattr(decision, "reason", None)
             try:
                 result = original_execute_decision(*args, **kwargs)
             except Exception as exc:
                 mark_history_write_failure(exc)
                 raise
+            attach_exit_telemetry(
+                result,
+                market_snapshot,
+                trigger_price=trigger_price,
+                reason=reason,
+            )
             self.loss_ledger.sync(self.repository.get_closed_positions())
             return result
 
@@ -1155,12 +1244,48 @@ class ShadowTradeManagerRuntime:
         if not approval.approved:
             trace.update({"result": "REJECTED_AT_RISK_GATE", "finished_at": time.time()}); return None
         trace["facade"] = "CALLED"
+        strategy_snapshot_data = strategy_snapshot if isinstance(strategy_snapshot, dict) else {}
+        market_state = getattr(self, "market", None)
+        market_context = (
+            market_state.get(symbol)
+            if callable(getattr(market_state, "get", None))
+            else None
+        )
+        market_last_price = (
+            getattr(market_context, "last_price", None)
+            if market_context is not None else None
+        )
+        if market_last_price is None:
+            market_last_price = strategy_snapshot_data.get("price", entry_price)
+        entry_market_snapshot = build_market_snapshot(
+            symbol=symbol,
+            last_price=market_last_price,
+            bid_price=getattr(market_context, "bid", None),
+            ask_price=getattr(market_context, "ask", None),
+            market_data_source=strategy_snapshot_data.get("market_data_source") or "UNKNOWN",
+            market_data_transport=strategy_snapshot_data.get("market_data_transport"),
+            captured_at=time.time(),
+            received_at=strategy_snapshot_data.get("market_data_received_at"),
+        )
         position = self.facade.open_position(symbol=symbol, quantity=approval.quantity, entry_price=entry_price,
                                               stop_loss=stop_loss, account_equity=account.account_equity,
                                               free_balance=account.free_margin, entry_metadata={"trade_mode": mode})
         facade_trace = dict(self.facade.last_entry_diagnostic)
         trace["facade_diagnostic"] = facade_trace
         if position is not None:
+            position.entry_metadata["entry_market_snapshot"] = entry_market_snapshot
+            position.metadata["entry_market_snapshot"] = entry_market_snapshot
+            position.entry_metadata["entry_execution_telemetry"] = build_entry_execution_telemetry(
+                market_snapshot=entry_market_snapshot,
+                requested_price=entry_price,
+                fill_price=position.entry_price,
+                quantity=position.quantity,
+                commission=position.entry_fee,
+                fee_rate=getattr(self.execution_adapter, "fee_rate", None),
+            )
+            position.metadata["entry_execution_telemetry"] = dict(
+                position.entry_metadata["entry_execution_telemetry"]
+            )
             entry_context = _build_entry_context(
                 symbol=symbol,
                 trade_mode=mode,

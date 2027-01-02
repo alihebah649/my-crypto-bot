@@ -27,6 +27,11 @@ from core.entry_freshness_audit import (
 from core.paper_execution_adapter import PaperExecutionAdapter
 from core.paper_lab_state import PostgresPaperLabState
 from core.paper_outcome_evidence import build_paper_outcome_evidence
+from core.paper_execution_telemetry import (
+    build_entry_execution_telemetry,
+    build_exit_execution_telemetry,
+    build_market_snapshot,
+)
 from core.paper_risk_overlay import (
     BTC_RECOVERY_MAX_DRAWDOWN_PERCENT,
     REENTRY_COOLDOWN_SECONDS,
@@ -297,6 +302,7 @@ class _VenueLab:
                     "regime",
                     "freshness_5m",
                     "entry_forensics",
+                    "execution_telemetry",
                 ),
             )
             self.entry_captures = PostgresEvidenceStore(
@@ -697,25 +703,79 @@ class _VenueLab:
         position_id: str,
         decision: PositionExitDecision,
     ):
-        """Preserve MAIN's stop/break-even Paper fill attribution per venue."""
+        """Capture the venue quote around every close without changing its fill."""
+        position = self.repository.get(position_id)
+        if position is None:
+            return original_execute(position_id, decision)
+
+        ticker = None
+        try:
+            ticker = self.stream.get_latest_ticker(position.symbol) if self.stream else None
+        except Exception:
+            ticker = None
+        if not isinstance(ticker, Mapping):
+            ticker = {}
+        observed_price = float(position.current_price or 0.0)
+        last_price = ticker.get("lastPrice", observed_price)
+        transport = (
+            ticker.get("market_data_transport")
+            or ("REST_POLL" if self.ticker_transport == "REST_POLL" else "WEBSOCKET")
+        )
+        try:
+            market_snapshot = build_market_snapshot(
+                symbol=position.symbol,
+                last_price=last_price,
+                bid_price=ticker.get("bidPrice"),
+                ask_price=ticker.get("askPrice"),
+                market_data_source=self.venue,
+                market_data_transport=transport,
+                captured_at=time.time(),
+                received_at=ticker.get("received_at"),
+                event_time=ticker.get("event_time"),
+            )
+        except Exception:
+            market_snapshot = None
+
         protected_reasons = {
             PositionExitReason.STOP_LOSS,
             PositionExitReason.BREAK_EVEN,
         }
-        if decision.reason not in protected_reasons:
-            return original_execute(position_id, decision)
-        position = self.repository.get(position_id)
-        if position is None:
-            return original_execute(position_id, decision)
-        observed_price = float(position.current_price)
-        protected_price = float(position.stop_loss)
+        protected_price = float(position.stop_loss or 0.0)
         result = original_execute(position_id, decision)
         if result is not None and result.status is PositionStatus.CLOSED:
-            result.exit_metadata["paper_stop_fill"] = True
-            result.exit_metadata["paper_stop_price"] = protected_price
-            result.exit_metadata["paper_observed_price_at_trigger"] = observed_price
-            result.exit_metadata["paper_stop_reason"] = decision.reason.name
-            self.repository.update(result)
+            try:
+                exit_metadata = dict(result.exit_metadata or {})
+                if decision.reason in protected_reasons:
+                    exit_metadata["paper_stop_fill"] = True
+                    exit_metadata["paper_stop_price"] = protected_price
+                    exit_metadata["paper_observed_price_at_trigger"] = observed_price
+                    exit_metadata["paper_stop_reason"] = decision.reason.name
+                trigger_price = decision.exit_price
+                fill_price = exit_metadata.get("exit_price", decision.exit_price)
+                exit_metadata["exit_market_snapshot"] = market_snapshot
+                exit_metadata["exit_execution_telemetry"] = build_exit_execution_telemetry(
+                    market_snapshot=market_snapshot,
+                    trigger_price=trigger_price,
+                    fill_price=fill_price,
+                    stop_price=protected_price,
+                    exit_reason=decision.reason.name,
+                    commission=exit_metadata.get("commission"),
+                    commission_estimated=exit_metadata.get("commission_estimated"),
+                    fee_rate=getattr(self.adapter, "fee_rate", None),
+                )
+                exit_metadata["exit_execution_telemetry"]["paper_stop_fill"] = (
+                    decision.reason in protected_reasons
+                )
+                result.exit_metadata = exit_metadata
+                self.repository.update(result)
+            except Exception:
+                # Diagnostic capture is best-effort; never turn a successful
+                # Paper close into a failure because telemetry could not persist.
+                logger.exception(
+                    "[PAPER-EXECUTION-TELEMETRY] exit capture failed venue=%s position=%s",
+                    self.venue,
+                    position_id,
+                )
         return result
 
     def _record_block(self, reason: str) -> None:
@@ -882,6 +942,7 @@ class _VenueLab:
         score: dict[str, Any],
         market_regime: str,
     ) -> None:
+        score = dict(score)
         modes = _entry_modes(score)
         if not modes:
             return
@@ -892,6 +953,10 @@ class _VenueLab:
             candles_5m=list(frames.get("5m") or []),
             captured_at=time.time(),
         )
+        # Preserve the exact freshness audit that the entry gate evaluated.
+        # Previously the guard ran, but this snapshot was not attached to the
+        # candidate and therefore appeared null in closed-trade outcomes.
+        score["entry_freshness_5m"] = dict(freshness)
         if not hosted_paper_entry_freshness_allowed(freshness, mode):
             self._record_block("STALE_ENTRY_DATA")
             logger.info(
@@ -1046,6 +1111,23 @@ class _VenueLab:
         self.runtime.last_entry_diagnostics.setdefault(symbol, {})[
             "entry_v2_shadow"
         ] = v2_shadow
+        # Capture the quote used to evaluate this candidate. Paper fills still
+        # use the existing Last-price model; this snapshot only measures the
+        # spread and fill-vs-touch difference for later forensic analysis.
+        entry_market_snapshot = build_market_snapshot(
+            symbol=symbol,
+            last_price=ticker.get("lastPrice"),
+            bid_price=ticker.get("bidPrice"),
+            ask_price=ticker.get("askPrice"),
+            market_data_source=self.venue,
+            market_data_transport=(
+                ticker.get("market_data_transport")
+                or ("REST_POLL" if self.ticker_transport == "REST_POLL" else "WEBSOCKET")
+            ),
+            captured_at=time.time(),
+            received_at=ticker.get("received_at"),
+            event_time=ticker.get("event_time"),
+        )
         # Keep a pre-entry rollback point. Paper Execution is synchronous;
         # a position is only counted as opened after the account and repository
         # snapshot is durably committed for this venue.
@@ -1089,6 +1171,15 @@ class _VenueLab:
             "entry_reward_risk": target_rr.reward_risk,
             "entry_target_price": target_rr.target_price,
             "entry_target_status": target_rr.status,
+            "entry_market_snapshot": entry_market_snapshot,
+            "entry_execution_telemetry": build_entry_execution_telemetry(
+                market_snapshot=entry_market_snapshot,
+                requested_price=price,
+                fill_price=position.entry_price,
+                quantity=position.quantity,
+                commission=position.entry_fee,
+                fee_rate=getattr(self.adapter, "fee_rate", None),
+            ),
         }
         position.entry_metadata.update(metadata)
         position.metadata.update(metadata)

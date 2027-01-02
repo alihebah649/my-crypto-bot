@@ -235,6 +235,7 @@ _paper_outcome_store = (
             "regime",
             "freshness_5m",
             "entry_forensics",
+            "execution_telemetry",
         ),
     )
     if _evidence_database_url
