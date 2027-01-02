@@ -113,6 +113,25 @@ def selective_entry_veto(
     if raw_rsi is not None and rsi5m is None:
         return "INVALID_ENTRY_V2_RSI_METRIC"
 
+    # Recent clean Paper cohort (post 2027-01-01 fleet deployment):
+    # all 6 losing SWING entries had 15m BEARISH + 1h NEUTRAL/BEARISH while
+    # 4h remained BULLISH; none of the 3 SWING winners had this combination.
+    # A bullish 4h backdrop and positive aggregate MTF net could therefore
+    # mask a deteriorating 15m/1h swing setup. Keep the promotion narrow:
+    # require all three known timeframe labels and do not alter SCALP,
+    # score thresholds, risk, exits, or execution.
+    timeframe_bias = strategy.get("mtf_timeframe_bias")
+    if lane == "SWING" and isinstance(timeframe_bias, Mapping):
+        bias_15m = str(timeframe_bias.get("15m") or "").strip().upper()
+        bias_1h = str(timeframe_bias.get("1h") or "").strip().upper()
+        bias_4h = str(timeframe_bias.get("4h") or "").strip().upper()
+        if (
+            bias_15m in {"BEAR", "BEARISH"}
+            and bias_1h in {"BEAR", "BEARISH", "NEUTRAL"}
+            and bias_4h in {"BULL", "BULLISH"}
+        ):
+            return "V2_SWING_15M_BEAR_1H_NOT_BULLISH"
+
     # Preserve the previously calibrated RSI-pressure vetoes.
     if rsi5m is not None and rsi5m >= RSI_PRESSURE_THRESHOLD:
         if lane == "SCALP":
