@@ -1117,6 +1117,10 @@ def _score_symbol_with_mtf(symbol, ticker, candles_15m, candles_5m):
         scored["market_data_source"] = str(
             ticker.get("market_data_source", "UNKNOWN")
         ).upper()
+        scored["market_data_transport"] = str(
+            ticker.get("market_data_transport", "UNKNOWN")
+        ).upper()
+        scored["market_data_received_at"] = ticker.get("received_at")
 
         # MAIN must not turn stale cache fallback into an entry decision. 5m is
         # the trigger/confirmation candle; 15m is the setup candle. The gate is
