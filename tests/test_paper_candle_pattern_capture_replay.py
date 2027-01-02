@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from scripts import paper_candle_pattern_capture_replay as replay
 
 
@@ -851,7 +853,12 @@ def test_build_report_includes_preregistered_holdout_without_database_access():
     assert report["schema_version"] == 6
     assert report["window_days"] == 90
     holdout = report["prospective_7c_validation"]
-    assert holdout["status"] == "NOT_STARTED_CUTOFF_IN_FUTURE"
+    expected_status = (
+        "NOT_STARTED_CUTOFF_IN_FUTURE"
+        if datetime.now(timezone.utc).timestamp() < replay.PROSPECTIVE_7C_HOLDOUT_START_EPOCH
+        else "AWAITING_POST_CUTOFF_CLOSED_OUTCOMES"
+    )
+    assert holdout["status"] == expected_status
     assert holdout["cutoff_utc"] == "2027-01-02T00:00:00Z"
     assert len(holdout["hypotheses"]) == 2
     for hypothesis in holdout["hypotheses"]:

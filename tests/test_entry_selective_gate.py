@@ -347,3 +347,101 @@ def test_missing_optional_rsi_keeps_bear_reclaim_candidate_advisory():
     # silently promote this condition into a new veto.
     assert selective_entry_veto(strategy, shadow, trade_mode="SCALP") is None
 
+
+
+def test_swing_mid_timeframe_conflict_is_vetoed_even_with_oversold_rsi():
+    strategy = {
+        "rsi5m": 35.0,
+        "swing_score": 80,
+        "mtf_timeframe_bias": {
+            "15m": "BEARISH",
+            "1h": "NEUTRAL",
+            "4h": "BULLISH",
+        },
+    }
+    assert selective_entry_veto(
+        strategy,
+        {"failed_gate": "SWING_STRUCTURE_OR_HTF_ALIGNMENT_MISSING"},
+        trade_mode="SWING",
+    ) == "V2_SWING_15M_BEAR_1H_NOT_BULLISH"
+
+
+def test_swing_mid_timeframe_conflict_veto_covers_bearish_one_hour():
+    strategy = {
+        "rsi5m": 35.0,
+        "mtf_timeframe_bias": {
+            "15m": "BEARISH",
+            "1h": "BEARISH",
+            "4h": "BULLISH",
+        },
+    }
+    assert selective_entry_veto(
+        strategy,
+        {"failed_gate": "VOLUME_NOT_CONFIRMING"},
+        trade_mode="SWING",
+    ) == "V2_SWING_15M_BEAR_1H_NOT_BULLISH"
+
+
+def test_swing_mid_timeframe_conflict_preserves_bullish_one_hour_winners():
+    strategy = {
+        "rsi5m": 39.0,
+        "mtf_timeframe_bias": {
+            "15m": "BEARISH",
+            "1h": "BULLISH",
+            "4h": "BULLISH",
+        },
+    }
+    assert selective_entry_veto(
+        strategy,
+        {"failed_gate": "SWING_STRUCTURE_OR_HTF_ALIGNMENT_MISSING"},
+        trade_mode="SWING",
+    ) is None
+
+
+def test_swing_mid_timeframe_conflict_preserves_neutral_fifteen_minute_winners():
+    strategy = {
+        "rsi5m": 48.0,
+        "mtf_timeframe_bias": {
+            "15m": "NEUTRAL",
+            "1h": "NEUTRAL",
+            "4h": "BULLISH",
+        },
+    }
+    assert selective_entry_veto(
+        strategy,
+        {"failed_gate": "SWING_STRUCTURE_OR_HTF_ALIGNMENT_MISSING"},
+        trade_mode="SWING",
+    ) is None
+
+
+def test_swing_mid_timeframe_conflict_needs_known_bullish_four_hour_context():
+    strategy = {
+        "rsi5m": 35.0,
+        "mtf_timeframe_bias": {
+            "15m": "BEARISH",
+            "1h": "NEUTRAL",
+            "4h": "NEUTRAL",
+        },
+    }
+    assert selective_entry_veto(
+        strategy,
+        {"failed_gate": "SWING_STRUCTURE_OR_HTF_ALIGNMENT_MISSING"},
+        trade_mode="SWING",
+    ) is None
+
+
+def test_swing_mid_timeframe_conflict_never_applies_to_scalp():
+    strategy = {
+        "rsi5m": 35.0,
+        "scalp_score": 65,
+        "mtf_timeframe_bias": {
+            "15m": "BEARISH",
+            "1h": "NEUTRAL",
+            "4h": "BULLISH",
+        },
+    }
+    assert selective_entry_veto(
+        strategy,
+        {"failed_gate": "SWING_STRUCTURE_OR_HTF_ALIGNMENT_MISSING"},
+        trade_mode="SCALP",
+    ) is None

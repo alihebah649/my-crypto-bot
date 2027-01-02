@@ -567,3 +567,38 @@ def test_position_observation_holds_on_non_finite_metrics_but_preserves_hard_sto
         recovery_score=50, age_minutes=10, hard_stop_triggered=True,
     )
     assert hard_stop.brain_action == "SELL"
+
+
+def test_brain_blocks_swing_when_15m_bearish_and_1h_not_bullish_despite_bull_4h():
+    strategy = {
+        "signal": "BUY",
+        "swing_signal": "BUY",
+        "swing_score": 80,
+        "trade_mode": "SWING",
+        "rsi5m": 35.0,
+        "mtf_net": 8,
+        "mtf_weighted_bull": 18,
+        "mtf_weighted_bear": 10,
+        "mtf_timeframe_bias": {
+            "5m": "NEUTRAL",
+            "15m": "BEARISH",
+            "1h": "NEUTRAL",
+            "4h": "BULLISH",
+        },
+    }
+    record = GuardedBrainAuthority().evaluate_entry(
+        "TESTUSDT",
+        strategy,
+        trade_mode="SWING",
+        market_regime="BULL",
+        entry_v2_shadow={
+            "approved": False,
+            "failed_gate": "SWING_STRUCTURE_OR_HTF_ALIGNMENT_MISSING",
+            "trade_mode": "SWING",
+        },
+    )
+
+    assert record.allowed is False
+    assert record.brain_action == "HOLD"
+    assert record.brain_reason == "V2_SWING_15M_BEAR_1H_NOT_BULLISH"
+    assert record.context["selective_v2_veto"] == "V2_SWING_15M_BEAR_1H_NOT_BULLISH"
