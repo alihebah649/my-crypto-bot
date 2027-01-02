@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.hosted_paper_labs import HostedPaperLabRunner
+from core.hosted_paper_labs import HostedPaperLabRunner, _VenueLab
 from trade_manager.correlation_provider import KlineCorrelationProvider
 from trade_manager.integration_contracts import RiskSizingRequest
 from trade_manager.models import Position, PositionSide, PositionStatus
@@ -1849,3 +1849,73 @@ def test_btc_crash_guard_ignores_stale_unconfirmed_rows_inside_history():
     finally:
         runner.close()
 
+
+
+
+def test_hosted_lab_exit_telemetry_captures_bid_ask_for_stop_fill():
+    position = SimpleNamespace(
+        position_id="POS-BYBIT-TELEMETRY",
+        symbol="BTCUSDT",
+        current_price=94.0,
+        stop_loss=96.0,
+    )
+
+    class _Repository:
+        def __init__(self):
+            self.updated = None
+
+        def get(self, position_id):
+            assert position_id == position.position_id
+            return position
+
+        def update(self, updated):
+            self.updated = updated
+
+    class _Stream:
+        def get_latest_ticker(self, symbol):
+            assert symbol == "BTCUSDT"
+            return {
+                "lastPrice": 94.0,
+                "bidPrice": 93.9,
+                "askPrice": 94.1,
+                "received_at": 1234.0,
+                "market_data_transport": "WEBSOCKET",
+            }
+
+    repository = _Repository()
+    lab = object.__new__(_VenueLab)
+    lab.venue = "BYBIT"
+    lab.stream = _Stream()
+    lab.repository = repository
+    lab.ticker_transport = "WEBSOCKET"
+    lab.adapter = SimpleNamespace(fee_rate=0.001)
+    result = SimpleNamespace(
+        status=PositionStatus.CLOSED,
+        exit_metadata={
+            "exit_price": 96.0,
+            "commission": 0.1,
+            "commission_estimated": False,
+        },
+    )
+    decision = PositionExitDecision(
+        True,
+        PositionExitReason.STOP_LOSS,
+        96.0,
+        "stop fill",
+    )
+
+    returned = lab._execute_decision_with_stop_fill(
+        lambda _position_id, _decision: result,
+        position.position_id,
+        decision,
+    )
+
+    assert returned is result
+    assert repository.updated is result
+    assert result.exit_metadata["paper_stop_fill"] is True
+    assert result.exit_metadata["paper_stop_price"] == 96.0
+    assert result.exit_metadata["exit_market_snapshot"]["bid_price"] == 93.9
+    telemetry = result.exit_metadata["exit_execution_telemetry"]
+    assert telemetry["execution_model"] == "PAPER_DECISION_PRICE_NO_SLIPPAGE"
+    assert telemetry["fill_vs_reference_bps"] > 0
+    assert telemetry["observed_bid_vs_stop_bps"] < 0
