@@ -349,3 +349,76 @@ def test_paper_outcome_preserves_entry_time_market_data_policy():
     assert record["venue_mode"] == "MIXED"
     assert record["market_data_policy"] == "BINANCE_ONLY_MAIN"
 
+
+
+
+def test_outcome_evidence_preserves_execution_market_telemetry_and_side_fees():
+    position = SimpleNamespace(
+        position_id="POS-TELEMETRY",
+        symbol="BTCUSDT",
+        opened_at=100.0,
+        closed_at=160.0,
+        quantity=1.0,
+        entry_price=100.0,
+        current_price=98.0,
+        highest_price=101.0,
+        max_profit_percent=1.0,
+        stop_loss=97.0,
+        take_profit=None,
+        gross_pnl=-2.0,
+        realized_pnl=-2.3,
+        total_fees=0.3,
+        entry_fee=0.1,
+        close_reason=SimpleNamespace(name="STOP_LOSS"),
+        entry_metadata={
+            "trade_mode": "SWING",
+            "entry_stop_loss": 97.0,
+            "entry_market_snapshot": {
+                "market_data_source": "BINANCE",
+                "last_price": 100.0,
+                "bid_price": 99.9,
+                "ask_price": 100.1,
+                "spread_bps": 20.0,
+            },
+            "entry_execution_telemetry": {
+                "execution_model": "PAPER_LAST_PRICE_NO_SLIPPAGE",
+                "fill_vs_reference_bps": -9.99,
+            },
+        },
+        metadata={},
+        entry_context={
+            "strategy_score": {
+                "entry_freshness_5m": {
+                    "state": "RECENT",
+                    "decision_candle_age_seconds": 105.0,
+                }
+            }
+        },
+        exit_metadata={
+            "exit_price": 97.0,
+            "commission": 0.2,
+            "commission_estimated": False,
+            "exit_market_snapshot": {
+                "market_data_source": "BINANCE",
+                "last_price": 96.8,
+                "bid_price": 96.7,
+                "ask_price": 96.9,
+                "spread_bps": 20.0,
+            },
+            "exit_execution_telemetry": {
+                "execution_model": "PAPER_DECISION_PRICE_NO_SLIPPAGE",
+                "observed_bid_vs_stop_bps": -30.93,
+            },
+        },
+    )
+
+    record = build_paper_outcome_evidence(position)
+
+    assert record["entry_fee"] == 0.1
+    assert record["exit_fee"] == 0.2
+    assert record["fees"] == 0.3
+    assert record["freshness_5m"]["state"] == "RECENT"
+    assert record["execution_telemetry"]["entry"]["execution_model"] == (
+        "PAPER_LAST_PRICE_NO_SLIPPAGE"
+    )
+    assert record["execution_telemetry"]["exit"]["observed_bid_vs_stop_bps"] == -30.93
