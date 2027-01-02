@@ -191,6 +191,13 @@ def build_paper_outcome_evidence(
         "gross_pnl": float(getattr(position, "gross_pnl", 0.0) or 0.0),
         "realized_pnl": float(getattr(position, "realized_pnl", 0.0) or 0.0),
         "fees": float(getattr(position, "total_fees", 0.0) or 0.0),
+        "entry_fee": _safe(getattr(position, "entry_fee", None)),
+        "exit_fee": _safe(exit_metadata.get("commission")),
+        "execution_telemetry": {
+            "schema_version": 1,
+            "entry": _safe(entry_metadata.get("entry_execution_telemetry")),
+            "exit": _safe(exit_metadata.get("exit_execution_telemetry")),
+        },
         "exit_protection": {
             "paper_profit_protection": bool(exit_metadata.get("paper_profit_protection", False)),
             "paper_profit_protection_detail": _safe(
