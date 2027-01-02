@@ -750,11 +750,12 @@ class _VenueLab:
                     exit_metadata["paper_stop_price"] = protected_price
                     exit_metadata["paper_observed_price_at_trigger"] = observed_price
                     exit_metadata["paper_stop_reason"] = decision.reason.name
-                fill_price = exit_metadata.get("exit_price", decision.price)
+                trigger_price = decision.exit_price
+                fill_price = exit_metadata.get("exit_price", decision.exit_price)
                 exit_metadata["exit_market_snapshot"] = market_snapshot
                 exit_metadata["exit_execution_telemetry"] = build_exit_execution_telemetry(
                     market_snapshot=market_snapshot,
-                    trigger_price=decision.price,
+                    trigger_price=trigger_price,
                     fill_price=fill_price,
                     stop_price=protected_price,
                     exit_reason=decision.reason.name,
